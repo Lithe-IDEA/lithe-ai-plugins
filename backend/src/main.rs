@@ -1,0 +1,379 @@
+//! Codex backend: native sessions over the CLI's app-server protocol,
+//! Codex's session files as Lithe usage records, and what Codex is
+//! configured with, for Agent Hub.
+//!
+//! Core starts and stops `codex app-server`; this backend gives its command
+//! line, translates each line it writes into session events, and turns the
+//! user's prompts and approval answers back into lines for it. The backend
+//! keeps nothing on disk: the scan state of the session files is Core's to
+//! store.
+
+// The SDK's handler and host-request signatures return its `FunctionError`
+// and `SdkError` by value; their size is the SDK's to choose.
+#![allow(clippy::result_large_err)]
+
+#[cfg(test)]
+mod core_cache;
+mod hub;
+mod launch;
+mod records;
+mod session;
+mod text;
+mod translate;
+mod usage;
+
+use lithe_plugin_sdk::{Backend, Context, FunctionError, SdkError};
+use serde_json::Value;
+
+use crate::session::CodexSession;
+
+const SCAN: &str = "codex.sessions.scan";
+const READ: &str = "codex.sessions.read";
+const RESOURCES: &str = "agentHub.resources";
+const PROVIDERS: &str = "agentHub.providers";
+
+/// The local folders of the calling context; none without one.
+fn folders(context: &Context) -> Result<Vec<hub::Folder>, FunctionError> {
+    let Some(workspace) = context.workspace_context() else {
+        return Ok(Vec::new());
+    };
+    let answer = context.host().workspace().get_folders(workspace)?;
+    Ok(hub::folders(&answer))
+}
+
+/// Logs how many files could not be read, never which.
+fn note_unreadable(context: &Context, operation: &str, unreadable: u64) {
+    if unreadable > 0 {
+        // A diagnostic that cannot be sent has nowhere else to go.
+        let _ = context
+            .diagnostics()
+            .degraded(operation, "hub.unreadableFiles", Some(unreadable));
+    }
+}
+
+fn backend() -> Result<Backend, SdkError> {
+    let mut backend = Backend::new("codex").version(env!("CARGO_PKG_VERSION"));
+    let diagnostics = backend.handle().diagnostics();
+    backend
+        .function("codex.launch", |params, _| launch::launch(&params))?
+        .function(SCAN, |params, _| records::scan(&params))?
+        .function(READ, |params, _| records::read(&params))?
+        // Core scans every changed session file and reads titles for every
+        // list it shows; failures and degradations are still logged.
+        .suppress_success_diagnostics(SCAN)?
+        .suppress_success_diagnostics(READ)?
+        .function("agentHub.describe", |_, _| Ok(hub::describe()))?
+        .function(RESOURCES, |_: Value, context| {
+            let (answer, unreadable) =
+                hub::resources(&hub::Places::of_this_user(), &folders(context)?);
+            note_unreadable(context, RESOURCES, unreadable);
+            Ok(answer)
+        })?
+        .function(PROVIDERS, |_: Value, context| {
+            let (answer, unreadable) =
+                hub::providers(&hub::Places::of_this_user(), &folders(context)?);
+            note_unreadable(context, PROVIDERS, unreadable);
+            Ok(answer)
+        })?
+        .on_agent_sessions(move |start, handle| {
+            CodexSession::start(start, handle, diagnostics.clone())
+        });
+    Ok(backend)
+}
+
+fn main() {
+    match backend() {
+        Ok(backend) => std::process::exit(backend.listen()),
+        Err(_) => std::process::exit(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    /// plugin.json passes the validation Core runs when the plugin is installed.
+    #[test]
+    fn the_manifest_passes_cores_validation() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../io.github.lithe-idea.codex/plugin.json"
+        );
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("plugin.json"))
+                .expect("JSON");
+        let mut unknown = manifest.clone();
+        unknown["permissions"]
+            .as_array_mut()
+            .expect("permissions")
+            .push("agents.unknown".into());
+        assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
+        let agent = &manifest["agents"][0];
+        assert_eq!(agent["id"], launch::AGENT);
+        assert_eq!(agent["tool"], launch::TOOL);
+        assert_eq!(agent["native"]["function"], "codex.launch");
+        let sources = agent["sessionSources"].as_array().expect("sources");
+        assert_eq!(sources.len(), records::SOURCES.len());
+        for (source, id) in sources.iter().zip(records::SOURCES) {
+            assert_eq!(source["id"], *id);
+            assert_eq!(source["scan"], SCAN);
+            assert_eq!(source["read"], READ);
+        }
+        if let Err(rejection) = lithe_plugin_manifest::validate_manifest_value(manifest) {
+            panic!("{rejection:?}");
+        }
+    }
+
+    const WAIT: Duration = Duration::from_secs(10);
+    const THREAD: &str = "019ac8f2-0000-7000-8000-000000000001";
+
+    /// Core's side of one backend session over in-process pipes. Every wait
+    /// is bounded, so a broken session fails instead of hanging.
+    struct Core {
+        input: io::PipeWriter,
+        frames: mpsc::Receiver<Value>,
+        /// Lines written to the app server, in order.
+        written: Vec<Value>,
+        /// Events reported to Core, in order.
+        events: Vec<Value>,
+        next_id: i64,
+    }
+
+    fn read_frame(reader: &mut impl BufRead) -> Option<Value> {
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                length = value.parse().ok();
+            }
+        }
+        let mut body = vec![0; length?];
+        reader.read_exact(&mut body).ok()?;
+        serde_json::from_slice(&body).ok()
+    }
+
+    impl Core {
+        fn start() -> Self {
+            let backend = backend().expect("registered");
+            let (backend_input, input) = io::pipe().expect("input pipe");
+            let (output, backend_output) = io::pipe().expect("output pipe");
+            thread::spawn(move || backend.serve(backend_input, backend_output));
+            let (sender, frames) = mpsc::channel();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(output);
+                while let Some(frame) = read_frame(&mut reader) {
+                    if sender.send(frame).is_err() {
+                        return;
+                    }
+                }
+            });
+            let mut core = Self {
+                input,
+                frames,
+                written: Vec::new(),
+                events: Vec::new(),
+                next_id: 1,
+            };
+            let capabilities = json!({ "experimental": {
+                "litheFunctions": { "versions": [0] },
+                "litheLogging": { "versions": [0] }
+            }});
+            core.send(json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": { "rootUri": "file:///tmp/state/", "capabilities": capabilities } }));
+            core.until(|frame, _| frame["id"] == 0 && frame.get("method").is_none());
+            core
+        }
+
+        fn send(&mut self, message: Value) {
+            let body = message.to_string();
+            write!(self.input, "Content-Length: {}\r\n\r\n{body}", body.len())
+                .expect("write to the backend");
+        }
+
+        fn notify(&mut self, method: &str, params: Value) {
+            self.send(json!({ "jsonrpc": "2.0", "method": method, "params": params }));
+        }
+
+        /// The app server writes `lines`.
+        fn output(&mut self, lines: &[Value]) {
+            let lines: Vec<String> = lines.iter().map(Value::to_string).collect();
+            self.notify(
+                "lithe/host/agents/didOutput",
+                json!({ "session": "agent-1", "lines": lines }),
+            );
+        }
+
+        /// What Core answers each host request.
+        fn host_answer(&mut self, method: &str, params: &Value) -> Value {
+            match method {
+                "lithe/host/agents/write" => {
+                    assert_eq!(params["session"], "agent-1");
+                    for line in params["lines"].as_array().expect("lines") {
+                        let line = line.as_str().expect("a line");
+                        self.written
+                            .push(serde_json::from_str(line).expect("a JSON line"));
+                    }
+                    json!({})
+                }
+                "lithe/host/agents/report" => {
+                    assert_eq!(params["session"], "agent-1");
+                    self.events
+                        .extend(params["events"].as_array().expect("events").iter().cloned());
+                    json!({})
+                }
+                "lithe/host/workspace/getFolders" => json!({ "folders": [] }),
+                other => panic!("unexpected host request {other}"),
+            }
+        }
+
+        /// Answers host requests until `done` accepts a frame, which it returns.
+        fn until(&mut self, mut done: impl FnMut(&Value, &Self) -> bool) -> Value {
+            loop {
+                let frame = self
+                    .frames
+                    .recv_timeout(WAIT)
+                    .expect("a frame from the backend in time");
+                if let (Some(method), Some(id)) = (frame["method"].as_str(), frame.get("id")) {
+                    let id = id.clone();
+                    let method = method.to_string();
+                    let result = self.host_answer(&method, &frame["params"]);
+                    self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+                }
+                if done(&frame, self) {
+                    return frame;
+                }
+            }
+        }
+
+        fn written_count(&mut self, count: usize) {
+            self.until(|_, core| core.written.len() >= count);
+        }
+
+        fn call(&mut self, function: &str, params: Value) -> Value {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.send(
+                json!({ "jsonrpc": "2.0", "id": id, "method": "lithe/function/invoke",
+                "params": { "functionID": function, "operationID": format!("op-{id}"),
+                    "params": params, "context": { "contextID": "w1", "generation": 1 } } }),
+            );
+            self.until(|frame, _| frame["id"] == id && frame.get("method").is_none())
+        }
+
+        fn event(&self, kind: &str) -> Option<&Value> {
+            self.events.iter().find(|event| event["kind"] == kind)
+        }
+    }
+
+    #[test]
+    fn launch_answers_the_tool_and_refuses_other_agents() {
+        let mut core = Core::start();
+        let answer = core.call(
+            "codex.launch",
+            json!({ "agentID": "codex", "cwd": "/w", "resume": THREAD }),
+        );
+        assert_eq!(answer["result"]["executable"]["tool"], launch::TOOL);
+        assert_eq!(
+            answer["result"]["arguments"],
+            json!(["app-server", "--listen", "stdio://"])
+        );
+        let refused = core.call("codex.launch", json!({ "agentID": "claude", "cwd": "/w" }));
+        assert_eq!(
+            refused["error"]["data"]["code"],
+            "codex.launch.unknownAgent"
+        );
+
+        // Without open folders the hub still learns the agent and its provider.
+        let described = core.call("agentHub.describe", json!({}));
+        assert_eq!(described["result"]["agents"][0]["agentID"], "codex");
+        let providers = core.call(PROVIDERS, json!({}));
+        assert_eq!(providers["result"]["agents"][0]["agentID"], "codex");
+    }
+
+    /// One native session end to end: Core starts it, the backend
+    /// initializes the app server and opens a thread, a prompt becomes a
+    /// turn, an approval round-trips, and the completed turn ends it.
+    #[test]
+    fn a_native_session_translates_both_ways() {
+        let mut core = Core::start();
+        core.notify(
+            "lithe/host/agents/didStart",
+            json!({ "session": "agent-1", "agentID": "codex", "cwd": "/w" }),
+        );
+        core.written_count(1);
+        assert_eq!(core.written[0]["method"], "initialize");
+        assert_eq!(core.written[0]["params"]["clientInfo"]["name"], "lithe");
+        let id = core.written[0]["id"].clone();
+        core.output(&[json!({ "id": id, "result": { "userAgent": "codex" } })]);
+        core.written_count(3);
+        assert_eq!(core.written[1], json!({ "method": "initialized" }));
+        assert_eq!(core.written[2]["method"], "thread/start");
+        assert_eq!(core.written[2]["params"]["cwd"], "/w");
+
+        // A prompt before the thread is open waits for it.
+        core.notify(
+            "lithe/host/agents/didPrompt",
+            json!({ "session": "agent-1", "turn": 1, "text": "build it" }),
+        );
+        let id = core.written[2]["id"].clone();
+        core.output(&[json!({ "id": id, "result": {
+            "thread": { "id": THREAD, "cliVersion": "0.172.0" }, "model": "gpt-5.5" } })]);
+        // The turn is written before the session is reported.
+        core.until(|_, core| core.written.len() >= 4 && core.event("session").is_some());
+        assert_eq!(core.written[3]["method"], "turn/start");
+        assert_eq!(core.written[3]["params"]["input"][0]["text"], "build it");
+        let session = core.event("session").expect("session").clone();
+        assert_eq!(session["agentSessionID"], THREAD);
+        assert_eq!(session["agentVersion"], "0.172.0");
+
+        let id = core.written[3]["id"].clone();
+        core.output(&[
+            json!({ "id": id, "result": { "turn": { "id": "t1" } } }),
+            json!({ "id": 7, "method": "item/commandExecution/requestApproval",
+                "params": { "threadId": THREAD, "turnId": "t1", "itemId": "call_1",
+                    "command": "make" } }),
+        ]);
+        core.until(|_, core| core.event("permissionRequested").is_some());
+        let asked = core.event("permissionRequested").expect("asked").clone();
+        assert_eq!(asked["turn"], 1);
+        assert_eq!(asked["title"], "make");
+
+        core.notify(
+            "lithe/host/agents/didDecidePermission",
+            json!({ "session": "agent-1", "turn": 1,
+                "permission": asked["permission"], "option": "allow" }),
+        );
+        core.written_count(5);
+        assert_eq!(
+            core.written[4],
+            json!({ "id": 7, "result": { "decision": "accept" } })
+        );
+
+        core.output(&[
+            json!({ "method": "turn/completed", "params": { "threadId": THREAD,
+            "turn": { "id": "t1", "status": "completed", "items": [] } } }),
+        ]);
+        core.until(|_, core| core.event("turnEnded").is_some());
+        assert_eq!(
+            core.event("turnEnded").expect("ended")["reason"],
+            "completed"
+        );
+
+        core.notify(
+            "lithe/host/agents/didExit",
+            json!({ "session": "agent-1", "exitCode": 0 }),
+        );
+    }
+}

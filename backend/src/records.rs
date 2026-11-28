@@ -1,0 +1,907 @@
+//! `codex.sessions.scan` and `codex.sessions.read`: Codex's session files as
+//! Lithe session records.
+//!
+//! Codex writes one JSON object per line, `{timestamp, type, payload}`, to
+//! `sessions/YYYY/MM/DD/rollout-<time>-<thread>.jsonl`, and moves the files
+//! of archived sessions to `archived_sessions/`. The first line,
+//! `session_meta`, names the file's thread and the session it belongs to: a
+//! subagent runs in a thread and a file of its own, whose session is the
+//! conversation that started it. Every model response is a
+//! `token_usage_record` line, and the conversation is in `item_completed`
+//! events.
+//!
+//! Scanning never reads anything but the lines Core hands over, and the
+//! state it keeps between chunks holds only IDs, model settings and flags.
+
+use std::collections::BTreeMap;
+
+use lithe_plugin_sdk::{FunctionError, PluginError};
+use serde_json::{json, Map, Value};
+
+use crate::launch::AGENT;
+use crate::text::{head, one_line, timestamp_ms, token};
+use crate::usage::{self, Counts};
+
+/// `agents[].sessionSources[].id` in plugin.json: live and archived sessions.
+pub const SOURCES: &[&str] = &["sessions", "archived"];
+
+/// Searchable text of one span.
+const MAX_SPAN: usize = 256 * 1024;
+/// Longest working directory Core accepts.
+const MAX_CWD: usize = 4096;
+/// Title Core keeps.
+const MAX_TITLE: usize = 512;
+/// Messages of one read item.
+const MAX_MESSAGES: usize = 2048;
+/// Text of one message.
+const MAX_MESSAGE: usize = 1024 * 1024;
+/// Longest tool name of a message.
+const MAX_TOOL_NAME: usize = 256;
+/// Quota windows of one report.
+const MAX_WINDOWS: usize = 8;
+
+/// Codex's built-in providers whose ID is also models.dev's. Any other
+/// provider is one the user configured, whose name says nothing about
+/// prices, so calls through it name no provider.
+const KNOWN_PROVIDERS: &[&str] = &["openai", "ollama", "lmstudio"];
+
+fn check_source(params: &Value) -> Result<(), FunctionError> {
+    let source = params["sourceID"].as_str().unwrap_or_default();
+    if params["agentID"] == AGENT && SOURCES.contains(&source) {
+        return Ok(());
+    }
+    Err(PluginError::new(
+        "codex.sessions.unknownSource",
+        "This plugin reads only Codex's sessions and archived sessions.",
+    )
+    .into())
+}
+
+fn string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn token_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    string(value, key).filter(|value| token(value))
+}
+
+/// What a file's scans remember, so a later chunk, which has no
+/// `session_meta`, still knows the file: its session, its thread when it is a
+/// subagent's, the model settings of the latest turn, whether the start and
+/// the title were reported and whether the file records items.
+#[derive(Default)]
+struct State {
+    session: Option<String>,
+    thread: Option<String>,
+    started: bool,
+    titled: bool,
+    items: bool,
+    model: Option<String>,
+    effort: Option<String>,
+    provider: Option<String>,
+}
+
+impl State {
+    fn load(value: &Value) -> Self {
+        if value["v"] != 1 {
+            return Self::default();
+        }
+        let id = |key: &str| token_of(value, key).map(str::to_string);
+        Self {
+            session: id("session"),
+            thread: id("thread"),
+            started: value["started"] == true,
+            titled: value["titled"] == true,
+            items: value["items"] == true,
+            model: id("model"),
+            effort: id("effort"),
+            provider: id("provider"),
+        }
+    }
+
+    fn save(&self) -> Value {
+        let mut state = json!({ "v": 1, "started": self.started, "titled": self.titled,
+            "items": self.items });
+        for (key, value) in [
+            ("session", &self.session),
+            ("thread", &self.thread),
+            ("model", &self.model),
+            ("effort", &self.effort),
+            ("provider", &self.provider),
+        ] {
+            if let Some(value) = value {
+                state[key] = value.as_str().into();
+            }
+        }
+        state
+    }
+
+    /// A subagent's file: its calls belong to the session that started it,
+    /// which this file does not describe.
+    fn subagent(&self) -> bool {
+        self.thread.is_some()
+    }
+}
+
+/// One line's place in the file.
+#[derive(Clone, Copy)]
+struct Range {
+    start: u64,
+    end: u64,
+}
+
+impl Range {
+    fn of(line: &Value) -> Option<Self> {
+        let start = line["offset"].as_u64()?;
+        let end = start.checked_add(line["length"].as_u64()?)?;
+        (start < end).then_some(Self { start, end })
+    }
+
+    fn json(self) -> Value {
+        json!({ "start": self.start, "end": self.end })
+    }
+}
+
+/// The records of one chunk.
+#[derive(Default)]
+struct Chunk {
+    record: Map<String, Value>,
+    calls: BTreeMap<String, Value>,
+    spans: Vec<Value>,
+    compactions: Vec<String>,
+    windows: BTreeMap<String, Value>,
+    limits_at: Option<i64>,
+    plan: Option<String>,
+}
+
+/// Answers a scan request with the chunk's records.
+pub fn scan(params: &Value) -> Result<Value, FunctionError> {
+    check_source(params)?;
+    let mut state = params.get("state").map(State::load).unwrap_or_default();
+    let mut chunk = Chunk::default();
+    let lines = params["lines"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for chunk_line in lines {
+        let Some(range) = Range::of(chunk_line) else {
+            continue;
+        };
+        let Ok(line @ Value::Object(_)) =
+            serde_json::from_str::<Value>(string(chunk_line, "text").unwrap_or_default())
+        else {
+            continue;
+        };
+        let at = string(&line, "timestamp").and_then(timestamp_ms);
+        scan_line(&mut state, &mut chunk, &line, at, range);
+        if let (Some(at), Some(_)) = (at, &state.session) {
+            if !state.started {
+                state.started = true;
+                chunk.record.insert("startedAtMs".into(), at.into());
+            }
+            chunk.record.insert("updatedAtMs".into(), at.into());
+        }
+    }
+    // The response that compacted the context is a call of its own.
+    for key in &chunk.compactions {
+        if let Some(call) = chunk.calls.get_mut(key) {
+            call["compaction"] = true.into();
+        }
+    }
+    let mut sessions = Vec::new();
+    if let (Some(session), false) = (&state.session, state.subagent()) {
+        if !chunk.record.is_empty() {
+            chunk
+                .record
+                .insert("sessionID".into(), session.as_str().into());
+            sessions.push(Value::Object(chunk.record));
+        }
+    }
+    let mut answer = json!({
+        "sessions": sessions,
+        "calls": chunk.calls.into_values().collect::<Vec<_>>(),
+        "spans": chunk.spans,
+        "state": state.save(),
+    });
+    if let (Some(at), false) = (chunk.limits_at, chunk.windows.is_empty()) {
+        let windows: Vec<Value> = chunk.windows.into_values().collect();
+        let mut limits = json!({ "atMs": at, "windows": windows });
+        if let Some(plan) = chunk.plan {
+            limits["plan"] = plan.into();
+        }
+        answer["rateLimits"] = limits;
+    }
+    Ok(answer)
+}
+
+fn scan_line(state: &mut State, chunk: &mut Chunk, line: &Value, at: Option<i64>, range: Range) {
+    let payload = &line["payload"];
+    match (string(line, "type"), string(payload, "type")) {
+        (Some("session_meta"), _) => meta(state, chunk, payload),
+        (Some("turn_context"), _) => {
+            state.model = token_of(payload, "model").map(str::to_string);
+            state.effort = token_of(payload, "effort").map(str::to_string);
+        }
+        (Some("event_msg"), Some("thread_settings_applied")) => {
+            let settings = &payload["thread_settings"];
+            state.model = token_of(settings, "model").map(str::to_string);
+            state.effort = token_of(settings, "reasoning_effort").map(str::to_string);
+            if let Some(provider) = token_of(settings, "model_provider_id") {
+                state.provider = Some(provider.to_string());
+            }
+        }
+        (Some("token_usage_record"), _) => {
+            if let Some((key, call)) = call(state, payload, at, range) {
+                chunk.calls.insert(key, call);
+            }
+        }
+        (Some("compacted"), _) => {
+            if let Some(key) = token_of(payload, "compaction_response_id") {
+                chunk.compactions.push(key.to_string());
+            }
+        }
+        (Some("event_msg"), Some("token_count")) => rate_limits(chunk, &payload["rate_limits"], at),
+        (Some("event_msg"), Some("item_completed")) => {
+            state.items = true;
+            let item = &payload["item"];
+            let text = match string(item, "type") {
+                Some("UserMessage") => user_text(item),
+                Some("AgentMessage") => Some(content_text(&item["content"])),
+                _ => None,
+            };
+            let user = item["type"] == "UserMessage";
+            conversation(state, chunk, text, user, at, range);
+        }
+        // Before Codex recorded items, the prompt and the reply were events.
+        (Some("event_msg"), Some(kind @ ("user_message" | "agent_message"))) if !state.items => {
+            let text = string(payload, "message").map(str::to_string);
+            conversation(state, chunk, text, kind == "user_message", at, range);
+        }
+        _ => {}
+    }
+}
+
+/// The file's first `session_meta`. A file Codex appended a second one to
+/// keeps the first.
+fn meta(state: &mut State, chunk: &mut Chunk, payload: &Value) {
+    if state.session.is_some() {
+        return;
+    }
+    let Some(thread) = token_of(payload, "id") else {
+        return;
+    };
+    let session = token_of(payload, "session_id").unwrap_or(thread);
+    state.session = Some(session.to_string());
+    state.thread = (thread != session).then(|| thread.to_string());
+    state.provider = token_of(payload, "model_provider").map(str::to_string);
+    if state.subagent() {
+        return;
+    }
+    let record = &mut chunk.record;
+    if let Some(cwd) = string(payload, "cwd")
+        .filter(|cwd| !cwd.is_empty() && cwd.len() <= MAX_CWD && !cwd.chars().any(char::is_control))
+    {
+        record.insert("cwd".into(), cwd.into());
+    }
+    if let Some(version) = token_of(payload, "cli_version") {
+        record.insert("agentVersion".into(), version.into());
+    }
+    if let Some(parent) = token_of(payload, "forked_from_id") {
+        record.insert("parentSessionID".into(), parent.into());
+    }
+}
+
+/// A prompt or a reply: searchable, and the first prompt of a session is its
+/// title.
+fn conversation(
+    state: &mut State,
+    chunk: &mut Chunk,
+    text: Option<String>,
+    user: bool,
+    at: Option<i64>,
+    range: Range,
+) {
+    let (Some(session), Some(text)) = (&state.session, text) else {
+        return;
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let mut span = json!({ "sessionID": session, "range": range.json(),
+        "text": head(text, MAX_SPAN) });
+    if let Some(at) = at {
+        span["atMs"] = at.into();
+    }
+    chunk.spans.push(span);
+    if user && !state.titled && !state.subagent() {
+        state.titled = true;
+        chunk.record.insert("titleRange".into(), range.json());
+    }
+}
+
+/// The model call a `token_usage_record` line records, keyed by its response.
+fn call(state: &State, payload: &Value, at: Option<i64>, range: Range) -> Option<(String, Value)> {
+    let at = at?;
+    let key = token_of(payload, "response_id")?;
+    let session = token_of(payload, "session_id").or(state.session.as_deref())?;
+    let mut call = json!({ "key": key, "sessionID": session, "startedAtMs": at,
+        "tokens": Value::Object(Counts::snake(&payload["usage"]).tokens()),
+        "compaction": false, "range": range.json() });
+    let thread = token_of(payload, "thread_id").or(state.thread.as_deref());
+    if let Some(thread) = thread.filter(|thread| *thread != session) {
+        call["threadID"] = thread.into();
+    }
+    if let Some(model) = &state.model {
+        call["model"] = model.as_str().into();
+    }
+    if let Some(effort) = &state.effort {
+        call["effort"] = effort.as_str().into();
+    }
+    if let Some(provider) = state
+        .provider
+        .as_deref()
+        .filter(|provider| KNOWN_PROVIDERS.contains(provider))
+    {
+        call["provider"] = provider.into();
+    }
+    Some((key.to_string(), call))
+}
+
+/// The quota a `token_count` line shows. A line names the windows of one
+/// limit; the chunk reports the latest of each window it saw.
+fn rate_limits(chunk: &mut Chunk, limits: &Value, at: Option<i64>) {
+    let limit = string(limits, "limit_id");
+    let name = string(limits, "limit_name");
+    let mut seen = false;
+    for key in ["primary", "secondary"] {
+        let window = &limits[key];
+        let id = usage::window_id(limit, key);
+        if chunk.windows.len() >= MAX_WINDOWS && !chunk.windows.contains_key(&id) {
+            continue;
+        }
+        let minutes = window["window_minutes"]
+            .as_u64()
+            .or_else(|| window["window_duration_mins"].as_u64());
+        if let Some(entry) = usage::window(
+            &id,
+            name,
+            window["used_percent"].as_f64(),
+            minutes,
+            window["resets_at"].as_i64(),
+        ) {
+            chunk.windows.insert(id, entry);
+            seen = true;
+        }
+    }
+    if seen {
+        chunk.limits_at = at.or(chunk.limits_at);
+        if let Some(plan) = token_of(limits, "plan_type") {
+            chunk.plan = Some(plan.to_string());
+        }
+    }
+}
+
+/// The text parts of a user message item, without its images.
+fn user_text(item: &Value) -> Option<String> {
+    let text = item["content"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| string(part, "text"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// The text parts of a content list, joined.
+fn content_text(content: &Value) -> String {
+    content
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|part| string(part, "text"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A command as the user would type it: the script of `sh -c`, or the
+/// arguments joined.
+fn command_text(command: &Value) -> String {
+    match command {
+        Value::String(command) => command.clone(),
+        Value::Array(arguments) => {
+            let arguments: Vec<&str> = arguments.iter().filter_map(Value::as_str).collect();
+            match arguments.as_slice() {
+                [_, flag, script] if matches!(*flag, "-c" | "-lc") => script.to_string(),
+                _ => arguments.join(" "),
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+/// Answers a read request: each item's title or messages.
+pub fn read(params: &Value) -> Result<Value, FunctionError> {
+    check_source(params)?;
+    let titles = match string(params, "mode") {
+        Some("titles") => true,
+        Some("messages") => false,
+        _ => {
+            return Err(PluginError::new(
+                "codex.sessions.unknownMode",
+                "Session records are read as titles or messages.",
+            )
+            .into())
+        }
+    };
+    let items: Vec<Value> = params["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|item| {
+            let lines: Vec<Value> = item["lines"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .filter(Value::is_object)
+                .collect();
+            if titles {
+                match title(&lines) {
+                    Some(title) => json!({ "title": title }),
+                    None => json!({}),
+                }
+            } else {
+                json!({ "messages": messages(&lines) })
+            }
+        })
+        .collect();
+    Ok(json!({ "items": items }))
+}
+
+/// The completed item of an `item_completed` line.
+fn completed(line: &Value) -> Option<&Value> {
+    let payload = &line["payload"];
+    (line["type"] == "event_msg" && payload["type"] == "item_completed").then(|| &payload["item"])
+}
+
+/// The older event of a prompt, reply or reasoning: its role and text.
+fn legacy(line: &Value) -> Option<(&'static str, &str)> {
+    let payload = &line["payload"];
+    if line["type"] != "event_msg" {
+        return None;
+    }
+    match string(payload, "type")? {
+        "user_message" => Some(("user", string(payload, "message")?)),
+        "agent_message" => Some(("assistant", string(payload, "message")?)),
+        "agent_reasoning" => Some(("thought", string(payload, "text")?)),
+        _ => None,
+    }
+}
+
+/// The title a title range holds: the session's first prompt.
+fn title(lines: &[Value]) -> Option<String> {
+    lines.iter().find_map(|line| {
+        let text = match completed(line) {
+            Some(item) if item["type"] == "UserMessage" => user_text(item),
+            Some(_) => None,
+            None => legacy(line)
+                .filter(|(role, _)| *role == "user")
+                .map(|(_, text)| text.to_string()),
+        }?;
+        let text = one_line(&text);
+        let text = head(&text, MAX_TITLE).trim_end();
+        (!text.is_empty()).then(|| text.to_string())
+    })
+}
+
+/// The conversation of the lines: prompts, replies, reasoning summaries and
+/// tool calls.
+fn messages(lines: &[Value]) -> Vec<Value> {
+    let items = lines.iter().any(|line| completed(line).is_some());
+    let mut messages = Vec::new();
+    let mut push = |role: &str, text: &str, at: Option<i64>, tool: Option<&str>| {
+        if messages.len() >= MAX_MESSAGES || text.trim().is_empty() {
+            return;
+        }
+        let mut message = json!({ "role": role, "text": head(text.trim(), MAX_MESSAGE) });
+        if let Some(at) = at {
+            message["atMs"] = at.into();
+        }
+        if let Some(tool) = tool
+            .map(|tool| head(tool, MAX_TOOL_NAME))
+            .filter(|t| !t.is_empty())
+        {
+            message["toolName"] = tool.into();
+        }
+        messages.push(message);
+    };
+    for line in lines {
+        let at = string(line, "timestamp").and_then(timestamp_ms);
+        let Some(item) = completed(line) else {
+            if !items {
+                if let Some((role, text)) = legacy(line) {
+                    push(role, text, at, None);
+                }
+            }
+            continue;
+        };
+        match string(item, "type").unwrap_or_default() {
+            "UserMessage" => push("user", &user_text(item).unwrap_or_default(), at, None),
+            "AgentMessage" => push("assistant", &content_text(&item["content"]), at, None),
+            "Reasoning" => {
+                let summary: Vec<&str> = item["summary_text"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                push("thought", &summary.join("\n\n"), at, None);
+            }
+            "CommandExecution" => {
+                push("tool", &command_text(&item["command"]), at, Some("shell"));
+            }
+            "FileChange" => {
+                let paths: Vec<&str> = item["changes"]
+                    .as_object()
+                    .map(|changes| changes.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+                push("tool", &paths.join(", "), at, Some("apply_patch"));
+            }
+            "McpToolCall" => {
+                let name = format!(
+                    "{}/{}",
+                    string(item, "server").unwrap_or_default(),
+                    string(item, "tool").unwrap_or_default()
+                );
+                push("tool", &name, at, Some(&name));
+            }
+            "WebSearch" => {
+                push(
+                    "tool",
+                    string(item, "query").unwrap_or_default(),
+                    at,
+                    Some("web_search"),
+                );
+            }
+            "ImageView" => {
+                push(
+                    "tool",
+                    string(item, "path").unwrap_or_default(),
+                    at,
+                    Some("view_image"),
+                );
+            }
+            "CollabAgentToolCall" => {
+                let tool = string(item, "tool").unwrap_or("agent");
+                push("tool", tool, at, Some(tool));
+            }
+            _ => {}
+        }
+    }
+    messages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Frames `values` as Core hands a chunk over, from `offset`.
+    fn chunk(offset: u64, values: &[Value]) -> Vec<Value> {
+        let mut at = offset;
+        values
+            .iter()
+            .map(|value| {
+                let text = value.to_string();
+                let length = text.len() as u64 + 1;
+                let line = json!({ "offset": at, "length": length, "text": text });
+                at += length;
+                line
+            })
+            .collect()
+    }
+
+    fn params(source: &str, lines: Vec<Value>, state: Option<Value>) -> Value {
+        let mut params = json!({ "agentID": "codex", "sourceID": source,
+            "path": "/h/.codex/sessions/2026/11/28/rollout.jsonl", "lines": lines });
+        if let Some(state) = state {
+            params["state"] = state;
+        }
+        params
+    }
+
+    const S: &str = "019ac8f2-0000-7000-8000-000000000001";
+    const SUB: &str = "019ac8f2-0000-7000-8000-000000000002";
+
+    fn line(at: &str, kind: &str, payload: Value) -> Value {
+        json!({ "timestamp": at, "type": kind, "payload": payload })
+    }
+
+    fn item(at: &str, item: Value) -> Value {
+        line(
+            at,
+            "event_msg",
+            json!({ "type": "item_completed", "thread_id": S,
+            "turn_id": "t1", "item": item }),
+        )
+    }
+
+    fn usage_record(at: &str, response: &str, thread: &str, input: u64) -> Value {
+        line(
+            at,
+            "token_usage_record",
+            json!({ "response_id": response, "session_id": S,
+            "thread_id": thread, "turn_id": "t1", "root_turn_id": "t1",
+            "usage": { "input_tokens": input, "cached_input_tokens": 60, "cache_write_input_tokens": 0,
+                "output_tokens": 30, "reasoning_output_tokens": 10, "total_tokens": input + 30 } }),
+        )
+    }
+
+    fn session_lines() -> Vec<Value> {
+        vec![
+            line(
+                "2026-11-28T00:00:00.000Z",
+                "session_meta",
+                json!({ "id": S, "session_id": S,
+                "cwd": "/w/app", "cli_version": "0.172.0", "model_provider": "openai",
+                "base_instructions": { "text": "never-read" } }),
+            ),
+            line(
+                "2026-11-28T00:00:01.000Z",
+                "turn_context",
+                json!({ "turn_id": "t1",
+                "model": "gpt-5.5", "effort": "high", "cwd": "/w/app" }),
+            ),
+            item(
+                "2026-11-28T00:00:01.000Z",
+                json!({ "type": "UserMessage", "id": "u1",
+                "content": [{ "type": "text", "text": "Fix the build\nplease", "text_elements": [] },
+                    { "type": "local_image", "path": "/w/shot.png" }] }),
+            ),
+            item(
+                "2026-11-28T00:00:02.000Z",
+                json!({ "type": "Reasoning", "id": "r1",
+                "summary_text": ["Looking."], "raw_content": [] }),
+            ),
+            item(
+                "2026-11-28T00:00:03.000Z",
+                json!({ "type": "CommandExecution", "id": "c1",
+                "command": ["/bin/zsh", "-lc", "cargo build"], "parsed_cmd": [],
+                "aggregated_output": "ok", "exit_code": 0, "status": "completed" }),
+            ),
+            item(
+                "2026-11-28T00:00:04.000Z",
+                json!({ "type": "AgentMessage", "id": "m1",
+                "content": [{ "type": "Text", "text": "Done." }], "phase": "final_answer" }),
+            ),
+            usage_record("2026-11-28T00:00:04.000Z", "resp_1", S, 100),
+            line(
+                "2026-11-28T00:00:04.000Z",
+                "event_msg",
+                json!({ "type": "token_count",
+                "info": null, "rate_limits": { "limit_id": "codex", "plan_type": "plus",
+                    "primary": { "used_percent": 12.5, "window_minutes": 300, "resets_at": 1_795_840_000 },
+                    "secondary": null } }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn scans_sessions_calls_spans_and_limits() {
+        let lines = chunk(100, &session_lines());
+        let answer = scan(&params("sessions", lines.clone(), None)).expect("scan");
+        assert_eq!(
+            answer["sessions"],
+            json!([{ "sessionID": S, "cwd": "/w/app", "agentVersion": "0.172.0",
+                "startedAtMs": 1_795_824_000_000_i64, "updatedAtMs": 1_795_824_004_000_i64,
+                "titleRange": { "start": lines[2]["offset"],
+                    "end": lines[2]["offset"].as_u64().unwrap() + lines[2]["length"].as_u64().unwrap() } }])
+        );
+        assert_eq!(
+            answer["calls"],
+            json!([{ "key": "resp_1", "sessionID": S, "startedAtMs": 1_795_824_004_000_i64,
+                "tokens": { "input": 40, "output": 30, "cacheRead": 60, "reasoning": 10 },
+                "compaction": false, "model": "gpt-5.5", "effort": "high", "provider": "openai",
+                "range": { "start": lines[6]["offset"],
+                    "end": lines[6]["offset"].as_u64().unwrap() + lines[6]["length"].as_u64().unwrap() } }])
+        );
+        let texts: Vec<&Value> = answer["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|span| &span["text"])
+            .collect();
+        assert_eq!(texts, vec!["Fix the build\nplease", "Done."]);
+        assert_eq!(
+            answer["rateLimits"],
+            json!({ "atMs": 1_795_824_004_000_i64, "plan": "plus", "windows": [
+                { "id": "primary", "usedPercent": 12.5, "windowMinutes": 300,
+                  "resetsAtMs": 1_795_840_000_000_i64 }] })
+        );
+        assert!(!answer.to_string().contains("never-read"));
+
+        // The next chunk has no session_meta: the state still knows the
+        // session and its model, and the start and title stay reported.
+        let next = scan(&params(
+            "sessions",
+            chunk(
+                9000,
+                &[
+                    item(
+                        "2026-11-28T01:00:00.000Z",
+                        json!({ "type": "UserMessage", "id": "u2",
+                        "content": [{ "type": "text", "text": "more" }] }),
+                    ),
+                    usage_record("2026-11-28T01:00:01.000Z", "resp_2", S, 200),
+                    line(
+                        "2026-11-28T01:00:02.000Z",
+                        "compacted",
+                        json!({ "compaction_response_id": "resp_2", "message": "summary" }),
+                    ),
+                ],
+            ),
+            Some(answer["state"].clone()),
+        ))
+        .expect("next");
+        let session = &next["sessions"][0];
+        assert!(session.get("startedAtMs").is_none());
+        assert!(session.get("titleRange").is_none());
+        assert_eq!(session["updatedAtMs"], 1_795_827_602_000_i64);
+        assert_eq!(next["calls"][0]["model"], "gpt-5.5");
+        assert_eq!(next["calls"][0]["compaction"], true);
+        assert!(next.get("rateLimits").is_none());
+        assert!(!next["state"].to_string().contains("more"));
+    }
+
+    #[test]
+    fn a_subagent_file_adds_calls_to_its_session_as_a_thread() {
+        let answer = scan(&params(
+            "archived",
+            chunk(
+                0,
+                &[
+                    line(
+                        "2026-11-28T00:00:00.000Z",
+                        "session_meta",
+                        json!({ "id": SUB,
+                        "session_id": S, "parent_thread_id": S, "cwd": "/w/app",
+                        "model_provider": "my-proxy" }),
+                    ),
+                    line(
+                        "2026-11-28T00:00:01.000Z",
+                        "turn_context",
+                        json!({ "model": "gpt-5.5-mini", "effort": null }),
+                    ),
+                    usage_record("2026-11-28T00:00:02.000Z", "resp_s", SUB, 5),
+                ],
+            ),
+            None,
+        ))
+        .expect("scan");
+        assert_eq!(answer["sessions"], json!([]));
+        let call = &answer["calls"][0];
+        assert_eq!(call["sessionID"], S);
+        assert_eq!(call["threadID"], SUB);
+        assert_eq!(call["model"], "gpt-5.5-mini");
+        // A provider the user named is not a models.dev ID.
+        assert!(call.get("provider").is_none());
+        assert!(call.get("effort").is_none());
+    }
+
+    #[test]
+    fn a_fork_names_the_session_it_came_from() {
+        let answer = scan(&params(
+            "sessions",
+            chunk(
+                0,
+                &[line(
+                    "2026-11-28T00:00:00.000Z",
+                    "session_meta",
+                    json!({ "id": SUB,
+                    "session_id": SUB, "forked_from_id": S, "cwd": "/w" }),
+                )],
+            ),
+            None,
+        ))
+        .expect("scan");
+        assert_eq!(answer["sessions"][0]["sessionID"], SUB);
+        assert_eq!(answer["sessions"][0]["parentSessionID"], S);
+    }
+
+    #[test]
+    fn older_files_record_the_conversation_as_events() {
+        let values = [
+            line(
+                "2026-11-28T00:00:00.000Z",
+                "session_meta",
+                json!({ "id": S, "cwd": "/w" }),
+            ),
+            line(
+                "2026-11-28T00:00:01.000Z",
+                "event_msg",
+                json!({ "type": "user_message", "message": "hello" }),
+            ),
+            line(
+                "2026-11-28T00:00:02.000Z",
+                "event_msg",
+                json!({ "type": "agent_message", "message": "hi" }),
+            ),
+        ];
+        let answer = scan(&params("sessions", chunk(0, &values), None)).expect("scan");
+        assert_eq!(answer["spans"].as_array().map(Vec::len), Some(2));
+        assert!(answer["sessions"][0].get("titleRange").is_some());
+        // Once a file records items, the events would repeat them.
+        let state = json!({ "v": 1, "session": S, "started": true, "titled": true, "items": true });
+        let later =
+            scan(&params("sessions", chunk(500, &values[1..]), Some(state))).expect("later");
+        assert_eq!(later["spans"], json!([]));
+    }
+
+    #[test]
+    fn refuses_other_sources_and_skips_bad_lines() {
+        assert!(scan(&params("projects", Vec::new(), None)).is_err());
+        let lines = vec![
+            json!({ "offset": 0, "length": 4, "text": "{no" }),
+            json!({ "offset": 4, "length": 0, "text": "{}" }),
+        ];
+        let answer = scan(&params(
+            "sessions",
+            lines,
+            Some(json!({ "v": 9, "session": S })),
+        ))
+        .expect("scan");
+        assert_eq!(answer["sessions"], json!([]));
+        assert_eq!(
+            answer["state"],
+            json!({ "v": 1, "started": false, "titled": false, "items": false })
+        );
+    }
+
+    #[test]
+    fn reads_titles_and_messages() {
+        let text =
+            |values: &[Value]| -> Vec<String> { values.iter().map(Value::to_string).collect() };
+        let lines = text(&session_lines());
+        let answer = read(
+            &json!({ "agentID": "codex", "sourceID": "sessions", "mode": "titles",
+            "items": [
+                { "path": "/p", "lines": [lines[2]] },
+                { "path": "/p", "lines": text(&[line("2026-11-28T00:00:00.000Z", "event_msg",
+                    json!({ "type": "user_message", "message": "old\nstyle" }))]) },
+                { "path": "/p", "lines": [] }
+            ] }),
+        )
+        .expect("titles");
+        assert_eq!(
+            answer,
+            json!({ "items": [{ "title": "Fix the build please" }, { "title": "old style" }, {}] })
+        );
+
+        let answer = read(
+            &json!({ "agentID": "codex", "sourceID": "archived", "mode": "messages",
+            "items": [{ "path": "/p", "lines": lines }] }),
+        )
+        .expect("messages");
+        let messages = answer["items"][0]["messages"].as_array().expect("messages");
+        let roles: Vec<&Value> = messages.iter().map(|m| &m["role"]).collect();
+        assert_eq!(roles, vec!["user", "thought", "tool", "assistant"]);
+        assert_eq!(
+            messages[2],
+            json!({ "role": "tool", "text": "cargo build", "toolName": "shell",
+                "atMs": 1_795_824_003_000_i64 })
+        );
+        assert!(read(
+            &json!({ "agentID": "codex", "sourceID": "sessions", "mode": "x", "items": [] })
+        )
+        .is_err());
+    }
+}
