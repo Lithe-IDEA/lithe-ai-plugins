@@ -14,8 +14,9 @@
 
 > **兼容性**：按插件契约 v0（`schemaVersion: 0`、`pluginAPIVersion: 0`）编写。需要支持 Agent 能力（API-45）的桌面端：
 > [1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，固定了
-> [Lithe-core-rust#216](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/216) 的 Core，还没有桌面端版本包含它。
-> 较早的桌面端不认识 `agents` 能力和 `agents.*` 权限，会拒绝安装，所以 0.1.0 作为预发布版本发布，不进 Lithe Store。
+> [Lithe-core-rust#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217) 的 Core（在 #216 之后，命令安装也服务 Agent 的命令行工具），
+> 还没有桌面端版本包含它。较早的桌面端不认识 `agents` 能力和 `agents.*` 权限，会拒绝安装；只有 #216 的 Core 会拒绝只为 Agent 的命令行工具声明的安装方式。
+> 所以 0.1.0 和 0.2.0 都作为预发布版本发布，不进 Lithe Store。
 > 按 Codex CLI 0.172.0 的真实输出核对过。
 
 ## 功能
@@ -26,6 +27,7 @@
 | 权限 | Codex 要运行命令、改文件或要更多权限时在 Lithe 里询问：允许、本会话内都允许、拒绝。没有进行中的一轮或已有 16 个请求在等时，按拒绝回答，不让 CLI 一直等 |
 | 额度 | Codex 上报的账号额度窗口（主窗口和次窗口）的已用比例、窗口长度和重置时间，以及套餐类型，交给 Lithe 和 Agent Hub 显示 |
 | 终端 | 在 Lithe 的终端里直接运行 `codex`；“更新”运行 `codex update` |
+| 安装 CLI | 找不到 `codex` 时，Lithe 提示并打开插件管理，在 Codex 的 Agent 卡片上用 npm 安装 `@openai/codex`：装进 Lithe 为插件管理的目录，或装到 npm 的全局目录；运行前显示完整命令行、会联网和安装位置，用户确认后才运行 |
 | 会话记录 | 读 `~/.codex/sessions` 和 `~/.codex/archived_sessions` 下的 `**/*.jsonl`（设置了 `CODEX_HOME` 时读它下面的同名目录），给 Lithe 的用量统计、历史列表和全文搜索：每次模型调用的模型、输入、输出和缓存读取；会话标题（第一句提示词）、工作目录、CLI 版本、从哪个会话分叉；子代理线程的调用归到启动它的会话 |
 | Agent Hub 资源 | 指令（`AGENTS.override.md`、`AGENTS.md` 和 `project_doc_fallback_filenames`）、MCP 服务器（按 `enabled` 标出停用）、技能（按 `skills.config` 标出停用）、子代理（`[agents.*]` 和 `agents/*.toml`）、自定义提示词（`/prompts:<名字>`）、Hooks（`hooks.json` 和 `notify`）、规则（`rules/*.rules`、审批和沙盒策略）、`shell_environment_policy.set` 的变量名 |
 | Agent Hub 模型与供应商 | 当前模型和它来自哪个配置文件或配置档（`profile`）；当前供应商、内置的 OpenAI 和 `model_providers` 里自定义的供应商，地址和存放密钥的环境变量名；配置档列表 |
@@ -54,6 +56,7 @@
 | `agents.run` | 在终端里运行 `codex` 和 `codex update` |
 | `agents.sessions.read` | 用户在 **设置 → AI → Agent** 里打开“读取会话文件”后，Core 读取会话文件，交给 `codex.sessions.scan` 和 `codex.sessions.read` 解析 |
 | `backend.launch` | 启动后端 |
+| `commands.install` | 用户在插件管理里确认后，用 npm 安装 `codex`（`commandInstallers`），不做别的 |
 | `workspace.metadata` | 列出打开的项目文件夹（`lithe/host/workspace/getFolders`），读取项目里的 Codex 配置 |
 
 `pluginFunctions.exports` 导出 `agentHub.describe`、`agentHub.resources`、`agentHub.providers`（版本 1，`workspace` 上下文），
@@ -74,6 +77,10 @@
   Codex 向用户提问（`item/tool/requestUserInput`）时拒绝请求，两种都在会话里给出提示；其他请求按不支持拒绝。
 - 事件每批最多 256 个发给 Core；Core 拒收一批时逐个重发，其余事件照样到达，被拒的权限请求按拒绝回答 CLI。
 - 额度来自 `account/rateLimits/updated`：每次更新只带变化的窗口，后端每次都把见过的所有窗口一起上报，最多 8 个。
+- `codex` 按工具定义查找：先 `PATH`，再 Homebrew、`/usr/local` 和 Lithe 为本插件装过的目录。npm 装的 `codex` 是指向
+  `lib/node_modules/@openai/codex/bin/codex.js` 的链接，这个入口也是工具定义的布局，所以 nvm 或 npm 前缀下装的 `codex` 能认出安装位置。
+  安装方式（`commandInstallers`）用插件自己定义的 `npm` 运行 `npm install --global @openai/codex`；装进 Lithe 管理的目录时加
+  `--prefix <目录>`，命令在它的 `bin` 下；装到 npm 默认位置时，用 `npm prefix --global` 找到 `bin`。
 - 会话记录按 Core 切好的整行解析。Codex 每次模型调用写一行 `token_usage_record`，对话在 `item_completed` 事件里；
   较早的文件没有这两种行，就按旧格式的事件读出对话，但不计用量。跨块的状态只有 ID、模型设置和几个标记，交还 Core 保存。
   OpenAI 把缓存命中算在输入里，Lithe 的“输入”是去掉缓存读取后的部分；推理 Token 算在输出里。
@@ -112,7 +119,8 @@
 
 ## 安装
 
-1. 先安装 [Codex CLI](https://github.com/openai/codex)，在终端里运行一次 `codex` 完成登录。
+1. 先安装 [Codex CLI](https://github.com/openai/codex)，在终端里运行一次 `codex` 完成登录。也可以先装插件：找不到 `codex` 时，
+   插件管理的 Codex 卡片上有“安装”（需要 npm），装好后仍要在终端里运行一次 `codex` 登录。
 2. 从 [Releases](https://github.com/Lithe-IDEA/lithe-plugin-codex/releases) 下载对应平台的包：macOS 用 `codex-<版本>-darwin.zip`，
    Windows x64 用 `codex-<版本>-windows-x64.zip`，Windows ARM64 用 `codex-<版本>-windows-arm64.zip`。
 3. 在 Lithe 中打开 **设置 → 插件**，点击页面标题栏右侧的 **从文件安装…**，选中这个 zip，核对 SHA-256 和权限后确认。
@@ -154,7 +162,7 @@ cd backend && CODEX_DIR=~/.codex cargo test real_ -- --ignored --nocapture
 1. 修改 `io.github.lithe-idea.codex/plugin.json` 和 `backend/Cargo.toml` 的版本：修复升修订号，加功能升次版本号。
    新功能要求还没有发布的宿主能力时照样升次版本号，作为预发布版本发布。合入 `main`。
 2. 推送同名标签 `v<版本>`。`Release` 工作流核对标签与版本一致、打包并发布 Release（说明里附 SHA-256 和 `docs/releases/v<版本>.md`）。
-   `release.yml` 里 `PRERELEASE_TAGS` 列出的版本标为预发布：目前是依赖 API-45 桌面端的 `v0.1.0`。
+   `release.yml` 里 `PRERELEASE_TAGS` 列出的版本标为预发布：目前是依赖 API-45 桌面端的 `v0.1.0` 和 `v0.2.0`。
 3. Lithe Store 的自动追踪会发现稳定版本并开合并请求；预发布版本需要时在 Store 中手工提交条目。
 
 ## 许可

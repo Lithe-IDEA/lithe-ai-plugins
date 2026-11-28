@@ -73,7 +73,9 @@ jobs:
           # v0.1.0 contributes an agent (API-45, Lithe-core-rust#216,
           # 1lck/Lithe-IDEA#2492), which no desktop release has yet; older hosts
           # reject the agents permissions, so it is published as a pre-release.
-          PRERELEASE_TAGS: v0.1.0
+          # v0.2.0 adds an installer of the agent's CLI, which needs the Core of
+          # Lithe-core-rust#217 as well.
+          PRERELEASE_TAGS: v0.1.0 v0.2.0
         run: |
           prerelease=false
           for tag in $PRERELEASE_TAGS; do

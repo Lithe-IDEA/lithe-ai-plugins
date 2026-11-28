@@ -21,6 +21,7 @@
 | ID | 能力 | macOS | Windows | 最近验证 |
 | --- | --- | --- | --- | --- |
 | `codex-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答和思考摘要、工具调用、计划、审批、用量、额度、取消、继续 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用 Codex CLI 0.172.0 在空的 `CODEX_HOME` 下跑通了握手和打开线程（插件 0.1.0）；还没有在 Lithe 里运行过 |
+| `codex-cli-install` | 找不到 `codex` 时从插件管理用 npm 安装，装好的 `codex` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
 | `codex-terminal` | 在 Lithe 终端里运行 `codex`、`codex update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
 | `codex-session-records` | 会话文件交给 Lithe 统计用量、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败（插件 0.1.0）；还没有在 Lithe 里运行过 |
 | `codex-agent-hub` | 为 Agent Hub 提供资源、模型和供应商 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值（插件 0.1.0）；还没有和 Agent Hub 一起在 Lithe 里运行过 |
@@ -87,6 +88,37 @@
 1. 在 **设置 → 工具** 里能看到 Codex 和它的版本；没装时提示安装。Windows 上用 npm 安装的 `codex.cmd` 也要能找到。
 2. 在终端中打开：Lithe 的终端里出现 Codex 的界面，工作目录是当前项目。
 3. 点“更新”：终端里运行 `codex update`，结束后版本号刷新。
+
+## codex-cli-install
+
+**能力**：`commandInstallers` 声明安装 `codex` 的方式，工具是插件自己定义的 `npm`：
+
+- 默认位置：`npm install --global @openai/codex`，装好后用 `npm prefix --global` 加 `bin` 找到命令；
+- Lithe 管理的目录：`npm install --global --prefix <目录> @openai/codex`，命令在 `<目录>/bin`，卸载插件时一起删除；
+- 两种都会联网，用户在插件管理里看到完整命令行、会联网和安装位置并确认后才运行。
+
+Agent 工具窗口找不到 `codex` 时提示并打开插件管理里的本插件，Codex 的 Agent 卡片上显示缺少的命令和“安装”。
+工具定义多了 npm 的入口布局 `lib/node_modules/@openai/codex/bin/codex.js`，nvm 或任意 npm 前缀下装的 `codex` 都能认出安装位置。
+
+**证据**：`plugin.json` 的 `commandInstallers`、`requires.commandInstallers`、权限 `commands.install`；
+`the_manifest_passes_cores_validation` 核对安装的命令就是 Agent 工具的命令、npm 入口是这个工具的布局，并交给 #217 Core 的清单校验。
+宿主一侧在 #2492 里有测试：受管目录里装好的命令行工具能被解析，缺少时 Agent 窗口打开插件管理的对应插件。
+
+**依赖的宿主能力**：命令安装（`commandInstallers` 0 内为 Agent 命令行工具的补充，
+[Lithe-core-rust#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217)）和 #2492 的桌面端。
+
+**Windows**：npm 在 Windows 上把命令放在前缀目录本身（`codex.cmd`），没有 `bin`，安装方式的目录只能写一个，
+所以 `npm` 的布局只声明 macOS 和 Linux，Windows 上不提供安装，仍需用户自己安装。
+
+**最近验证**：2026-11-28，macOS（Apple Silicon），插件 0.2.0。`cargo test --locked`、`cargo clippy --all-targets -- -D warnings` 通过。
+还没有装进 Lithe 安装过。
+
+**验证方法**（macOS）：
+
+1. 在没有 `codex` 的环境（或把它移出 `PATH`）里用包含 #2492 的桌面端安装插件包。
+2. Agent 工具窗口选择 Codex 开始会话：提示找不到命令行工具，点“打开插件管理”到本插件的功能页，Codex 卡片显示缺少 `codex` 和“安装”。
+3. 选 Lithe 管理的目录安装：确认框里有完整命令行、会联网和目录；装完卡片不再显示缺少，Agent 会话能开始，**设置 → 工具** 里有版本。
+4. 卸载插件后，受管目录被删除。
 
 ## codex-session-records
 

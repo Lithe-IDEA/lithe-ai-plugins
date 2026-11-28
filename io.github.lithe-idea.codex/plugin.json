@@ -2,16 +2,18 @@
   "schemaVersion": 0,
   "id": "io.github.lithe-idea.codex",
   "displayName": "Codex",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "pluginAPIVersion": 0,
   "requires": {
     "agents": 0,
     "backend": 0,
+    "commandInstallers": 0,
     "pluginFunctions": 0,
     "toolDefinitions": 0
   },
   "requiresTools": [
-    "io.github.lithe-idea.codex:codex"
+    "io.github.lithe-idea.codex:codex",
+    "io.github.lithe-idea.codex:npm"
   ],
   "vendor": {
     "id": "io.github.lithe-idea",
@@ -24,6 +26,7 @@
     "agents.run",
     "agents.sessions.read",
     "backend.launch",
+    "commands.install",
     "workspace.metadata"
   ],
   "activationEvents": [
@@ -107,6 +110,13 @@
           ]
         },
         {
+          "path": "lib/node_modules/@openai/codex/bin/codex.js",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
           "path": "bin/codex.exe",
           "platforms": [
             "windows"
@@ -161,6 +171,84 @@
         "${executable}",
         "${arguments}"
       ]
+    },
+    {
+      "id": "io.github.lithe-idea.codex:npm",
+      "displayName": "npm",
+      "executableLayouts": [
+        {
+          "path": "lib/node_modules/npm/bin/npm-cli.js",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
+          "path": "bin/npm",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        }
+      ],
+      "executables": [
+        {
+          "id": "shell",
+          "kind": "command",
+          "command": "npm"
+        }
+      ],
+      "version": {
+        "arguments": [
+          "--version"
+        ],
+        "pattern": "(\\d+(?:\\.\\d+)*)"
+      },
+      "commands": [
+        "npm"
+      ],
+      "launch": [
+        "${executable}",
+        "${arguments}"
+      ]
+    }
+  ],
+  "commandInstallers": [
+    {
+      "id": "codex",
+      "commands": [
+        "codex"
+      ],
+      "tool": "io.github.lithe-idea.codex:npm",
+      "arguments": [
+        "install",
+        "--global",
+        "@openai/codex"
+      ],
+      "mayUseNetwork": true,
+      "targets": {
+        "managed": {
+          "arguments": [
+            "install",
+            "--global",
+            "--prefix",
+            "${installDirectory}",
+            "@openai/codex"
+          ],
+          "commandDirectory": "bin"
+        },
+        "toolDefault": {
+          "directory": [
+            {
+              "arguments": [
+                "prefix",
+                "--global"
+              ],
+              "append": "bin"
+            }
+          ]
+        }
+      }
     }
   ],
   "backend": {
