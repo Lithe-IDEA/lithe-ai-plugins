@@ -1,0 +1,135 @@
+//! One native session: the translator's effects sent through the host.
+//!
+//! Lines go to the CLI and events to Core in batches of 256, the most one
+//! request takes. Core refuses a whole batch when one event is wrong; the
+//! events are then sent one at a time, so the rest still reach the user, and
+//! a refused permission request is denied to the CLI instead of left waiting.
+//! Diagnostics carry only a category code, once per code and session.
+
+use std::collections::HashSet;
+
+use lithe_plugin_sdk::{
+    AgentSession, AgentSessionHandle, AgentSessionStart, Diagnostics, FunctionError, PluginError,
+};
+
+use crate::launch::AGENT;
+use crate::translate::{Effects, Translator};
+
+/// Lines or events one host request takes.
+const BATCH: usize = 256;
+/// Core's answer when the session already ended.
+const SESSION_GONE: i64 = -32016;
+
+pub struct ClaudeSession {
+    handle: AgentSessionHandle,
+    diagnostics: Diagnostics,
+    translator: Translator,
+    noted: HashSet<&'static str>,
+}
+
+impl ClaudeSession {
+    /// Starts translating `start`'s session; the CLI is asked to open its
+    /// control channel at once, before the user's first prompt.
+    pub fn start(
+        start: AgentSessionStart,
+        handle: AgentSessionHandle,
+        diagnostics: Diagnostics,
+    ) -> Result<Box<dyn AgentSession>, FunctionError> {
+        if start.agent_id != AGENT {
+            return Err(PluginError::new(
+                "claude.session.unknownAgent",
+                "This plugin translates only the claude agent.",
+            )
+            .into());
+        }
+        let mut session = Self {
+            handle,
+            diagnostics,
+            translator: Translator::default(),
+            noted: HashSet::new(),
+        };
+        let initialize = session.translator.initialize();
+        session.write(&[initialize])?;
+        Ok(Box::new(session))
+    }
+
+    fn note(&mut self, code: &'static str) {
+        if self.noted.insert(code) {
+            // A diagnostic that cannot be sent has nowhere else to go.
+            let _ = self.diagnostics.degraded("notification", code, None);
+        }
+    }
+
+    fn write(&mut self, lines: &[String]) -> Result<(), FunctionError> {
+        for batch in lines.chunks(BATCH) {
+            if let Err(error) = self.handle.write(batch) {
+                if error.rpc_code() == Some(SESSION_GONE) {
+                    return Ok(());
+                }
+                self.note("session.writeFailed");
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, effects: Effects) -> Result<(), FunctionError> {
+        self.write(&effects.writes)?;
+        let mut denials = Vec::new();
+        for batch in effects.events.chunks(BATCH) {
+            let Err(error) = self.handle.report(batch) else {
+                continue;
+            };
+            if error.rpc_code() == Some(SESSION_GONE) {
+                return Ok(());
+            }
+            self.note("session.eventRefused");
+            for event in batch {
+                if self.handle.report(std::slice::from_ref(event)).is_err() {
+                    denials.extend(self.translator.refused(event).writes);
+                }
+            }
+        }
+        self.write(&denials)
+    }
+}
+
+impl AgentSession for ClaudeSession {
+    fn output(&mut self, lines: Vec<String>) -> Result<(), FunctionError> {
+        let effects = self.translator.output(&lines);
+        self.apply(effects)
+    }
+
+    fn prompt(&mut self, turn: u64, text: String) -> Result<(), FunctionError> {
+        let effects = self.translator.prompt(turn, &text);
+        let sent = self.apply(effects);
+        if sent.is_err() {
+            // The SDK ends the turn as failed.
+            self.translator.abandon();
+        }
+        sent
+    }
+
+    fn cancel(&mut self, turn: u64) -> Result<(), FunctionError> {
+        let effects = self.translator.cancel(turn);
+        self.apply(effects)
+    }
+
+    fn decide_permission(
+        &mut self,
+        _turn: u64,
+        permission: String,
+        option: String,
+    ) -> Result<(), FunctionError> {
+        let effects = self.translator.decide(&permission, &option);
+        self.apply(effects)
+    }
+
+    fn exited(&mut self, _exit_code: Option<i64>) {
+        let effects = self.translator.exited();
+        if !effects.events.is_empty() {
+            // The session is over; a refusal has no one left to tell.
+            let _ = self.handle.report(&effects.events);
+        }
+    }
+}

@@ -1,0 +1,359 @@
+//! Claude Code backend: native sessions over the CLI's stream-json
+//! protocol, Claude Code's session files as Lithe usage records, and what
+//! Claude Code is configured with, for Agent Hub.
+//!
+//! Core starts and stops the CLI; this backend gives its command line,
+//! translates each line it writes into session events, and turns the
+//! user's prompts and permission answers back into lines for it. The
+//! backend keeps nothing on disk: the scan state of the session files is
+//! Core's to store.
+
+// The SDK's handler and host-request signatures return its `FunctionError`
+// and `SdkError` by value; their size is the SDK's to choose.
+#![allow(clippy::result_large_err)]
+
+#[cfg(test)]
+mod core_cache;
+mod hub;
+mod launch;
+mod records;
+mod session;
+mod text;
+mod translate;
+mod usage;
+
+use lithe_plugin_sdk::{Backend, Context, FunctionError, SdkError};
+use serde_json::Value;
+
+use crate::session::ClaudeSession;
+
+const SCAN: &str = "claude.sessions.scan";
+const READ: &str = "claude.sessions.read";
+const RESOURCES: &str = "agentHub.resources";
+const PROVIDERS: &str = "agentHub.providers";
+
+/// The local folders of the calling context; none without one.
+fn folders(context: &Context) -> Result<Vec<hub::Folder>, FunctionError> {
+    let Some(workspace) = context.workspace_context() else {
+        return Ok(Vec::new());
+    };
+    let answer = context.host().workspace().get_folders(workspace)?;
+    Ok(hub::folders(&answer))
+}
+
+/// Logs how many files could not be read, never which.
+fn note_unreadable(context: &Context, operation: &str, unreadable: u64) {
+    if unreadable > 0 {
+        // A diagnostic that cannot be sent has nowhere else to go.
+        let _ = context
+            .diagnostics()
+            .degraded(operation, "hub.unreadableFiles", Some(unreadable));
+    }
+}
+
+fn backend() -> Result<Backend, SdkError> {
+    let mut backend = Backend::new("claude-code").version(env!("CARGO_PKG_VERSION"));
+    let diagnostics = backend.handle().diagnostics();
+    backend
+        .function("claude.launch", |params, _| launch::launch(&params))?
+        .function(SCAN, |params, _| records::scan(&params))?
+        .function(READ, |params, _| records::read(&params))?
+        // Core scans every changed session file and reads titles for every
+        // list it shows; failures and degradations are still logged.
+        .suppress_success_diagnostics(SCAN)?
+        .suppress_success_diagnostics(READ)?
+        .function("agentHub.describe", |_, _| Ok(hub::describe()))?
+        .function(RESOURCES, |_: Value, context| {
+            let (answer, unreadable) =
+                hub::resources(&hub::Places::of_this_user(), &folders(context)?);
+            note_unreadable(context, RESOURCES, unreadable);
+            Ok(answer)
+        })?
+        .function(PROVIDERS, |_: Value, context| {
+            let (answer, unreadable) =
+                hub::providers(&hub::Places::of_this_user(), &folders(context)?);
+            note_unreadable(context, PROVIDERS, unreadable);
+            Ok(answer)
+        })?
+        .on_agent_sessions(move |start, handle| {
+            ClaudeSession::start(start, handle, diagnostics.clone())
+        });
+    Ok(backend)
+}
+
+fn main() {
+    match backend() {
+        Ok(backend) => std::process::exit(backend.listen()),
+        Err(_) => std::process::exit(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    /// plugin.json passes the validation Core runs when the plugin is installed.
+    #[test]
+    fn the_manifest_passes_cores_validation() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../io.github.lithe-idea.claude-code/plugin.json"
+        );
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("plugin.json"))
+                .expect("JSON");
+        let mut unknown = manifest.clone();
+        unknown["permissions"]
+            .as_array_mut()
+            .expect("permissions")
+            .push("agents.unknown".into());
+        assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
+        assert_eq!(manifest["agents"][0]["id"], launch::AGENT);
+        assert_eq!(manifest["agents"][0]["tool"], launch::TOOL);
+        assert_eq!(
+            manifest["agents"][0]["sessionSources"][0]["id"],
+            records::SOURCE
+        );
+        assert_eq!(manifest["agents"][0]["sessionSources"][0]["scan"], SCAN);
+        assert_eq!(manifest["agents"][0]["sessionSources"][0]["read"], READ);
+        if let Err(rejection) = lithe_plugin_manifest::validate_manifest_value(manifest) {
+            panic!("{rejection:?}");
+        }
+    }
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// Core's side of one backend session over in-process pipes. Every wait
+    /// is bounded, so a broken session fails instead of hanging.
+    struct Core {
+        input: io::PipeWriter,
+        frames: mpsc::Receiver<Value>,
+        /// Lines written to the CLI, in order.
+        written: Vec<String>,
+        /// Events reported to Core, in order.
+        events: Vec<Value>,
+        next_id: i64,
+    }
+
+    fn read_frame(reader: &mut impl BufRead) -> Option<Value> {
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                length = value.parse().ok();
+            }
+        }
+        let mut body = vec![0; length?];
+        reader.read_exact(&mut body).ok()?;
+        serde_json::from_slice(&body).ok()
+    }
+
+    impl Core {
+        fn start() -> Self {
+            let backend = backend().expect("registered");
+            let (backend_input, input) = io::pipe().expect("input pipe");
+            let (output, backend_output) = io::pipe().expect("output pipe");
+            thread::spawn(move || backend.serve(backend_input, backend_output));
+            let (sender, frames) = mpsc::channel();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(output);
+                while let Some(frame) = read_frame(&mut reader) {
+                    if sender.send(frame).is_err() {
+                        return;
+                    }
+                }
+            });
+            let mut core = Self {
+                input,
+                frames,
+                written: Vec::new(),
+                events: Vec::new(),
+                next_id: 1,
+            };
+            let capabilities = json!({ "experimental": {
+                "litheFunctions": { "versions": [0] },
+                "litheLogging": { "versions": [0] }
+            }});
+            core.send(json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": { "rootUri": "file:///tmp/state/", "capabilities": capabilities } }));
+            core.until(|frame, _| frame["id"] == 0 && frame.get("method").is_none());
+            core
+        }
+
+        fn send(&mut self, message: Value) {
+            let body = message.to_string();
+            write!(self.input, "Content-Length: {}\r\n\r\n{body}", body.len())
+                .expect("write to the backend");
+        }
+
+        fn notify(&mut self, method: &str, params: Value) {
+            self.send(json!({ "jsonrpc": "2.0", "method": method, "params": params }));
+        }
+
+        /// What Core answers each host request.
+        fn host_answer(&mut self, method: &str, params: &Value) -> Value {
+            match method {
+                "lithe/host/agents/write" => {
+                    assert_eq!(params["session"], "agent-1");
+                    for line in params["lines"].as_array().expect("lines") {
+                        self.written
+                            .push(line.as_str().expect("a line").to_string());
+                    }
+                    json!({})
+                }
+                "lithe/host/agents/report" => {
+                    assert_eq!(params["session"], "agent-1");
+                    self.events
+                        .extend(params["events"].as_array().expect("events").iter().cloned());
+                    json!({})
+                }
+                "lithe/host/workspace/getFolders" => json!({ "folders": [] }),
+                other => panic!("unexpected host request {other}"),
+            }
+        }
+
+        /// Answers host requests until `done` accepts a frame, which it returns.
+        fn until(&mut self, mut done: impl FnMut(&Value, &Self) -> bool) -> Value {
+            loop {
+                let frame = self
+                    .frames
+                    .recv_timeout(WAIT)
+                    .expect("a frame from the backend in time");
+                if let (Some(method), Some(id)) = (frame["method"].as_str(), frame.get("id")) {
+                    let id = id.clone();
+                    let method = method.to_string();
+                    let result = self.host_answer(&method, &frame["params"]);
+                    self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+                }
+                if done(&frame, self) {
+                    return frame;
+                }
+            }
+        }
+
+        fn call(&mut self, function: &str, params: Value) -> Value {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.send(
+                json!({ "jsonrpc": "2.0", "id": id, "method": "lithe/function/invoke",
+                "params": { "functionID": function, "operationID": format!("op-{id}"),
+                    "params": params, "context": { "contextID": "w1", "generation": 1 } } }),
+            );
+            self.until(|frame, _| frame["id"] == id && frame.get("method").is_none())
+        }
+
+        fn event(&self, kind: &str) -> Option<&Value> {
+            self.events.iter().find(|event| event["kind"] == kind)
+        }
+    }
+
+    #[test]
+    fn launch_answers_the_tool_and_refuses_other_agents() {
+        let mut core = Core::start();
+        let answer = core.call(
+            "claude.launch",
+            json!({ "agentID": "claude", "cwd": "/w", "resume": "0b5a-41" }),
+        );
+        let arguments = answer["result"]["arguments"].as_array().expect("arguments");
+        assert_eq!(answer["result"]["executable"]["tool"], launch::TOOL);
+        assert!(arguments.ends_with(&[json!("--resume"), json!("0b5a-41")]));
+        let refused = core.call("claude.launch", json!({ "agentID": "codex", "cwd": "/w" }));
+        assert_eq!(
+            refused["error"]["data"]["code"],
+            "claude.launch.unknownAgent"
+        );
+
+        // Without open folders the hub still learns the agent and its provider.
+        let described = core.call("agentHub.describe", json!({}));
+        assert_eq!(described["result"]["agents"][0]["agentID"], "claude");
+        let providers = core.call(PROVIDERS, json!({}));
+        assert_eq!(providers["result"]["agents"][0]["agentID"], "claude");
+    }
+
+    /// One native session end to end: Core starts it, the backend opens the
+    /// CLI's control channel, a prompt becomes a user line, the CLI's
+    /// answer becomes events, and a permission round-trips.
+    #[test]
+    fn a_native_session_translates_both_ways() {
+        let mut core = Core::start();
+        core.notify(
+            "lithe/host/agents/didStart",
+            json!({ "session": "agent-1", "agentID": "claude", "cwd": "/w" }),
+        );
+        core.until(|_, core| !core.written.is_empty());
+        let initialize: Value = serde_json::from_str(&core.written[0]).expect("JSON");
+        assert_eq!(initialize["type"], "control_request");
+        assert_eq!(initialize["request"]["subtype"], "initialize");
+
+        core.notify(
+            "lithe/host/agents/didPrompt",
+            json!({ "session": "agent-1", "turn": 1, "text": "list files" }),
+        );
+        core.until(|_, core| core.written.len() >= 2);
+        let prompt: Value = serde_json::from_str(&core.written[1]).expect("JSON");
+        assert_eq!(prompt["type"], "user");
+        assert_eq!(prompt["message"]["content"][0]["text"], "list files");
+
+        let lines = [
+            json!({ "type": "system", "subtype": "init", "session_id": "0b5a-41",
+                "model": "claude-opus-5-5", "claude_code_version": "2.1.0" }),
+            json!({ "type": "control_request", "request_id": "r1", "request": {
+                "subtype": "can_use_tool", "tool_name": "Bash",
+                "input": { "command": "ls" }, "tool_use_id": "t1" } }),
+        ];
+        core.notify(
+            "lithe/host/agents/didOutput",
+            json!({ "session": "agent-1",
+                "lines": lines.iter().map(Value::to_string).collect::<Vec<_>>() }),
+        );
+        core.until(|_, core| core.event("permissionRequested").is_some());
+        assert_eq!(
+            core.event("session").expect("session")["agentSessionID"],
+            "0b5a-41"
+        );
+        let asked = core.event("permissionRequested").expect("asked").clone();
+        assert_eq!(asked["turn"], 1);
+
+        core.notify(
+            "lithe/host/agents/didDecidePermission",
+            json!({ "session": "agent-1", "turn": 1,
+                "permission": asked["permission"], "option": "allow" }),
+        );
+        core.until(|_, core| core.written.len() >= 3);
+        let answer: Value = serde_json::from_str(&core.written[2]).expect("JSON");
+        assert_eq!(answer["type"], "control_response");
+        assert_eq!(answer["response"]["request_id"], "r1");
+        assert_eq!(answer["response"]["response"]["behavior"], "allow");
+
+        let result = json!({ "type": "result", "subtype": "success", "is_error": false,
+            "session_id": "0b5a-41", "total_cost_usd": 0.01,
+            "usage": { "input_tokens": 3, "output_tokens": 4 } });
+        core.notify(
+            "lithe/host/agents/didOutput",
+            json!({ "session": "agent-1", "lines": [result.to_string()] }),
+        );
+        core.until(|_, core| core.event("turnEnded").is_some());
+        assert_eq!(
+            core.event("turnEnded").expect("ended")["reason"],
+            "completed"
+        );
+        assert_eq!(core.event("usage").expect("usage")["tokens"]["output"], 4);
+
+        core.notify(
+            "lithe/host/agents/didExit",
+            json!({ "session": "agent-1", "exitCode": 0 }),
+        );
+    }
+}
