@@ -10,8 +10,12 @@
 //! `token_usage_record` line, and the conversation is in `item_completed`
 //! events.
 //!
+//! A `task_complete` event times the turn it ends: when the turn made only
+//! one model call, that is the call's time to first token and duration.
+//!
 //! Scanning never reads anything but the lines Core hands over, and the
-//! state it keeps between chunks holds only IDs, model settings and flags.
+//! state it keeps between chunks holds only IDs, model settings, flags and
+//! the token counts of the open turn's call.
 
 use std::collections::BTreeMap;
 
@@ -72,7 +76,8 @@ fn token_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 /// What a file's scans remember, so a later chunk, which has no
 /// `session_meta`, still knows the file: its session, its thread when it is a
 /// subagent's, the model settings of the latest turn, whether the start and
-/// the title were reported and whether the file records items.
+/// the title were reported, whether the file records items and the turn whose
+/// calls it saw last.
 #[derive(Default)]
 struct State {
     session: Option<String>,
@@ -83,6 +88,50 @@ struct State {
     model: Option<String>,
     effort: Option<String>,
     provider: Option<String>,
+    turn: Option<Turn>,
+}
+
+/// The turn a file's latest model calls belong to. Codex times a turn when it
+/// completes; the timing is a call's only when the turn made just that call.
+struct Turn {
+    id: String,
+    calls: u64,
+    /// The turn's call as reported, without its range, while it is the
+    /// turn's only one: a turn that completes in a later chunk reports the
+    /// call again with its timing.
+    call: Option<Value>,
+}
+
+impl Turn {
+    fn load(value: &Value) -> Option<Self> {
+        let call = value
+            .get("call")
+            .filter(|call| call.is_object() && token_of(call, "key").is_some())
+            .cloned();
+        Some(Self {
+            id: token_of(value, "id")?.to_string(),
+            calls: value["calls"].as_u64()?,
+            call,
+        })
+    }
+
+    fn save(&self) -> Value {
+        let mut turn = json!({ "id": self.id, "calls": self.calls });
+        if let Some(call) = &self.call {
+            turn["call"] = call.clone();
+        }
+        turn
+    }
+}
+
+/// A call as the state keeps it: without the range, which only the chunk
+/// that reports it can name.
+fn without_range(call: &Value) -> Value {
+    let mut call = call.clone();
+    if let Some(call) = call.as_object_mut() {
+        call.remove("range");
+    }
+    call
 }
 
 impl State {
@@ -100,6 +149,7 @@ impl State {
             model: id("model"),
             effort: id("effort"),
             provider: id("provider"),
+            turn: Turn::load(&value["turn"]),
         }
     }
 
@@ -116,6 +166,9 @@ impl State {
             if let Some(value) = value {
                 state[key] = value.as_str().into();
             }
+        }
+        if let Some(turn) = &self.turn {
+            state["turn"] = turn.save();
         }
         state
     }
@@ -192,6 +245,18 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
             call["compaction"] = true.into();
         }
     }
+    // An open turn remembers its call as this chunk reports it.
+    if let Some(turn) = state.turn.as_mut() {
+        let reported = turn
+            .call
+            .as_ref()
+            .and_then(|call| string(call, "key"))
+            .and_then(|key| chunk.calls.get(key))
+            .map(without_range);
+        if reported.is_some() {
+            turn.call = reported;
+        }
+    }
     let mut sessions = Vec::new();
     if let (Some(session), false) = (&state.session, state.subagent()) {
         if !chunk.record.is_empty() {
@@ -235,10 +300,14 @@ fn scan_line(state: &mut State, chunk: &mut Chunk, line: &Value, at: Option<i64>
             }
         }
         (Some("token_usage_record"), _) => {
-            if let Some((key, call)) = call(state, payload, at, range) {
+            let call = call(state, payload, at, range);
+            count_call(state, token_of(payload, "turn_id"), call.as_ref());
+            if let Some((key, call)) = call {
                 chunk.calls.insert(key, call);
             }
         }
+        (Some("event_msg"), Some("task_complete")) => complete(state, chunk, payload, range),
+        (Some("event_msg"), Some("turn_aborted")) => state.turn = None,
         (Some("compacted"), _) => {
             if let Some(key) = token_of(payload, "compaction_response_id") {
                 chunk.compactions.push(key.to_string());
@@ -350,6 +419,67 @@ fn call(state: &State, payload: &Value, at: Option<i64>, range: Range) -> Option
         call["provider"] = provider.into();
     }
     Some((key.to_string(), call))
+}
+
+/// Counts a model call toward its turn. A call without a turn ends what the
+/// file knew of the turn before it.
+fn count_call(state: &mut State, turn: Option<&str>, call: Option<&(String, Value)>) {
+    let Some(id) = turn else {
+        state.turn = None;
+        return;
+    };
+    let mut turn = match state.turn.take() {
+        Some(turn) if turn.id == id => turn,
+        _ => Turn {
+            id: id.to_string(),
+            calls: 0,
+            call: None,
+        },
+    };
+    turn.calls += 1;
+    turn.call = match (turn.calls, call) {
+        (1, Some((_, call))) => Some(without_range(call)),
+        _ => None,
+    };
+    state.turn = Some(turn);
+}
+
+/// A `task_complete` event: the timing of the turn it ends becomes its call's
+/// when the turn made one call and did not fail. A time to first token that
+/// is not shorter than the turn tells nothing and is left out.
+fn complete(state: &mut State, chunk: &mut Chunk, payload: &Value, range: Range) {
+    let Some(turn) = state.turn.take() else {
+        return;
+    };
+    if string(payload, "turn_id") != Some(turn.id.as_str())
+        || turn.calls != 1
+        || !payload["error"].is_null()
+    {
+        return;
+    }
+    let (Some(call), Some(duration)) = (
+        turn.call,
+        payload["duration_ms"].as_u64().filter(|ms| *ms > 0),
+    ) else {
+        return;
+    };
+    let Some(key) = string(&call, "key").map(str::to_string) else {
+        return;
+    };
+    // A call an earlier chunk reported is reported again under its key, at
+    // this line, and replaces the earlier report.
+    let call = chunk.calls.entry(key).or_insert_with(|| {
+        let mut call = call;
+        call["range"] = range.json();
+        call
+    });
+    call["durationMs"] = duration.into();
+    if let Some(first) = payload["time_to_first_token_ms"]
+        .as_u64()
+        .filter(|first| *first < duration)
+    {
+        call["firstTokenMs"] = first.into();
+    }
 }
 
 /// The quota a `token_count` line shows. A line names the windows of one
@@ -807,6 +937,108 @@ mod tests {
         // A provider the user named is not a models.dev ID.
         assert!(call.get("provider").is_none());
         assert!(call.get("effort").is_none());
+    }
+
+    fn task_complete(at: &str, turn: &str, duration: u64, first: Option<u64>) -> Value {
+        line(
+            at,
+            "event_msg",
+            json!({ "type": "task_complete", "turn_id": turn, "root_turn_id": turn,
+            "started_at": 1_795_824_001_i64, "completed_at": 1_795_824_005_i64,
+            "duration_ms": duration, "time_to_first_token_ms": first,
+            "last_agent_message": "never-read" }),
+        )
+    }
+
+    fn range_of(line: &Value) -> Value {
+        let start = line["offset"].as_u64().unwrap();
+        json!({ "start": start, "end": start + line["length"].as_u64().unwrap() })
+    }
+
+    #[test]
+    fn a_turn_of_one_call_times_the_call() {
+        let mut values = session_lines();
+        values.push(task_complete(
+            "2026-11-28T00:00:05.000Z",
+            "t1",
+            4000,
+            Some(1500),
+        ));
+        let lines = chunk(0, &values);
+        let answer = scan(&params("sessions", lines.clone(), None)).expect("scan");
+        let call = &answer["calls"][0];
+        assert_eq!(call["key"], "resp_1");
+        assert_eq!(call["durationMs"], 4000);
+        assert_eq!(call["firstTokenMs"], 1500);
+        assert_eq!(call["range"], range_of(&lines[6]));
+        assert!(answer["state"].get("turn").is_none());
+        assert!(!answer.to_string().contains("never-read"));
+    }
+
+    #[test]
+    fn a_turn_completed_in_a_later_chunk_reports_its_call_again() {
+        let first = scan(&params("sessions", chunk(0, &session_lines()), None)).expect("scan");
+        let reported = first["calls"][0].clone();
+        assert!(reported.get("durationMs").is_none());
+        let turn = &first["state"]["turn"];
+        assert_eq!(turn["id"], "t1");
+        assert_eq!(turn["calls"], 1);
+        assert!(turn["call"].get("range").is_none());
+
+        let lines = chunk(
+            9000,
+            &[task_complete("2026-11-28T00:00:05.000Z", "t1", 4000, None)],
+        );
+        let next = scan(&params(
+            "sessions",
+            lines.clone(),
+            Some(first["state"].clone()),
+        ))
+        .expect("next");
+        let mut expected = reported;
+        expected["range"] = range_of(&lines[0]);
+        expected["durationMs"] = 4000.into();
+        assert_eq!(next["calls"], json!([expected]));
+        assert!(next["state"].get("turn").is_none());
+    }
+
+    #[test]
+    fn only_a_completed_turn_of_one_call_is_timed() {
+        let base = session_lines();
+        let timed = |extra: &[Value]| -> Vec<Value> {
+            let mut values = base.clone();
+            values.extend_from_slice(extra);
+            let answer = scan(&params("sessions", chunk(0, &values), None)).expect("scan");
+            answer["calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|call| call.get("durationMs").is_some())
+                .cloned()
+                .collect()
+        };
+        let complete = task_complete("2026-11-28T00:00:09.000Z", "t1", 4000, Some(1500));
+        // A turn of two calls times neither.
+        let second = usage_record("2026-11-28T00:00:08.000Z", "resp_2", S, 300);
+        assert!(timed(&[second, complete.clone()]).is_empty());
+        // A failed turn is not timed.
+        let mut failed = complete.clone();
+        failed["payload"]["error"] = json!({ "message": "never-read" });
+        assert!(timed(&[failed]).is_empty());
+        // An aborted turn is over: a later completion is another turn's.
+        let aborted = line(
+            "2026-11-28T00:00:06.000Z",
+            "event_msg",
+            json!({ "type": "turn_aborted", "turn_id": "t1", "duration_ms": 2000 }),
+        );
+        assert!(timed(&[aborted, complete.clone()]).is_empty());
+        // Another turn's completion times nothing.
+        assert!(timed(&[task_complete("2026-11-28T00:00:09.000Z", "t2", 4000, None)]).is_empty());
+        // A first token no sooner than the end is left out.
+        let late = task_complete("2026-11-28T00:00:09.000Z", "t1", 4000, Some(4000));
+        let calls = timed(&[late]);
+        assert_eq!(calls[0]["durationMs"], 4000);
+        assert!(calls[0].get("firstTokenMs").is_none());
     }
 
     #[test]

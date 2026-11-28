@@ -16,7 +16,7 @@
 > [1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，固定了
 > [Lithe-core-rust#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217) 的 Core（在 #216 之后，命令安装也服务 Agent 的命令行工具），
 > 还没有桌面端版本包含它。较早的桌面端不认识 `agents` 能力和 `agents.*` 权限，会拒绝安装；只有 #216 的 Core 会拒绝只为 Agent 的命令行工具声明的安装方式。
-> 所以 0.1.0 和 0.2.0 都作为预发布版本发布，不进 Lithe Store。
+> 所以 0.1.0、0.2.0 和 0.3.0 都作为预发布版本发布，不进 Lithe Store。
 > 按 Codex CLI 0.172.0 的真实输出核对过。
 
 ## 功能
@@ -28,7 +28,7 @@
 | 额度 | Codex 上报的账号额度窗口（主窗口和次窗口）的已用比例、窗口长度和重置时间，以及套餐类型，交给 Lithe 和 Agent Hub 显示 |
 | 终端 | 在 Lithe 的终端里直接运行 `codex`；“更新”运行 `codex update` |
 | 安装 CLI | 找不到 `codex` 时，Lithe 提示并打开插件管理，在 Codex 的 Agent 卡片上用 npm 安装 `@openai/codex`：装进 Lithe 为插件管理的目录，或装到 npm 的全局目录；运行前显示完整命令行、会联网和安装位置，用户确认后才运行 |
-| 会话记录 | 读 `~/.codex/sessions` 和 `~/.codex/archived_sessions` 下的 `**/*.jsonl`（设置了 `CODEX_HOME` 时读它下面的同名目录），给 Lithe 的用量统计、历史列表和全文搜索：每次模型调用的模型、输入、输出和缓存读取；会话标题（第一句提示词）、工作目录、CLI 版本、从哪个会话分叉；子代理线程的调用归到启动它的会话 |
+| 会话记录 | 读 `~/.codex/sessions` 和 `~/.codex/archived_sessions` 下的 `**/*.jsonl`（设置了 `CODEX_HOME` 时读它下面的同名目录），给 Lithe 的用量统计、历史列表和全文搜索：每次模型调用的模型、输入、输出和缓存读取；会话标题（第一句提示词）、工作目录、CLI 版本、从哪个会话分叉；子代理线程的调用归到启动它的会话；只调用一次模型的轮次带上首个令牌时间和时长，给 Agent Hub 的输出速度排行 |
 | Agent Hub 资源 | 指令（`AGENTS.override.md`、`AGENTS.md` 和 `project_doc_fallback_filenames`）、MCP 服务器（按 `enabled` 标出停用）、技能（按 `skills.config` 标出停用）、子代理（`[agents.*]` 和 `agents/*.toml`）、自定义提示词（`/prompts:<名字>`）、Hooks（`hooks.json` 和 `notify`）、规则（`rules/*.rules`、审批和沙盒策略）、`shell_environment_policy.set` 的变量名 |
 | Agent Hub 模型与供应商 | 当前模型和它来自哪个配置文件或配置档（`profile`）；当前供应商、内置的 OpenAI 和 `model_providers` 里自定义的供应商，地址和存放密钥的环境变量名；配置档列表 |
 
@@ -82,8 +82,12 @@
   安装方式（`commandInstallers`）用插件自己定义的 `npm` 运行 `npm install --global @openai/codex`；装进 Lithe 管理的目录时加
   `--prefix <目录>`，命令在它的 `bin` 下；装到 npm 默认位置时，用 `npm prefix --global` 找到 `bin`。
 - 会话记录按 Core 切好的整行解析。Codex 每次模型调用写一行 `token_usage_record`，对话在 `item_completed` 事件里；
-  较早的文件没有这两种行，就按旧格式的事件读出对话，但不计用量。跨块的状态只有 ID、模型设置和几个标记，交还 Core 保存。
+  较早的文件没有这两种行，就按旧格式的事件读出对话，但不计用量。跨块的状态只有 ID、模型设置、几个标记和还没结束的那一轮的调用（ID、模型和 Token 计数，不含对话），交还 Core 保存。
   OpenAI 把缓存命中算在输入里，Lithe 的“输入”是去掉缓存读取后的部分；推理 Token 算在输出里。
+- 输出速度来自一轮结束时的 `task_complete`：它带这一轮的时长 `duration_ms` 和首个令牌时间 `time_to_first_token_ms`。
+  只有这一轮恰好调用一次模型、没有出错时，才把它们记成这次调用的计时；首个令牌时间不短于时长时只记时长。
+  调用多次的轮次里夹着工具执行的时间，被中断（`turn_aborted`）的轮次没有完整计时，都不记。
+  调用在之前的块里时，按同一个调用键再上报一次，带上计时，Core 用它替换先前的记录。
 - 会话记录里的供应商只在它是内置的 `openai`、`ollama`、`lmstudio` 时记下；自定义供应商的 ID 是用户自己起的，不记，这些调用不按价格表估算费用。
 - Agent Hub 的资源按 Codex 的规则汇总：配置按管理员的 `managed_config.toml`、项目的 `.codex/config.toml`、用户的 `config.toml`、
   系统的 `/etc/codex/config.toml` 的顺序取值；当前模型和供应商另外先看 `profile` 选中的配置档。最多 2000 条资源、回答最多 200 KiB，超出的截断并标出。
@@ -162,7 +166,7 @@ cd backend && CODEX_DIR=~/.codex cargo test real_ -- --ignored --nocapture
 1. 修改 `io.github.lithe-idea.codex/plugin.json` 和 `backend/Cargo.toml` 的版本：修复升修订号，加功能升次版本号。
    新功能要求还没有发布的宿主能力时照样升次版本号，作为预发布版本发布。合入 `main`。
 2. 推送同名标签 `v<版本>`。`Release` 工作流核对标签与版本一致、打包并发布 Release（说明里附 SHA-256 和 `docs/releases/v<版本>.md`）。
-   `release.yml` 里 `PRERELEASE_TAGS` 列出的版本标为预发布：目前是依赖 API-45 桌面端的 `v0.1.0` 和 `v0.2.0`。
+   `release.yml` 里 `PRERELEASE_TAGS` 列出的版本标为预发布：目前是依赖 API-45 桌面端的 `v0.1.0`、`v0.2.0` 和 `v0.3.0`。
 3. Lithe Store 的自动追踪会发现稳定版本并开合并请求；预发布版本需要时在 Store 中手工提交条目。
 
 ## 许可

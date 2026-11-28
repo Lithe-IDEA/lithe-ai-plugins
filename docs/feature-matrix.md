@@ -23,7 +23,7 @@
 | `codex-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答和思考摘要、工具调用、计划、审批、用量、额度、取消、继续 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用 Codex CLI 0.172.0 在空的 `CODEX_HOME` 下跑通了握手和打开线程（插件 0.1.0）；还没有在 Lithe 里运行过 |
 | `codex-cli-install` | 找不到 `codex` 时从插件管理用 npm 安装，装好的 `codex` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
 | `codex-terminal` | 在 Lithe 终端里运行 `codex`、`codex update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
-| `codex-session-records` | 会话文件交给 Lithe 统计用量、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败（插件 0.1.0）；还没有在 Lithe 里运行过 |
+| `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；还没有在 Lithe 里运行过 |
 | `codex-agent-hub` | 为 Agent Hub 提供资源、模型和供应商 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值（插件 0.1.0）；还没有和 Agent Hub 一起在 Lithe 里运行过 |
 
 ## codex-native-session
@@ -129,6 +129,7 @@ Agent 工具窗口找不到 `codex` 时提示并打开插件管理里的本插�
   供应商只在它是内置的 `openai`、`ollama`、`lmstudio` 时记下；
 - 会话：标题（第一句提示词）、工作目录、CLI 版本、开始和最后活动时间、从哪个会话分叉；
 - 子代理线程的文件里的调用归到启动它的会话，带线程 ID；
+- 一轮结束（`task_complete`）时，这一轮恰好调用一次模型且没有出错，就把这一轮的时长和首个令牌时间记成这次调用的计时，给 Agent Hub 的输出速度排行；调用在之前的块里时用同一个调用键再上报一次，Core 替换先前的记录；
 - 搜索用的文本片段；没有 `item_completed` 的较早文件按旧格式的事件读出对话，但不计用量。
 
 `codex.sessions.read` 按 Core 记下的位置读回标题或消息，给历史列表和继续对话用。
@@ -138,12 +139,14 @@ Agent 工具窗口找不到 `codex` 时提示并打开插件管理里的本插�
 - `plugin.json` 的 `sessionSources`，权限 `agents.sessions.read`。
 - `backend/src/records.rs`：`scans_sessions_calls_spans_and_limits`、`a_subagent_file_adds_calls_to_its_session_as_a_thread`、
   `a_fork_names_the_session_it_came_from`、`older_files_record_the_conversation_as_events`、`refuses_other_sources_and_skips_bad_lines`、
-  `reads_titles_and_messages`；`backend/src/usage.rs` 的 `input_leaves_out_the_cache`、`a_turn_is_the_difference_of_two_totals`。
+  `reads_titles_and_messages`、`a_turn_of_one_call_times_the_call`、`a_turn_completed_in_a_later_chunk_reports_its_call_again`、
+  `only_a_completed_turn_of_one_call_is_timed`；`backend/src/usage.rs` 的 `input_leaves_out_the_cache`、`a_turn_is_the_difference_of_two_totals`。
 - `backend/src/core_cache.rs`：`cores_cache_accepts_every_record` 经 Core 自己的会话缓存（`lithe-agent-sessions`）同步示例文件
-  （含子代理、归档和旧格式文件），Core 对插件回答的检查原样运行；`real_sessions_pass_cores_checks`（默认忽略）对本机真实会话做同样的同步，只输出计数。
+  （含子代理、归档和旧格式文件），Core 对插件回答的检查原样运行；`a_turn_completed_after_a_sync_times_its_call_in_cores_cache` 先同步一轮的调用、再追加 `task_complete` 同步，Core 只留一条带计时的调用，`rank_speed` 算出 240 t/s；`real_sessions_pass_cores_checks`（默认忽略）对本机真实会话做同样的同步，只输出计数。
 - 2026-11-28 在 macOS 上对本机 `~/.codex` 运行 `real_sessions_pass_cores_checks`：129 个文件全部读入，0 个失败，0 行跳过，6468 次调用。
   归成 57 个会话，57 个有工作目录、54 个有标题、57 个有 CLI 版本、4 个是分叉出来的；调用全部有模型，515 次来自子代理。
   这些会话都用自定义供应商，所以没有一次调用记下供应商。
+- 2026-11-28 插件 0.3.0 再运行一次：Core 存下 6459 次调用，418 次带时长和首个令牌时间（只调用一次模型的轮次），其中 123 次输出不少于 100 令牌，进入输出速度排行。
 
 **依赖的宿主能力**：Agent 能力（API-45）的会话记录（`sessionSources`、`agents.sessions.read`），同上。
 
@@ -153,7 +156,8 @@ Agent 工具窗口找不到 `codex` 时提示并打开插件管理里的本插�
 
 1. 打开“读取会话文件”，等 Lithe 读完。
 2. Agent 工具窗口的历史列出最近的 Codex 会话，标题和 `codex resume` 里看到的一致；搜索一句说过的话能找到对应会话；归档的会话也在。
-3. Agent Hub 的用量页按日、按模型的调用次数和 Token 与 Codex 的统计对得上；有子代理的会话，子代理的调用也算在内。
+3. Agent Hub 的用量页按日、按模型的调用次数和 Token 与 Codex 的统计对得上；有子代理的会话，子代理的调用也算在内；
+   输出速度排行列出用过的模型，只调用一次模型就回答的提问计入其中。
 4. 关掉“读取会话文件”后，历史和用量里不再有 Codex 的记录。
 
 ## codex-agent-hub

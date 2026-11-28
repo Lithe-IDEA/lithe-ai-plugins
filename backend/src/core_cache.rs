@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use lithe_agent_sessions::stats::{rank_speed, SpeedRanker};
 use lithe_agent_sessions::{
     discover, CallFilter, ScanChunk, ScanOutput, SessionFilter, SessionParser, SessionSource,
     SessionStore, SyncReport, MAX_SESSIONS_PAGE,
@@ -256,6 +257,67 @@ fn cores_cache_accepts_every_record() {
     assert_eq!(sync(&mut store, &home).files_unchanged, 3);
 }
 
+#[test]
+fn a_turn_completed_after_a_sync_times_its_call_in_cores_cache() {
+    let scratch = Scratch::new();
+    let home = scratch.0.join("codex");
+    let file = home.join(format!(
+        "sessions/2026/11/28/rollout-2026-11-28T00-00-01-{S}.jsonl"
+    ));
+    let mut lines = vec![
+        line(
+            "2026-11-28T00:00:01.000Z",
+            "session_meta",
+            json!({ "id": S, "session_id": S, "cwd": "/w/app", "model_provider": "openai" }),
+        ),
+        line(
+            "2026-11-28T00:00:01.000Z",
+            "turn_context",
+            json!({ "model": "gpt-5.5", "effort": "high" }),
+        ),
+        line(
+            "2026-11-28T00:00:05.000Z",
+            "token_usage_record",
+            json!({ "response_id": "resp_1", "session_id": S, "thread_id": S, "turn_id": "t1",
+                "usage": { "input_tokens": 100, "cached_input_tokens": 60,
+                    "output_tokens": 600, "reasoning_output_tokens": 0, "total_tokens": 700 } }),
+        ),
+    ];
+    write_lines(&file, &lines);
+    let mut store = SessionStore::open(&scratch.0.join("cache")).expect("cache");
+    let report = sync(&mut store, &home);
+    assert_eq!(report.files_failed, 0, "{:?}", report.failures);
+
+    // Codex appends the turn's end; the next sync reads only that line.
+    lines.push(line(
+        "2026-11-28T00:00:05.100Z",
+        "event_msg",
+        json!({ "type": "task_complete", "turn_id": "t1", "duration_ms": 4000,
+            "time_to_first_token_ms": 1500, "last_agent_message": "Done." }),
+    ));
+    write_lines(&file, &lines);
+    let report = sync(&mut store, &home);
+    assert_eq!(report.files_failed, 0, "{:?}", report.failures);
+    assert_eq!(report.files_read, 1);
+
+    let mut calls = Vec::new();
+    store
+        .for_each_call(&CallFilter::default(), |entry| {
+            calls.push(entry.call);
+            Ok(())
+        })
+        .expect("calls");
+    assert_eq!(calls.len(), 1, "the later report replaces the call");
+    assert_eq!(calls[0].duration_ms, Some(4000));
+    assert_eq!(calls[0].first_token_ms, Some(1500));
+    assert_eq!(calls[0].tokens.output, Some(600));
+    let ranks = rank_speed(&calls);
+    assert_eq!(ranks.len(), 1);
+    assert_eq!(ranks[0].model, "gpt-5.5");
+    assert!((ranks[0].median_tokens_per_second - 240.0).abs() < 1e-9);
+    assert!(!ranks[0].lower_bound);
+}
+
 /// Reads this computer's real Codex sessions into a scratch cache and prints
 /// only counts and error codes, never paths or text. Run it after a Codex
 /// release changes its files:
@@ -311,6 +373,8 @@ fn real_sessions_pass_cores_checks() {
         offset += page.len() as u64;
     }
     let (mut calls, mut model, mut output, mut threads, mut provider) = (0, 0, 0, 0, 0);
+    let (mut timed, mut first_token) = (0, 0);
+    let mut ranker = SpeedRanker::default();
     store
         .for_each_call(&CallFilter::default(), |entry| {
             calls += 1;
@@ -318,12 +382,17 @@ fn real_sessions_pass_cores_checks() {
             output += u32::from(entry.call.tokens.output.is_some_and(|tokens| tokens > 0));
             threads += u32::from(entry.call.thread_id.is_some());
             provider += u32::from(entry.call.provider.is_some());
+            timed += u32::from(entry.call.duration_ms.is_some());
+            first_token += u32::from(entry.call.first_token_ms.is_some());
+            ranker.add(&entry.call);
             Ok(())
         })
         .expect("calls");
+    let ranked: u64 = ranker.finish().iter().map(|rank| rank.calls).sum();
     println!(
         "sessions {sessions}: cwd {cwd} title {title} version {version} forked {forked}; \
-         calls {calls}: model {model} provider {provider} output tokens {output} sub-agent {threads}"
+         calls {calls}: model {model} provider {provider} output tokens {output} sub-agent {threads} \
+         timed {timed} first token {first_token} ranked {ranked}"
     );
     assert!(sessions > 0);
 }
