@@ -121,6 +121,24 @@ mod tests {
         );
         assert_eq!(manifest["agents"][0]["sessionSources"][0]["scan"], SCAN);
         assert_eq!(manifest["agents"][0]["sessionSources"][0]["read"], READ);
+        // The installer provides the command of the agent's tool, and the
+        // npm package's entry, where an installed `claude` links, is a
+        // layout of that tool: a CLI installed below a prefix resolves to it.
+        let tool = manifest["toolDefinitions"]
+            .as_array()
+            .expect("tool definitions")
+            .iter()
+            .find(|definition| definition["id"] == launch::TOOL)
+            .expect("the agent's tool");
+        let installer = &manifest["commandInstallers"][0];
+        assert_eq!(installer["commands"], tool["commands"]);
+        assert_eq!(installer["targets"]["managed"]["commandDirectory"], "bin");
+        assert!(tool["executableLayouts"]
+            .as_array()
+            .expect("layouts")
+            .iter()
+            .any(|layout| layout["path"]
+                == "lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"));
         if let Err(rejection) = lithe_plugin_manifest::validate_manifest_value(manifest) {
             panic!("{rejection:?}");
         }

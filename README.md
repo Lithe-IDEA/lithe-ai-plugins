@@ -13,8 +13,9 @@
 
 > **兼容性**：按插件契约 v0（`schemaVersion: 0`、`pluginAPIVersion: 0`）编写。需要支持 Agent 能力（API-45）的桌面端：
 > [1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，固定了
-> [Lithe-core-rust#216](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/216) 的 Core，还没有桌面端版本包含它。
-> 较早的桌面端不认识 `agents` 能力和 `agents.*` 权限，会拒绝安装，所以 0.1.0 作为预发布版本发布，不进 Lithe Store。
+> [Lithe-core-rust#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217) 的 Core（在 #216 之后，命令安装也服务 Agent 的命令行工具），
+> 还没有桌面端版本包含它。较早的桌面端不认识 `agents` 能力和 `agents.*` 权限，会拒绝安装；只有 #216 的 Core 会拒绝只为 Agent 的命令行工具声明的安装方式。
+> 所以 0.1.0 和 0.2.0 都作为预发布版本发布，不进 Lithe Store。
 > 按 Claude Code 2.1.332 的真实输出核对过。
 
 ## 功能
@@ -25,6 +26,7 @@
 | 权限 | Claude Code 要用工具时在 Lithe 里询问：允许、拒绝；Claude Code 给出建议时还有“总是允许”，按它给的建议更新它自己的权限规则。没有进行中的一轮、已有 16 个请求在等、或 Core 拒收了请求时，按拒绝回答，不让 CLI 一直等 |
 | 额度 | Claude Code 上报的 5 小时、7 天（含 Opus、Sonnet 单独的 7 天）额度窗口的已用比例和重置时间，交给 Lithe 和 Agent Hub 显示 |
 | 终端 | 在 Lithe 的终端里直接运行 `claude`；“更新”运行 `claude update` |
+| 安装 CLI | 找不到 `claude` 时，Lithe 提示并打开插件管理，在 Claude Code 的 Agent 卡片上用 npm 安装 `@anthropic-ai/claude-code`：装进 Lithe 为插件管理的目录，或装到 npm 的全局目录；运行前显示完整命令行、会联网和安装位置，用户确认后才运行 |
 | 会话记录 | 读 `~/.claude/projects/**/*.jsonl`（设置了 `CLAUDE_CONFIG_DIR` 时也读 `$CLAUDE_CONFIG_DIR/projects`），给 Lithe 的用量统计、历史列表和全文搜索：每次模型调用的模型、输入、输出、缓存读取和 5 分钟、1 小时缓存写入；会话标题、工作目录和 CLI 版本；子代理的调用归到它所在的会话 |
 | Agent Hub 资源 | 指令（`CLAUDE.md`、`.claude/CLAUDE.md`、`CLAUDE.local.md`、管理员下发的）、记忆、MCP 服务器（用户、本机、项目、管理员下发，按设置标出停用）、子代理、斜杠命令、技能、规则、Hooks、环境变量名、权限规则 |
 | Agent Hub 模型与供应商 | 当前模型和它来自哪里（`ANTHROPIC_MODEL` 或哪个设置文件）；Anthropic、Amazon Bedrock、Google Vertex AI、Microsoft Foundry 中哪个在用、地址和存放密钥的环境变量名 |
@@ -50,6 +52,7 @@
 | `agents.run` | 在终端里运行 `claude` 和 `claude update` |
 | `agents.sessions.read` | 用户在 **设置 → AI → Agent** 里打开“读取会话文件”后，Core 读取会话文件，交给 `claude.sessions.scan` 和 `claude.sessions.read` 解析 |
 | `backend.launch` | 启动后端 |
+| `commands.install` | 用户在插件管理里确认后，用 npm 安装 `claude`（`commandInstallers`），不做别的 |
 | `workspace.metadata` | 列出打开的项目文件夹（`lithe/host/workspace/getFolders`），读取项目里的 Claude Code 配置 |
 
 `pluginFunctions.exports` 导出 `agentHub.describe`、`agentHub.resources`、`agentHub.providers`（版本 1，`workspace` 上下文），
@@ -57,6 +60,11 @@
 
 ## 工作方式
 
+- `claude` 按工具定义查找：先 `PATH`，再原生安装的 `~/.local`、Homebrew、`/usr/local` 和 Lithe 为本插件装过的目录。npm 装的 `claude` 是指向
+  `lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe`（各平台都是原生程序）的链接，这个入口也是工具定义的布局，
+  所以 nvm 或 npm 前缀下装的 `claude` 能认出安装位置。安装方式（`commandInstallers`）用插件自己定义的 `npm` 运行
+  `npm install --global @anthropic-ai/claude-code`；装进 Lithe 管理的目录时加 `--prefix <目录>`，命令在它的 `bin` 下；
+  装到 npm 默认位置时，用 `npm prefix --global` 找到 `bin`。Anthropic 推荐的原生安装脚本要从网上取脚本执行，插件不代为运行。
 - 原生会话的命令行是 `claude --print --input-format stream-json --output-format stream-json --verbose --include-partial-messages
   --permission-prompt-tool stdio`，继续以前的会话时加 `--resume <会话 ID>`（只接受 Claude Code 的会话 ID 格式）。
   Core 启动和停止进程，后端只把 CLI 的每一行翻译成会话事件，再把用户的提示词和权限回答写回 CLI。
@@ -93,7 +101,8 @@
 
 ## 安装
 
-1. 先安装 [Claude Code](https://docs.claude.com/en/docs/claude-code)，在终端里运行一次 `claude` 完成登录。
+1. 先安装 [Claude Code](https://docs.claude.com/en/docs/claude-code)，在终端里运行一次 `claude` 完成登录。也可以先装插件：找不到 `claude` 时，
+   插件管理的 Claude Code 卡片上有“安装”（需要 npm），装好后仍要在终端里运行一次 `claude` 登录。
 2. 从 [Releases](https://github.com/Lithe-IDEA/lithe-plugin-claude-code/releases) 下载对应平台的包：macOS 用 `claude-code-<版本>-darwin.zip`，
    Windows x64 用 `claude-code-<版本>-windows-x64.zip`，Windows ARM64 用 `claude-code-<版本>-windows-arm64.zip`。
 3. 在 Lithe 中打开 **设置 → 插件**，点击页面标题栏右侧的 **从文件安装…**，选中这个 zip，核对 SHA-256 和权限后确认。
@@ -135,7 +144,7 @@ cd backend && CLAUDE_SESSIONS_DIR=~/.claude/projects cargo test real_sessions --
 1. 修改 `io.github.lithe-idea.claude-code/plugin.json` 和 `backend/Cargo.toml` 的版本：修复升修订号，加功能升次版本号。
    新功能要求还没有发布的宿主能力时照样升次版本号，作为预发布版本发布。合入 `main`。
 2. 推送同名标签 `v<版本>`。`Release` 工作流核对标签与版本一致、打包并发布 Release（说明里附 SHA-256 和 `docs/releases/v<版本>.md`）。
-   `release.yml` 里 `PRERELEASE_TAGS` 列出的版本标为预发布：目前是依赖 API-45 桌面端的 `v0.1.0`。
+   `release.yml` 里 `PRERELEASE_TAGS` 列出的版本标为预发布：目前是依赖 API-45 桌面端的 `v0.1.0` 和 `v0.2.0`。
 3. Lithe Store 的自动追踪会发现稳定版本并开合并请求；预发布版本需要时在 Store 中手工提交条目。
 
 ## 许可

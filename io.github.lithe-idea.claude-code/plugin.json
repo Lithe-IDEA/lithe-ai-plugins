@@ -2,16 +2,18 @@
   "schemaVersion": 0,
   "id": "io.github.lithe-idea.claude-code",
   "displayName": "Claude Code",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "pluginAPIVersion": 0,
   "requires": {
     "agents": 0,
     "backend": 0,
+    "commandInstallers": 0,
     "pluginFunctions": 0,
     "toolDefinitions": 0
   },
   "requiresTools": [
-    "io.github.lithe-idea.claude-code:claude"
+    "io.github.lithe-idea.claude-code:claude",
+    "io.github.lithe-idea.claude-code:npm"
   ],
   "vendor": {
     "id": "io.github.lithe-idea",
@@ -24,6 +26,7 @@
     "agents.run",
     "agents.sessions.read",
     "backend.launch",
+    "commands.install",
     "workspace.metadata"
   ],
   "activationEvents": [
@@ -94,6 +97,13 @@
           ]
         },
         {
+          "path": "lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
           "path": "bin/claude.exe",
           "platforms": [
             "windows"
@@ -154,6 +164,84 @@
         "${executable}",
         "${arguments}"
       ]
+    },
+    {
+      "id": "io.github.lithe-idea.claude-code:npm",
+      "displayName": "npm",
+      "executableLayouts": [
+        {
+          "path": "lib/node_modules/npm/bin/npm-cli.js",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
+          "path": "bin/npm",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        }
+      ],
+      "executables": [
+        {
+          "id": "shell",
+          "kind": "command",
+          "command": "npm"
+        }
+      ],
+      "version": {
+        "arguments": [
+          "--version"
+        ],
+        "pattern": "(\\d+(?:\\.\\d+)*)"
+      },
+      "commands": [
+        "npm"
+      ],
+      "launch": [
+        "${executable}",
+        "${arguments}"
+      ]
+    }
+  ],
+  "commandInstallers": [
+    {
+      "id": "claude",
+      "commands": [
+        "claude"
+      ],
+      "tool": "io.github.lithe-idea.claude-code:npm",
+      "arguments": [
+        "install",
+        "--global",
+        "@anthropic-ai/claude-code"
+      ],
+      "mayUseNetwork": true,
+      "targets": {
+        "managed": {
+          "arguments": [
+            "install",
+            "--global",
+            "--prefix",
+            "${installDirectory}",
+            "@anthropic-ai/claude-code"
+          ],
+          "commandDirectory": "bin"
+        },
+        "toolDefault": {
+          "directory": [
+            {
+              "arguments": [
+                "prefix",
+                "--global"
+              ],
+              "append": "bin"
+            }
+          ]
+        }
+      }
     }
   ],
   "backend": {
