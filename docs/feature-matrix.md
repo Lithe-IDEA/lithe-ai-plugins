@@ -20,7 +20,7 @@
 
 | ID | 能力 | macOS | Windows | 最近验证 |
 | --- | --- | --- | --- | --- |
-| `claude-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答、工具调用、计划、权限、用量、额度、取消、继续、切换模型、推理强度和模式 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用 Claude Code 2.1.332 核对了命令行、权限往返和额度格式（插件 0.1.0），以及模型、推理强度和模式的控制请求（插件 0.3.0）；还没有在 Lithe 里运行过 |
+| `claude-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答、工具调用、计划、权限、用量、额度、取消、继续、切换模型、推理强度和模式 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用 Claude Code 2.1.332 核对了命令行、权限往返和额度格式（插件 0.1.0），以及模型、推理强度和模式的控制请求（插件 0.3.0），`set_permission_mode` 接受 `auto` 和 `dontAsk`（插件 0.4.0）；还没有在 Lithe 里运行过 |
 | `claude-cli-install` | 找不到 `claude` 时从插件管理用 npm 安装，装好的 `claude` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
 | `claude-terminal` | 在 Lithe 终端里运行 `claude`、`claude update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
 | `claude-session-records` | 会话文件交给 Lithe 统计用量、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 756 个真实会话文件经 Core 会话缓存读取，0 个失败（插件 0.1.0）；Agent Hub 的宿主端到端测试装上插件 0.2.0 的包，用量页的数字和会话一致；原生窗口和 Windows 未验收 |

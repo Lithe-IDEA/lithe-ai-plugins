@@ -76,8 +76,9 @@ jobs:
           # v0.2.0 adds an installer of the agent's CLI, which needs the Core of
           # Lithe-core-rust#217 as well. v0.3.0 reports the session settings
           # (model, reasoning effort and permission mode), which need
-          # Lithe-core-rust#220.
-          PRERELEASE_TAGS: v0.1.0 v0.2.0 v0.3.0
+          # Lithe-core-rust#220. v0.4.0 adds the Auto and Don't ask modes to
+          # those settings and needs the same Core.
+          PRERELEASE_TAGS: v0.1.0 v0.2.0 v0.3.0 v0.4.0
         run: |
           prerelease=false
           for tag in $PRERELEASE_TAGS; do

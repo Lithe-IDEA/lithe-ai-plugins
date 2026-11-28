@@ -27,16 +27,27 @@ const MAX_LABEL: usize = 1024;
 /// Claude Code's effort levels from least to most; a level it adds later is
 /// listed after them, in its order.
 const EFFORT_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-/// The permission modes Lithe offers, with their names and descriptions.
-/// Modes that skip permission prompts entirely are not offered; one already
-/// in force is shown so the user can leave it.
+/// The permission modes Lithe offers, with their names and descriptions, in
+/// the order the menu lists them. Bypassing permissions is not offered: the
+/// CLI takes it only when launched with `--dangerously-skip-permissions`; a
+/// session already in it shows it so the user can leave it.
 const MODES: &[(&str, &str, &str)] = &[
     ("default", "Default", "Ask before edits and commands"),
+    (
+        "auto",
+        "Auto",
+        "A safety check approves routine actions and asks about risky ones",
+    ),
     ("acceptEdits", "Accept edits", "Edit files without asking"),
     (
         "plan",
         "Plan",
         "Plan without editing files or running commands",
+    ),
+    (
+        "dontAsk",
+        "Don't ask",
+        "Never ask; do only what your permission rules allow",
     ),
 ];
 
@@ -97,9 +108,7 @@ fn effort_name(effort: &str) -> String {
 /// The name shown for a mode Lithe does not offer but the CLI is in.
 fn mode_name(mode: &str) -> String {
     match mode {
-        "auto" => "Auto",
         "bypassPermissions" => "Bypass permissions",
-        "dontAsk" => "Don't ask",
         other => other,
     }
     .to_string()
@@ -369,7 +378,12 @@ mod tests {
             json!({ "value": "xhigh", "name": "Extra high" })
         );
         assert_eq!(options[2]["currentValue"], "default");
-        assert_eq!(options[2]["options"].as_array().map(Vec::len), Some(3));
+        assert_eq!(options[2]["options"].as_array().map(Vec::len), Some(5));
+        assert_eq!(
+            options[2]["options"][1],
+            json!({ "value": "auto", "name": "Auto",
+                "description": "A safety check approves routine actions and asks about risky ones" })
+        );
 
         // The user's pick names the model when several resolve to it.
         settings.chose_model("opus");
@@ -399,8 +413,10 @@ mod tests {
             options[1]["options"][0],
             json!({ "value": "bypassPermissions", "name": "Bypass permissions" })
         );
+        assert_eq!(options[1]["options"].as_array().map(Vec::len), Some(6));
         assert!(settings.offers(MODE, "plan"));
-        assert!(!settings.offers(MODE, "dontAsk"));
+        assert!(settings.offers(MODE, "auto"));
+        assert!(settings.offers(MODE, "dontAsk"));
         assert!(!settings.offers(MODEL, "claude-custom-1"));
         assert!(!settings.offers("other", "x"));
 

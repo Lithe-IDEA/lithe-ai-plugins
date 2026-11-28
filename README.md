@@ -16,7 +16,8 @@
 > [Lithe-core-rust#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217) 的 Core（在 #216 之后，命令安装也服务 Agent 的命令行工具），
 > 还没有桌面端版本包含它。较早的桌面端不认识 `agents` 能力和 `agents.*` 权限，会拒绝安装；只有 #216 的 Core 会拒绝只为 Agent 的命令行工具声明的安装方式。
 > 0.3.0 上报会话设置（模型、推理强度和权限模式），需要 [Lithe-core-rust#220](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/220) 的 Core；较早的 Core 拒收这个事件，插件照常对话，只是不能在 Lithe 里切换。
-> 所以 0.1.0、0.2.0 和 0.3.0 都作为预发布版本发布，不进 Lithe Store。
+> 0.4.0 在权限模式里加上“自动”和“不询问”，要求同样的 Core。
+> 所以 0.1.0 到 0.4.0 都作为预发布版本发布，不进 Lithe Store。
 > 按 Claude Code 2.1.332 的真实输出核对过。
 
 ## 功能
@@ -155,7 +156,7 @@ cd backend && CLAUDE_SESSIONS_DIR=~/.claude/projects cargo test real_sessions --
 1. 修改 `io.github.lithe-idea.claude-code/plugin.json` 和 `backend/Cargo.toml` 的版本：修复升修订号，加功能升次版本号。
    新功能要求还没有发布的宿主能力时照样升次版本号，作为预发布版本发布。合入 `main`。
 2. 推送同名标签 `v<版本>`。`Release` 工作流核对标签与版本一致、打包并发布 Release（说明里附 SHA-256 和 `docs/releases/v<版本>.md`）。
-   `release.yml` 里 `PRERELEASE_TAGS` 列出的版本标为预发布：目前是依赖 API-45 桌面端的 `v0.1.0`、`v0.2.0` 和 `v0.3.0`。
+   `release.yml` 里 `PRERELEASE_TAGS` 列出的版本标为预发布：目前是依赖 API-45 桌面端的 `v0.1.0`、`v0.2.0`、`v0.3.0` 和 `v0.4.0`。
 3. Lithe Store 的自动追踪会发现稳定版本并开合并请求；预发布版本需要时在 Store 中手工提交条目。
 
 ## 许可
