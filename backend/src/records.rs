@@ -39,7 +39,11 @@ const MAX_TITLE: usize = 512;
 /// Messages of one read item.
 const MAX_MESSAGES: usize = 2048;
 /// Text of one message.
-const MAX_MESSAGE: usize = 1024 * 1024;
+const MAX_MESSAGE: usize = 256 * 1024;
+/// Encoded size of all the messages of one read, which must fit Core's 1 MiB
+/// function result with room for the envelope. Messages past it are left
+/// out; a host that pages a record in ranges well below it never meets it.
+const MAX_MESSAGES_BYTES: usize = 896 * 1024;
 
 /// User text the CLI writes for itself: command echoes, their output and
 /// reminders, which are neither titles nor the user's words.
@@ -446,8 +450,9 @@ fn title(lines: &[Value]) -> Option<String> {
 /// The conversation of the lines: prompts, replies, thinking and tool calls.
 fn messages(lines: &[Value]) -> Vec<Value> {
     let mut messages = Vec::new();
+    let mut size = 0;
     let mut push = |role: &str, text: &str, at: Option<i64>, tool: Option<&str>| {
-        if messages.len() >= MAX_MESSAGES || text.trim().is_empty() {
+        if messages.len() >= MAX_MESSAGES || size >= MAX_MESSAGES_BYTES || text.trim().is_empty() {
             return;
         }
         let mut message = json!({ "role": role, "text": head(text.trim(), MAX_MESSAGE) });
@@ -457,7 +462,14 @@ fn messages(lines: &[Value]) -> Vec<Value> {
         if let Some(tool) = tool {
             message["toolName"] = head(tool, 256).into();
         }
-        messages.push(message);
+        // The first message that does not fit ends the answer, so what it
+        // holds stays in order.
+        size += message.to_string().len() + 1;
+        if size <= MAX_MESSAGES_BYTES {
+            messages.push(message);
+        } else {
+            size = MAX_MESSAGES_BYTES;
+        }
     };
     for line in lines {
         let at = string(line, "timestamp").and_then(timestamp_ms);
@@ -821,5 +833,29 @@ mod tests {
             &json!({ "agentID": "claude", "sourceID": "projects", "mode": "x", "items": [] })
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_read_answer_fits_cores_result_bound() {
+        // Eight prompts of 200 KiB each hold more than one answer may carry.
+        let prompt = |n: usize| {
+            json!({ "type": "user", "message": { "content": format!("{n}{}", "x".repeat(200 * 1024)) } })
+                .to_string()
+        };
+        let lines: Vec<String> = (0..8).map(prompt).collect();
+        let answer = read(
+            &json!({ "agentID": "claude", "sourceID": "projects", "mode": "messages",
+            "items": [{ "path": "/p", "lines": lines }] }),
+        )
+        .expect("messages");
+        assert!(answer.to_string().len() < 1024 * 1024);
+        let messages = answer["items"][0]["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 4);
+        for (n, message) in messages.iter().enumerate() {
+            assert!(message["text"]
+                .as_str()
+                .unwrap()
+                .starts_with(&n.to_string()));
+        }
     }
 }
