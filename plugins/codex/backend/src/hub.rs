@@ -530,7 +530,6 @@ impl Resources {
         let Some(events) = config["hooks"].as_object() else {
             return;
         };
-        let path = file.path.to_string_lossy();
         for (event, groups) in events {
             let key = snake(event);
             for (index, group) in groups
@@ -544,12 +543,8 @@ impl Resources {
                     .as_array()
                     .map(Vec::as_slice)
                     .unwrap_or_default();
-                // Codex keeps whether the user turned a hook off by the
-                // file, the event, the group and the hook.
                 let all_off = !hooks.is_empty()
-                    && (0..hooks.len()).all(|hook| {
-                        state[format!("{path}:{key}:{index}:{hook}")]["enabled"] == false
-                    });
+                    && (0..hooks.len()).all(|hook| hook_off(state, &file.path, &key, index, hook));
                 let matcher = group["matcher"].as_str().filter(|m| !m.trim().is_empty());
                 let enabled = (off || all_off).then_some(false);
                 self.add(
@@ -563,6 +558,31 @@ impl Resources {
             }
         }
     }
+}
+
+/// Whether the user turned off the hook `hook` of group `group` of `event` in
+/// the file `path`. Codex keeps it in `hooks.state` under
+/// `<path>:<event>:<group>:<hook>`. The path is compared as a path, not as
+/// text, the way skills are turned off: on Windows a key may name the file
+/// with `/` where the backend joined it with `\`, and a drive letter puts a
+/// `:` in the path, so the key is split from the right.
+fn hook_off(state: &Value, path: &Path, event: &str, group: usize, hook: usize) -> bool {
+    let Some(entries) = state.as_object() else {
+        return false;
+    };
+    entries.iter().any(|(key, value)| {
+        let mut parts = key.rsplitn(4, ':');
+        let (Some(h), Some(g), Some(e), Some(p)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        h.parse() == Ok(hook)
+            && g.parse() == Ok(group)
+            && e == event
+            && Path::new(p) == path
+            && value["enabled"] == false
+    })
 }
 
 /// `PreToolUse` as `pre_tool_use`, Codex's name for an event in its state.
@@ -1237,20 +1257,54 @@ trusted_hash = "hash-secret"
 
     #[test]
     fn reads_only_local_folders_and_counts_broken_files() {
+        // Absolute on the platform the test runs on: `/w/app` has no drive
+        // letter and is not absolute on Windows.
+        let app = std::env::temp_dir().join("w").join("app");
         let answer = json!({ "folders": [
-            { "rootID": "a", "name": "app", "path": "/w/app" },
+            { "rootID": "a", "name": "app", "path": app.to_str().expect("UTF-8 temp dir") },
             { "rootID": "b", "name": "remote" },
             { "rootID": "c", "name": "rel", "path": "w/rel" }
         ] });
         let found = folders(&answer);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].index, 0);
+        assert_eq!(found[0].path, app);
 
         let scratch = Scratch::new();
         scratch.write("home/.codex/config.toml", "model = [unclosed");
         let (_, unreadable) = resources(&places(&scratch.0), &[]);
         assert_eq!(unreadable, 1);
         assert_eq!(snake("PermissionRequest"), "permission_request");
+    }
+
+    #[test]
+    fn hook_state_names_the_file_as_a_path() {
+        // On Windows the temp dir starts with a drive letter, whose `:` the
+        // key must not be split at, and the key here names the file with `/`
+        // where the backend joined it with `\`.
+        let file = std::env::temp_dir().join(".codex").join("hooks.json");
+        let written = file.to_str().expect("UTF-8 temp dir").replace('\\', "/");
+        let state = |enabled: bool| {
+            let mut state = serde_json::Map::new();
+            state.insert(
+                format!("{written}:pre_tool_use:0:1"),
+                json!({ "enabled": enabled }),
+            );
+            Value::Object(state)
+        };
+        assert!(hook_off(&state(false), &file, "pre_tool_use", 0, 1));
+        assert!(!hook_off(&state(false), &file, "pre_tool_use", 0, 0));
+        assert!(!hook_off(&state(false), &file, "pre_tool_use", 1, 1));
+        assert!(!hook_off(&state(false), &file, "stop", 0, 1));
+        assert!(!hook_off(
+            &state(false),
+            &file.with_file_name("other.json"),
+            "pre_tool_use",
+            0,
+            1
+        ));
+        assert!(!hook_off(&state(true), &file, "pre_tool_use", 0, 1));
+        assert!(!hook_off(&Value::Null, &file, "pre_tool_use", 0, 1));
     }
 
     /// Every string under `value`.
