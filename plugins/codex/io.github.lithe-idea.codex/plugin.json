@@ -2,7 +2,7 @@
   "schemaVersion": 0,
   "id": "io.github.lithe-idea.codex",
   "displayName": "Codex",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "pluginAPIVersion": 0,
   "requires": {
     "agents": 0,
@@ -38,7 +38,13 @@
       "displayName": "Codex",
       "tool": "io.github.lithe-idea.codex:codex",
       "native": {
-        "function": "codex.launch"
+        "function": "codex.launch",
+        "imageTypes": [
+          "image/png",
+          "image/jpeg",
+          "image/gif",
+          "image/webp"
+        ]
       },
       "terminal": {
         "arguments": []

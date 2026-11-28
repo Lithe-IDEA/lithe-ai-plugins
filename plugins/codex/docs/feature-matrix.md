@@ -20,7 +20,7 @@
 
 | ID | 能力 | macOS | Windows | 最近验证 |
 | --- | --- | --- | --- | --- |
-| `codex-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答和思考摘要、工具调用、计划、审批、用量、额度、取消、继续、切换模型、推理强度、权限档案和审批人 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用 Codex CLI 0.172.0 在空的 `CODEX_HOME` 下跑通了握手和打开线程（插件 0.1.0）；模型和推理强度的端到端测试通过（插件 0.4.0）；权限档案和审批人的端到端测试通过，按档案开一轮只对照过 Codex 0.172.0 的协议 schema（插件 0.5.0）；还没有在 Lithe 里运行过 |
+| `codex-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答和思考摘要、工具调用、计划、审批、用量、额度、取消、继续、切换模型、推理强度、权限档案和审批人，提示带文件、文件夹和图片 | implemented / pending | implemented / pending | 2026-11-29 提示带附件的后端测试通过：图片按 `turn/start` 的 `localImage` 输入传，对照过 Codex 0.172.0 的协议 schema，文件和文件夹以链接写进正文（插件 0.6.0）；2026-11-28 macOS 本地后端测试通过，并用 Codex CLI 0.172.0 在空的 `CODEX_HOME` 下跑通了握手和打开线程（插件 0.1.0）；模型和推理强度的端到端测试通过（插件 0.4.0）；权限档案和审批人的端到端测试通过，按档案开一轮只对照过 Codex 0.172.0 的协议 schema（插件 0.5.0）；还没有在 Lithe 里运行过 |
 | `codex-cli-install` | 找不到 `codex` 时从插件管理用 npm 安装，装好的 `codex` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
 | `codex-terminal` | 在 Lithe 终端里运行 `codex`、`codex update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
 | `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；Agent Hub 的宿主端到端测试装上插件 0.3.0 的包，用量、输出速度和额度和会话一致；原生窗口和 Windows 未验收 |

@@ -15,6 +15,7 @@
 #[cfg(test)]
 mod core_cache;
 mod hub;
+mod images;
 mod launch;
 mod records;
 mod session;
@@ -426,6 +427,75 @@ mod tests {
             core.last_event("configOptions")
                 .is_some_and(|event| event["configOptions"][1]["currentValue"] == "high")
         });
+
+        core.notify(
+            "lithe/host/agents/didExit",
+            json!({ "session": "agent-1", "exitCode": 0 }),
+        );
+    }
+
+    /// A prompt's images become image blocks before the text and its file
+    /// links are named in the text; an image that is gone fails its turn.
+    #[test]
+    fn a_prompt_sends_images_as_blocks_and_names_file_links() {
+        let dir = std::env::temp_dir().join(format!("lithe-claude-prompt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let image = dir.join("shot.png");
+        let mut png = Vec::new();
+        ::image::DynamicImage::ImageRgb8(::image::RgbImage::new(2, 2))
+            .write_to(&mut io::Cursor::new(&mut png), ::image::ImageFormat::Png)
+            .expect("encode");
+        std::fs::write(&image, &png).expect("image");
+        let image = image.to_str().expect("path");
+
+        let mut core = Core::start();
+        core.notify(
+            "lithe/host/agents/didStart",
+            json!({ "session": "agent-1", "agentID": "claude", "cwd": "/w" }),
+        );
+        core.until(|_, core| !core.written.is_empty());
+        core.notify(
+            "lithe/host/agents/didPrompt",
+            json!({ "session": "agent-1", "turn": 1, "text": "compare these",
+                "attachments": [
+                    { "type": "image", "path": image, "name": "shot.png",
+                        "uri": format!("file://{image}"), "mimeType": "image/png" },
+                    { "type": "file", "path": "/w/src", "name": "src",
+                        "uri": "file:///w/src/" },
+                ] }),
+        );
+        core.until(|_, core| core.written.len() >= 2);
+        let content = &core.line(1)["message"]["content"];
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["source"]["media_type"], "image/png");
+        assert_eq!(
+            content[0]["source"]["data"],
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png)
+        );
+        assert_eq!(
+            content[1]["text"],
+            "compare these\n\n[@src](file:///w/src/)"
+        );
+
+        core.output(&[
+            json!({ "type": "result", "subtype": "success", "is_error": false,
+            "session_id": "0b5a-41", "usage": { "input_tokens": 1, "output_tokens": 1 } }),
+        ]);
+        core.until(|_, core| core.event("turnEnded").is_some());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        core.notify(
+            "lithe/host/agents/didPrompt",
+            json!({ "session": "agent-1", "turn": 2, "text": "",
+                "attachments": [{ "type": "image", "path": image, "name": "shot.png",
+                    "uri": format!("file://{image}"), "mimeType": "image/png" }] }),
+        );
+        core.until(|_, core| {
+            core.last_event("turnEnded")
+                .is_some_and(|event| event["turn"] == 2)
+        });
+        let ended = core.last_event("turnEnded").expect("ended");
+        assert_eq!(ended["reason"], "failed");
+        assert_eq!(core.written.len(), 2);
 
         core.notify(
             "lithe/host/agents/didExit",
