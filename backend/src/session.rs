@@ -136,6 +136,11 @@ impl AgentSession for CodexSession {
         self.apply(effects)
     }
 
+    fn set_config_option(&mut self, option: String, value: String) -> Result<(), FunctionError> {
+        let effects = self.translator.set_setting(&option, &value);
+        self.apply(effects)
+    }
+
     fn exited(&mut self, _exit_code: Option<i64>) {
         let effects = self.translator.exited();
         if !effects.events.is_empty() {

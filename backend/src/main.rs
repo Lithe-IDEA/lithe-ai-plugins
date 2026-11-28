@@ -18,6 +18,7 @@ mod hub;
 mod launch;
 mod records;
 mod session;
+mod settings;
 mod text;
 mod translate;
 mod usage;
@@ -292,6 +293,10 @@ mod tests {
         fn event(&self, kind: &str) -> Option<&Value> {
             self.events.iter().find(|event| event["kind"] == kind)
         }
+
+        fn last_event(&self, kind: &str) -> Option<&Value> {
+            self.events.iter().rev().find(|event| event["kind"] == kind)
+        }
     }
 
     #[test]
@@ -320,8 +325,9 @@ mod tests {
     }
 
     /// One native session end to end: Core starts it, the backend
-    /// initializes the app server and opens a thread, a prompt becomes a
-    /// turn, an approval round-trips, and the completed turn ends it.
+    /// initializes the app server, opens a thread and lists the models, a
+    /// prompt becomes a turn, an approval round-trips, the completed turn
+    /// ends it, and the effort the user picks goes with the next turn.
     #[test]
     fn a_native_session_translates_both_ways() {
         let mut core = Core::start();
@@ -334,10 +340,11 @@ mod tests {
         assert_eq!(core.written[0]["params"]["clientInfo"]["name"], "lithe");
         let id = core.written[0]["id"].clone();
         core.output(&[json!({ "id": id, "result": { "userAgent": "codex" } })]);
-        core.written_count(3);
+        core.written_count(4);
         assert_eq!(core.written[1], json!({ "method": "initialized" }));
         assert_eq!(core.written[2]["method"], "thread/start");
         assert_eq!(core.written[2]["params"]["cwd"], "/w");
+        assert_eq!(core.written[3]["method"], "model/list");
 
         // A prompt before the thread is open waits for it.
         core.notify(
@@ -348,14 +355,31 @@ mod tests {
         core.output(&[json!({ "id": id, "result": {
             "thread": { "id": THREAD, "cliVersion": "0.172.0" }, "model": "gpt-5.5" } })]);
         // The turn is written before the session is reported.
-        core.until(|_, core| core.written.len() >= 4 && core.event("session").is_some());
-        assert_eq!(core.written[3]["method"], "turn/start");
-        assert_eq!(core.written[3]["params"]["input"][0]["text"], "build it");
+        core.until(|_, core| core.written.len() >= 5 && core.event("session").is_some());
+        assert_eq!(core.written[4]["method"], "turn/start");
+        assert_eq!(core.written[4]["params"]["input"][0]["text"], "build it");
+        assert!(core.written[4]["params"].get("model").is_none());
         let session = core.event("session").expect("session").clone();
         assert_eq!(session["agentSessionID"], THREAD);
         assert_eq!(session["agentVersion"], "0.172.0");
 
-        let id = core.written[3]["id"].clone();
+        // The models arrive and are offered with the model's efforts.
+        let list = core.written[3]["id"].clone();
+        core.output(&[json!({ "id": list, "result": { "data": [
+            { "id": "gpt-5.5", "model": "gpt-5.5", "displayName": "GPT-5.5", "isDefault": true,
+              "hidden": false, "defaultReasoningEffort": "medium",
+              "supportedReasoningEfforts": [
+                  { "reasoningEffort": "low", "description": "Fast" },
+                  { "reasoningEffort": "medium", "description": "Balanced" },
+                  { "reasoningEffort": "high", "description": "Thorough" }] }
+        ], "nextCursor": null } })]);
+        core.until(|_, core| core.event("configOptions").is_some());
+        let offered = core.event("configOptions").expect("settings").clone();
+        assert_eq!(offered["configOptions"][0]["currentValue"], "gpt-5.5");
+        assert_eq!(offered["configOptions"][1]["id"], "effort");
+        assert_eq!(offered["configOptions"][1]["currentValue"], "medium");
+
+        let id = core.written[4]["id"].clone();
         core.output(&[
             json!({ "id": id, "result": { "turn": { "id": "t1" } } }),
             json!({ "id": 7, "method": "item/commandExecution/requestApproval",
@@ -372,9 +396,9 @@ mod tests {
             json!({ "session": "agent-1", "turn": 1,
                 "permission": asked["permission"], "option": "allow" }),
         );
-        core.written_count(5);
+        core.written_count(6);
         assert_eq!(
-            core.written[4],
+            core.written[5],
             json!({ "id": 7, "result": { "decision": "accept" } })
         );
 
@@ -387,6 +411,24 @@ mod tests {
             core.event("turnEnded").expect("ended")["reason"],
             "completed"
         );
+
+        // The user picks a higher effort; it is reported and sent with the
+        // next turn.
+        core.notify(
+            "lithe/host/agents/didSetConfigOption",
+            json!({ "session": "agent-1", "option": "effort", "value": "high" }),
+        );
+        core.until(|_, core| {
+            core.last_event("configOptions")
+                .is_some_and(|event| event["configOptions"][1]["currentValue"] == "high")
+        });
+        core.notify(
+            "lithe/host/agents/didPrompt",
+            json!({ "session": "agent-1", "turn": 2, "text": "again" }),
+        );
+        core.written_count(7);
+        assert_eq!(core.written[6]["method"], "turn/start");
+        assert_eq!(core.written[6]["params"]["effort"], "high");
 
         core.notify(
             "lithe/host/agents/didExit",

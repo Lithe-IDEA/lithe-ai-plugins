@@ -20,7 +20,7 @@
 
 | ID | 能力 | macOS | Windows | 最近验证 |
 | --- | --- | --- | --- | --- |
-| `codex-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答和思考摘要、工具调用、计划、审批、用量、额度、取消、继续 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用 Codex CLI 0.172.0 在空的 `CODEX_HOME` 下跑通了握手和打开线程（插件 0.1.0）；还没有在 Lithe 里运行过 |
+| `codex-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答和思考摘要、工具调用、计划、审批、用量、额度、取消、继续、切换模型和推理强度 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用 Codex CLI 0.172.0 在空的 `CODEX_HOME` 下跑通了握手和打开线程（插件 0.1.0）；模型和推理强度的端到端测试通过（插件 0.4.0）；还没有在 Lithe 里运行过 |
 | `codex-cli-install` | 找不到 `codex` 时从插件管理用 npm 安装，装好的 `codex` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
 | `codex-terminal` | 在 Lithe 终端里运行 `codex`、`codex update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
 | `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；Agent Hub 的宿主端到端测试装上插件 0.3.0 的包，用量、输出速度和额度和会话一致；原生窗口和 Windows 未验收 |
@@ -38,7 +38,9 @@
   文件位置、改动和输出末尾 64 KiB；`turn/plan/updated` 显示为计划；
 - 审批请求变成 Lithe 的权限请求，选项是允许、本会话内都允许、拒绝；MCP 服务器的输入请求和 Codex 的提问还不能显示，按拒绝回答并提示；
 - 每轮结束上报 Token 用量、上下文占用和结束原因（完成、取消、上下文超限、被拒绝、出错）；`account/rateLimits/updated` 上报额度窗口和套餐类型；
-- 取消发送 `turn/interrupt`；子代理线程的消息不显示；ChatGPT 登录令牌的刷新请求按不支持拒绝。
+- 取消发送 `turn/interrupt`；子代理线程的消息不显示；ChatGPT 登录令牌的刷新请求按不支持拒绝；
+- 线程打开后用 `model/list` 列出模型和每个模型支持的推理强度，上报为会话设置（`configOptions` 的 `model` 和 `thoughtLevel`）；
+  用户选的模型和强度随之后每一次 `turn/start` 发出，换成不支持当前强度的模型时改用它的默认强度。
 
 **证据**：
 
@@ -48,14 +50,18 @@
   `resuming_asks_for_the_thread_and_a_failed_open_fails_prompts`、`deltas_are_joined_and_not_repeated_by_the_completed_item`、
   `tool_items_carry_title_kind_location_diff_and_output`、`the_plan_update_is_the_plan`、
   `approvals_are_asked_answered_and_declined_when_unseen`、`the_completed_turn_reports_its_usage_and_how_it_ended`、
-  `a_cancel_interrupts_once_codex_named_the_turn`、`rate_limits_merge_sparse_updates`。
+  `a_cancel_interrupts_once_codex_named_the_turn`、`rate_limits_merge_sparse_updates`、
+  `models_are_listed_page_by_page_and_a_pick_goes_with_the_next_turn`、`a_failed_model_list_offers_nothing`；
+  `backend/src/settings.rs`：`a_page_keeps_visible_models_with_efforts_from_least_to_most`、`the_options_name_the_model_and_its_efforts`、
+  `an_unknown_effort_falls_back_and_an_unlisted_model_has_no_efforts`。
 - `backend/src/main.rs`：`a_native_session_translates_both_ways` 用进程内管道模拟 Core 走一次完整会话
-  （开始、握手、提示词排队到线程打开、审批请求、允许、本轮结束）。
+  （开始、握手、提示词排队到线程打开、列出模型并上报设置、审批请求、允许、本轮结束、用户改推理强度后下一轮带上它）。
 - 2026-11-28 用 Codex CLI 0.172.0 实际运行 `codex app-server --listen stdio://`，`CODEX_HOME` 指向空的临时目录（不复制任何凭据），
   按后端的顺序发 `initialize`、`initialized`、`thread/start`：都得到结果，线程 ID 和模型都在，进程正常退出。只记录了字段名，没有记录内容。
 
 **依赖的宿主能力**：Agent 能力（API-45）的原生会话（`agents` 0、`agents.native`），
 在 [1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)（固定的 Core 包含 [Lithe-core-rust#216](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/216) 和 [#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217)）里，还没有桌面端版本包含。
+会话设置（`configOptions` 事件、`didSetConfigOption` 通知，`agents` 0 内的补充）需要 [Lithe-core-rust#220](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/220)。
 
 **最近验证**：2026-11-28，macOS（Apple Silicon），插件 0.1.0。`cargo test --locked` 通过，`cargo clippy --all-targets -- -D warnings` 无警告，
 `node scripts/package.mjs --platforms darwin` 和 `scripts/package/*.test.mjs` 通过，Lithe Store 的 `checkManifest` 通过。
@@ -67,6 +73,7 @@
 2. 在 Agent 工具窗口选择 Codex，让它读一个文件、改一个文件、运行一条命令：回答逐字出现；需要审批的命令和改动先弹权限，允许后显示改动或输出；
    拒绝后 Codex 说明用户拒绝了；选“本会话内都允许”后同类请求不再询问。
 3. 让它列计划：计划显示成清单并随进度更新。中途取消一轮：本轮标为取消，可以接着发下一条。
+   在模型菜单里换一个模型、拖动推理强度：下一条提示词用新的模型和强度回答（CLI 的 `/status` 能看到）。
 4. 本轮结束后用量和额度显示的数字和 CLI 里 `/status` 一致。
 5. 关闭窗口再从历史里继续这个会话：对话接得上。
 6. 中英文、浅色和深色外观下都看一遍；Lithe 的日志里只有类别代码，没有对话内容。安装目录的文件不变。

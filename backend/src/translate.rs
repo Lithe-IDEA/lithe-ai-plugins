@@ -9,7 +9,9 @@
 //! line. A session opens with `initialize`, the `initialized` notification
 //! and `thread/start` or `thread/resume`; a prompt that comes before the
 //! thread is ready waits for it. Each prompt is one `turn/start`, and a
-//! cancel is `turn/interrupt` once Codex has named the turn.
+//! cancel is `turn/interrupt` once Codex has named the turn. The models come
+//! from `model/list`; the model and reasoning effort the user picks go with
+//! the next `turn/start` (see `settings.rs`).
 //!
 //! Only the session's own thread is shown: subagents run in threads of their
 //! own, whose notifications carry another thread ID and are skipped. Text and
@@ -21,6 +23,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{json, Value};
 
+use crate::settings::{self, Model};
 use crate::text::{head, label, one_line, tail};
 use crate::usage::{self, Counts};
 
@@ -114,6 +117,8 @@ enum Call {
     Thread,
     Turn(u64),
     Interrupt,
+    /// A page of `model/list`; the number of pages read before it.
+    Models(usize),
 }
 
 /// How an approval is answered.
@@ -157,6 +162,15 @@ pub struct Translator {
     version: Option<String>,
     /// The last session event, to report only changes.
     reported: Option<Value>,
+    /// The models Codex listed, once every page was read.
+    models: Option<Vec<Model>>,
+    /// Pages read so far.
+    listing: Vec<Model>,
+    /// The model and effort the user picked, sent with each `turn/start`.
+    chosen_model: Option<String>,
+    chosen_effort: Option<String>,
+    /// The last settings reported, to report only changes.
+    reported_settings: Option<Value>,
     /// Items whose text streamed this turn.
     streamed: HashSet<String>,
     /// Tool calls shown this turn, with their titles.
@@ -217,6 +231,11 @@ impl Translator {
             effort: None,
             version: None,
             reported: None,
+            models: None,
+            listing: Vec::new(),
+            chosen_model: None,
+            chosen_effort: None,
+            reported_settings: None,
             streamed: HashSet::new(),
             tools: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -267,13 +286,83 @@ impl Translator {
         let Some(thread) = self.thread.clone() else {
             return;
         };
-        let start = self.request(
-            Call::Turn(turn),
-            "turn/start",
-            json!({ "threadId": thread,
-                "input": [{ "type": "text", "text": text, "text_elements": [] }] }),
-        );
+        let mut params = json!({ "threadId": thread,
+            "input": [{ "type": "text", "text": text, "text_elements": [] }] });
+        if let Some(model) = &self.chosen_model {
+            params["model"] = model.as_str().into();
+        }
+        if let Some(effort) = &self.chosen_effort {
+            params["effort"] = effort.as_str().into();
+        }
+        let start = self.request(Call::Turn(turn), "turn/start", params);
         effects.write(start);
+    }
+
+    /// The user picked `value` for setting `option`. It goes with the next
+    /// `turn/start`; a model that does not support the effort gets its
+    /// default effort.
+    pub fn set_setting(&mut self, option: &str, value: &str) -> Effects {
+        let mut effects = Effects::default();
+        let models = self.models.clone().unwrap_or_default();
+        match option {
+            settings::MODEL => {
+                self.model = Some(value.to_string());
+                self.chosen_model = Some(value.to_string());
+                // An effort the model does not list is not sent with it.
+                let effort = settings::effort_for(&models, value, self.effort.as_deref());
+                if effort != self.effort {
+                    if effort.is_some() {
+                        self.effort = effort.clone();
+                    }
+                    self.chosen_effort = effort;
+                }
+            }
+            settings::EFFORT => {
+                self.effort = Some(value.to_string());
+                self.chosen_effort = Some(value.to_string());
+            }
+            _ => return effects,
+        }
+        self.report_session(&mut effects);
+        self.report_settings(&mut effects);
+        effects
+    }
+
+    /// The settings of the thread, once it is open and the models are
+    /// listed; reported only when they changed.
+    fn report_settings(&mut self, effects: &mut Effects) {
+        let (Some(_), Some(models)) = (&self.thread, &self.models) else {
+            return;
+        };
+        let Some(event) = settings::options(models, self.model.as_deref(), self.effort.as_deref())
+        else {
+            return;
+        };
+        if self.reported_settings.as_ref() != Some(&event) {
+            self.reported_settings = Some(event.clone());
+            effects.event(event);
+        }
+    }
+
+    /// A page of models; the next is asked for while there is one, up to
+    /// [`settings::MAX_PAGES`].
+    fn listed(&mut self, pages: usize, result: &Value, effects: &mut Effects) {
+        let (page, next) = settings::page(result);
+        settings::extend(&mut self.listing, page);
+        match next {
+            Some(cursor) if pages + 1 < settings::MAX_PAGES => {
+                let list = self.request(
+                    Call::Models(pages + 1),
+                    "model/list",
+                    json!({ "cursor": cursor }),
+                );
+                effects.write(list);
+            }
+            _ => {
+                self.models = Some(std::mem::take(&mut self.listing));
+                self.report_settings(effects);
+            }
+        }
     }
 
     /// The user cancelled `turn`. Codex is interrupted once it has named the
@@ -430,6 +519,8 @@ impl Translator {
                 };
                 let open = self.request(Call::Thread, method, params);
                 effects.write(open);
+                let list = self.request(Call::Models(0), "model/list", json!({}));
+                effects.write(list);
             }
             (Call::Thread, Some(result)) => self.thread_opened(result, effects),
             (Call::Initialize | Call::Thread, None) => {
@@ -451,6 +542,10 @@ impl Translator {
                 }
             }
             (Call::Interrupt, _) => {}
+            (Call::Models(pages), Some(result)) => self.listed(pages, result, effects),
+            // Without the models there is nothing to pick from; the session
+            // runs on Codex's configured model.
+            (Call::Models(_), None) => {}
         }
     }
 
@@ -468,6 +563,7 @@ impl Translator {
             .map(str::to_string);
         self.version = string(thread, "cliVersion").map(str::to_string);
         self.report_session(effects);
+        self.report_settings(effects);
         if let Some((turn, text)) = self.queued.take() {
             if self.turn == Some(turn) {
                 self.start_turn(turn, &text, effects);
@@ -1596,5 +1692,73 @@ mod tests {
             "rateLimits": { "secondary": { "usedPercent": 40, "windowDurationMins": 10_080 } } }),
         )]));
         assert!(quiet.events.is_empty());
+    }
+
+    #[test]
+    fn models_are_listed_page_by_page_and_a_pick_goes_with_the_next_turn() {
+        let mut translator = running();
+        // running() wrote initialize, thread/start, model/list and turn/start.
+        let first = translator.output(&lines(&[json!({ "id": "lithe-3", "result": {
+            "data": [{ "id": "gpt-5.5", "model": "gpt-5.5", "displayName": "GPT-5.5",
+                "isDefault": true, "defaultReasoningEffort": "medium",
+                "supportedReasoningEfforts": [
+                    { "reasoningEffort": "low" }, { "reasoningEffort": "medium" },
+                    { "reasoningEffort": "high" }] }],
+            "nextCursor": "more" } })]));
+        assert!(
+            first.events.is_empty(),
+            "nothing is offered before the last page"
+        );
+        let next = &written(&first)[0];
+        assert_eq!(next["method"], "model/list");
+        assert_eq!(next["params"], json!({ "cursor": "more" }));
+
+        let last = translator.output(&lines(&[json!({ "id": next["id"], "result": {
+            "data": [{ "id": "mini", "model": "gpt-5.5-mini", "displayName": "GPT-5.5 mini",
+                "defaultReasoningEffort": "low",
+                "supportedReasoningEfforts": [{ "reasoningEffort": "low" }] }] } })]));
+        let offered = &last.events[0];
+        assert_eq!(offered["kind"], "configOptions");
+        assert_eq!(
+            offered["configOptions"][0]["options"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(offered["configOptions"][1]["currentValue"], "medium");
+
+        // A model picked while turn 1 runs: its default effort replaces the
+        // one it lacks, and both are reported now and sent with turn 2.
+        let picked = translator.set_setting(settings::MODEL, "gpt-5.5-mini");
+        assert!(picked.writes.is_empty());
+        assert_eq!(picked.events[0]["kind"], "session");
+        assert_eq!(picked.events[0]["model"], "gpt-5.5-mini");
+        assert_eq!(picked.events[0]["effort"], "low");
+        assert_eq!(
+            picked.events[1]["configOptions"][0]["currentValue"],
+            "gpt-5.5-mini"
+        );
+        assert_eq!(picked.events[1]["configOptions"][1]["currentValue"], "low");
+        // The same pick again reports nothing new.
+        assert!(translator
+            .set_setting(settings::MODEL, "gpt-5.5-mini")
+            .events
+            .is_empty());
+
+        let started = written(&translator.prompt(2, "next"));
+        assert_eq!(started[0]["method"], "turn/start");
+        assert_eq!(started[0]["params"]["model"], "gpt-5.5-mini");
+        assert_eq!(started[0]["params"]["effort"], "low");
+
+        // An unknown setting changes nothing.
+        assert_eq!(translator.set_setting("mode", "plan"), Effects::default());
+    }
+
+    #[test]
+    fn a_failed_model_list_offers_nothing() {
+        let mut translator = running();
+        let failed = translator.output(&lines(&[json!({ "id": "lithe-3",
+            "error": { "code": -32603, "message": "offline" } })]));
+        assert_eq!(failed, Effects::default());
     }
 }

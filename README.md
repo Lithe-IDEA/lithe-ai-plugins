@@ -16,7 +16,8 @@
 > [1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，固定了
 > [Lithe-core-rust#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217) 的 Core（在 #216 之后，命令安装也服务 Agent 的命令行工具），
 > 还没有桌面端版本包含它。较早的桌面端不认识 `agents` 能力和 `agents.*` 权限，会拒绝安装；只有 #216 的 Core 会拒绝只为 Agent 的命令行工具声明的安装方式。
-> 所以 0.1.0、0.2.0 和 0.3.0 都作为预发布版本发布，不进 Lithe Store。
+> 0.4.0 上报会话设置（模型和推理强度），需要 [Lithe-core-rust#220](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/220) 的 Core；较早的 Core 拒收这个事件，插件照常对话，只是不能在 Lithe 里切换。
+> 所以 0.1.0 到 0.4.0 都作为预发布版本发布，不进 Lithe Store。
 > 按 Codex CLI 0.172.0 的真实输出核对过。
 
 ## 功能
@@ -24,6 +25,7 @@
 | 功能 | 内容 |
 | --- | --- |
 | 原生会话 | 在 Agent 工具窗口里和 Codex 对话：回答和思考摘要随写随显示；命令、文件改动、MCP 工具、网页搜索带标题、类别、文件位置、改动和输出末尾；`turn/plan/updated` 显示成计划；每轮结束给出 Token 用量、上下文占用和结束原因；可以中途取消，也可以从历史里继续以前的会话 |
+| 模型和推理强度 | 会话开始时用 `model/list` 列出 Codex 提供的模型（不含隐藏的）和每个模型支持的推理强度，交给 Lithe 的模型菜单和推理强度滑块；用户选的模型和强度随下一次 `turn/start` 发给 Codex，之后的轮次都用它。换成不支持当前强度的模型时，改用这个模型的默认强度 |
 | 权限 | Codex 要运行命令、改文件或要更多权限时在 Lithe 里询问：允许、本会话内都允许、拒绝。没有进行中的一轮或已有 16 个请求在等时，按拒绝回答，不让 CLI 一直等 |
 | 额度 | Codex 上报的账号额度窗口（主窗口和次窗口）的已用比例、窗口长度和重置时间，以及套餐类型，交给 Lithe 和 Agent Hub 显示 |
 | 终端 | 在 Lithe 的终端里直接运行 `codex`；“更新”运行 `codex update` |
@@ -69,6 +71,10 @@
 - 会话先发 `initialize`（`clientInfo` 是 `lithe`，并退订不显示的增量通知，比如命令输出增量和音频），收到回答后发 `initialized` 和
   `thread/start`；继续以前的会话时改发 `thread/resume`（不带以前的轮次，只接受 Codex 线程 ID 的格式）。线程打开前发来的提示词先排队。
   每条提示词是一次 `turn/start`，取消在 Codex 给出这轮的 ID 后发 `turn/interrupt`。
+- 线程打开后发 `model/list`，最多读 8 页、128 个模型，上报为 Lithe 的会话设置（`configOptions`）：`model`（类别 `model`）和
+  `effort`（类别 `thoughtLevel`，按 none、minimal、low、medium、high、xhigh、max 从低到高）。当前模型是 Codex 线程用的那个；
+  它不在列表里（比如隐藏的模型）时排在第一个，不给推理强度。用户在 Lithe 里改了设置，Core 发 `didSetConfigOption`，后端记下并重新上报，
+  选中的值放进之后每一次 `turn/start` 的 `model` 和 `effort`；一轮进行中改的，从下一轮开始生效。`model/list` 失败时不上报设置，会话照常进行。
 - 回答、计划和思考摘要按增量显示，随后完成的整项不重复显示。用量按 `thread/tokenUsage/updated` 的线程累计值相减得出本轮用量；
   模型被改道（`model/rerouted`）或线程设置变化时更新会话的模型。
 - 审批请求（`item/commandExecution/requestApproval`、`item/fileChange/requestApproval`、`item/permissions/requestApproval`）
@@ -166,7 +172,7 @@ cd backend && CODEX_DIR=~/.codex cargo test real_ -- --ignored --nocapture
 1. 修改 `io.github.lithe-idea.codex/plugin.json` 和 `backend/Cargo.toml` 的版本：修复升修订号，加功能升次版本号。
    新功能要求还没有发布的宿主能力时照样升次版本号，作为预发布版本发布。合入 `main`。
 2. 推送同名标签 `v<版本>`。`Release` 工作流核对标签与版本一致、打包并发布 Release（说明里附 SHA-256 和 `docs/releases/v<版本>.md`）。
-   `release.yml` 里 `PRERELEASE_TAGS` 列出的版本标为预发布：目前是依赖 API-45 桌面端的 `v0.1.0`、`v0.2.0` 和 `v0.3.0`。
+   `release.yml` 里 `PRERELEASE_TAGS` 列出的版本标为预发布：目前是依赖 API-45 桌面端的 `v0.1.0` 到 `v0.4.0`。
 3. Lithe Store 的自动追踪会发现稳定版本并开合并请求；预发布版本需要时在 Store 中手工提交条目。
 
 ## 许可
