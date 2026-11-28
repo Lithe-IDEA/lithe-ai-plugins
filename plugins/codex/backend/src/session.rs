@@ -9,7 +9,8 @@
 use std::collections::HashSet;
 
 use lithe_plugin_sdk::{
-    AgentSession, AgentSessionHandle, AgentSessionStart, Diagnostics, FunctionError, PluginError,
+    AgentImage, AgentSession, AgentSessionHandle, AgentSessionStart, Diagnostics, FunctionError,
+    PluginError,
 };
 
 use crate::launch::{self, AGENT};
@@ -105,6 +106,18 @@ impl CodexSession {
     }
 }
 
+impl CodexSession {
+    /// Sends the effects of a prompt; when they cannot be sent the SDK ends
+    /// the turn as failed, so the translator forgets it.
+    fn send_prompt(&mut self, effects: Effects) -> Result<(), FunctionError> {
+        let sent = self.apply(effects);
+        if sent.is_err() {
+            self.translator.abandon();
+        }
+        sent
+    }
+}
+
 impl AgentSession for CodexSession {
     fn output(&mut self, lines: Vec<String>) -> Result<(), FunctionError> {
         let effects = self.translator.output(&lines);
@@ -113,12 +126,18 @@ impl AgentSession for CodexSession {
 
     fn prompt(&mut self, turn: u64, text: String) -> Result<(), FunctionError> {
         let effects = self.translator.prompt(turn, &text);
-        let sent = self.apply(effects);
-        if sent.is_err() {
-            // The SDK ends the turn as failed.
-            self.translator.abandon();
-        }
-        sent
+        self.send_prompt(effects)
+    }
+
+    fn prompt_images(
+        &mut self,
+        turn: u64,
+        text: String,
+        images: Vec<AgentImage>,
+    ) -> Result<(), FunctionError> {
+        let paths = images.into_iter().map(|image| image.path).collect();
+        let effects = self.translator.prompt_images(turn, &text, paths);
+        self.send_prompt(effects)
     }
 
     fn cancel(&mut self, turn: u64) -> Result<(), FunctionError> {

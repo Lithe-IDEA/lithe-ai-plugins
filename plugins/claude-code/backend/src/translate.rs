@@ -394,12 +394,41 @@ impl Translator {
 
     /// The user's prompt starts `turn`.
     pub fn prompt(&mut self, turn: u64, text: &str) -> Effects {
+        self.prompt_images(turn, text, &[])
+    }
+
+    /// The user's prompt with images starts `turn`. Each image is its media
+    /// type and its bytes in base64; the images come before the text, as
+    /// the Messages API advises.
+    pub fn prompt_images(&mut self, turn: u64, text: &str, images: &[(String, String)]) -> Effects {
         self.end_turn();
         self.turn = Some(turn);
+        let mut content: Vec<Value> = images
+            .iter()
+            .map(|(media_type, data)| {
+                json!({ "type": "image",
+                    "source": { "type": "base64", "media_type": media_type, "data": data } })
+            })
+            .collect();
+        // A prompt of images alone has no text block.
+        if !text.is_empty() || images.is_empty() {
+            content.push(json!({ "type": "text", "text": text }));
+        }
         let mut effects = Effects::default();
         effects.write(json!({ "type": "user",
-            "message": { "role": "user", "content": [{ "type": "text", "text": text }] },
+            "message": { "role": "user", "content": content },
             "parent_tool_use_id": null, "session_id": "" }));
+        effects
+    }
+
+    /// `turn` cannot be sent to the CLI; it ends as failed with `message`.
+    pub fn refuse_prompt(&mut self, turn: u64, message: &str) -> Effects {
+        self.end_turn();
+        let mut effects = Effects::default();
+        effects.event(
+            json!({ "kind": "turnEnded", "turn": turn, "reason": "failed",
+            "message": message }),
+        );
         effects
     }
 
@@ -922,6 +951,42 @@ fn context_window(model_usage: &Value, model: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn images_go_before_the_text_and_a_refused_prompt_fails_its_turn() {
+        let mut translator = Translator::default();
+        let images = [
+            ("image/png".to_string(), "iVBORw0K".to_string()),
+            ("image/jpeg".to_string(), "/9j/4AAQ".to_string()),
+        ];
+        let sent = written(&translator.prompt_images(1, "what is this", &images));
+        assert_eq!(
+            sent[0]["message"]["content"],
+            json!([
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png",
+                    "data": "iVBORw0K" } },
+                { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg",
+                    "data": "/9j/4AAQ" } },
+                { "type": "text", "text": "what is this" },
+            ])
+        );
+
+        // Images alone send no empty text block.
+        let sent = written(&translator.prompt_images(2, "", &images[..1]));
+        assert_eq!(
+            sent[0]["message"]["content"].as_array().map(Vec::len),
+            Some(1)
+        );
+
+        let refused = translator.refuse_prompt(3, "too big");
+        assert!(refused.writes.is_empty());
+        assert_eq!(
+            refused.events,
+            vec![
+                json!({ "kind": "turnEnded", "turn": 3, "reason": "failed", "message": "too big" })
+            ]
+        );
+    }
 
     fn lines(values: &[Value]) -> Vec<String> {
         values.iter().map(Value::to_string).collect()

@@ -17,6 +17,7 @@
 > [Lithe-core-rust#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217) 的 Core（在 #216 之后，命令安装也服务 Agent 的命令行工具），
 > 还没有桌面端版本包含它。较早的桌面端不认识 `agents` 能力和 `agents.*` 权限，会拒绝安装；只有 #216 的 Core 会拒绝只为 Agent 的命令行工具声明的安装方式。
 > 0.4.0 上报会话设置（模型和推理强度），0.5.0 再加上权限档案和审批人，都需要 [Lithe-core-rust#220](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/220) 的 Core；较早的 Core 拒收这个事件，插件照常对话，只是不能在 Lithe 里切换。
+> 0.6.0 的提示可以带图片（PNG、JPEG、GIF、WebP），按路径交给 Codex（`localImage`），需要 [Lithe-core-rust#224](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/224) 的 Core；较早的 Core 不认识清单里的 `native.imageTypes`，会拒绝安装。
 > 按 Codex CLI 0.172.0 的真实输出核对过。
 
 ## 功能

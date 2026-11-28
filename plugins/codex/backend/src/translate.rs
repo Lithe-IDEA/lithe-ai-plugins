@@ -149,8 +149,9 @@ pub struct Translator {
     thread: Option<String>,
     /// Why the thread could not start; every prompt fails with it.
     broken: Option<String>,
-    /// A prompt that came before the thread was ready.
-    queued: Option<(u64, String)>,
+    /// A prompt that came before the thread was ready, with the paths of its
+    /// images.
+    queued: Option<(u64, String, Vec<String>)>,
     /// The turn Codex is working on.
     turn: Option<u64>,
     /// Codex's ID of that turn, once it named it.
@@ -293,25 +294,41 @@ impl Translator {
 
     /// The user's prompt starts `turn`.
     pub fn prompt(&mut self, turn: u64, text: &str) -> Effects {
+        self.prompt_images(turn, text, Vec::new())
+    }
+
+    /// The user's prompt with the paths of its images starts `turn`. Codex
+    /// reads each image itself (`localImage`); Core already checked that the
+    /// file is a PNG, JPEG, GIF or WebP image within its limits.
+    pub fn prompt_images(&mut self, turn: u64, text: &str, images: Vec<String>) -> Effects {
         self.end_turn();
         self.turn = Some(turn);
         let mut effects = Effects::default();
         if let Some(message) = self.broken.clone() {
             self.fail(turn, Some(&message), &mut effects);
         } else if self.thread.is_some() {
-            self.start_turn(turn, text, &mut effects);
+            self.start_turn(turn, text, &images, &mut effects);
         } else {
-            self.queued = Some((turn, text.to_string()));
+            self.queued = Some((turn, text.to_string(), images));
         }
         effects
     }
 
-    fn start_turn(&mut self, turn: u64, text: &str, effects: &mut Effects) {
+    fn start_turn(&mut self, turn: u64, text: &str, images: &[String], effects: &mut Effects) {
         let Some(thread) = self.thread.clone() else {
             return;
         };
-        let mut params = json!({ "threadId": thread,
-            "input": [{ "type": "text", "text": text, "text_elements": [] }] });
+        // A prompt of images alone has no text item.
+        let mut input = Vec::with_capacity(images.len() + 1);
+        if !text.is_empty() || images.is_empty() {
+            input.push(json!({ "type": "text", "text": text, "text_elements": [] }));
+        }
+        input.extend(
+            images
+                .iter()
+                .map(|path| json!({ "type": "localImage", "path": path })),
+        );
+        let mut params = json!({ "threadId": thread, "input": input });
         if let Some(model) = &self.chosen_model {
             params["model"] = model.as_str().into();
         }
@@ -599,7 +616,7 @@ impl Translator {
                 let message = error.unwrap_or(UNSUPPORTED).to_string();
                 effects.notice("error", &message, "codex.sessionFailed");
                 self.broken = Some(message.clone());
-                if let Some((turn, _)) = self.queued.take() {
+                if let Some((turn, _, _)) = self.queued.take() {
                     self.fail(turn, Some(&message), effects);
                 }
             }
@@ -649,9 +666,9 @@ impl Translator {
         self.access.report(result);
         self.report_session(effects);
         self.report_settings(effects);
-        if let Some((turn, text)) = self.queued.take() {
+        if let Some((turn, text, images)) = self.queued.take() {
             if self.turn == Some(turn) {
-                self.start_turn(turn, &text, effects);
+                self.start_turn(turn, &text, &images, effects);
             }
         }
     }
@@ -1396,6 +1413,43 @@ mod tests {
         assert_eq!(start["params"]["threadId"], THREAD);
         assert_eq!(start["params"]["input"][0]["text"], "line one\nline two");
         assert!(!ready.writes[0].contains('\n'));
+    }
+
+    #[test]
+    fn images_go_to_codex_by_path_after_the_text() {
+        let mut translator = running();
+        let start = written(&translator.prompt_images(
+            2,
+            "what is this",
+            vec!["/p/one.png".into(), "/p/two.jpg".into()],
+        ));
+        assert_eq!(
+            start[0]["params"]["input"],
+            json!([
+                { "type": "text", "text": "what is this", "text_elements": [] },
+                { "type": "localImage", "path": "/p/one.png" },
+                { "type": "localImage", "path": "/p/two.jpg" },
+            ])
+        );
+
+        // Images alone send no empty text item, and wait for the thread too.
+        let mut waiting = Translator::new("/w", None);
+        let init: Value = serde_json::from_str(&waiting.initialize()).expect("JSON");
+        assert!(waiting
+            .prompt_images(1, "", vec!["/p/one.png".into()])
+            .writes
+            .is_empty());
+        let opened = written(&waiting.output(&lines(&[json!({ "id": init["id"], "result": {} })])));
+        let ready = waiting.output(&lines(&[json!({ "id": opened[1]["id"], "result": {
+            "thread": { "id": THREAD, "cliVersion": "0.172.0" }, "model": "gpt-5.5" } })]));
+        let start = written(&ready)
+            .into_iter()
+            .find(|write| write["method"] == "turn/start")
+            .expect("turn/start");
+        assert_eq!(
+            start["params"]["input"],
+            json!([{ "type": "localImage", "path": "/p/one.png" }])
+        );
     }
 
     #[test]
