@@ -20,7 +20,7 @@
 
 | ID | 能力 | macOS | Windows | 最近验证 |
 | --- | --- | --- | --- | --- |
-| `agent-hub-usage` | 用量页和额度页：按日、Agent、模型统计调用、Token、费用和速度，额度窗口和重置时间 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过（插件 0.1.0）；还没有在 Lithe 里运行过 |
+| `agent-hub-usage` | 用量页和额度页：按日、Agent、模型统计调用、Token、费用和速度，额度窗口和重置时间 | implemented / pending | implemented / pending | 2026-11-28 macOS 后端测试和宿主端到端测试通过（插件 0.1.0，桌面端 #2492 的 f26ae47c3，Core b801e8f）；原生窗口和 Windows 未验收 |
 | `agent-hub-resources` | 资源页和模型与供应商页：经 `agentHub.*` 函数汇总各 Agent 插件的资源、模型和供应商，双击打开项目文件 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过（插件 0.1.0）；还没有在 Lithe 里运行过 |
 
 ## agent-hub-usage
@@ -43,15 +43,22 @@
 - `backend/src/hub.rs`：`usage_params_cover_whole_local_days`（范围从本地零点到明天零点）、
   `plans_read_usage_on_change_and_peers_per_context`（改范围或分组重读用量，换工作区上下文重读插件）。
 - `backend/src/main.rs`：`the_view_loads_in_the_background_and_asks_for_a_refresh`，用进程内管道模拟 Core 走一次完整会话。
+- `e2e/host/desktop/internal/workbench/agent_hub_e2e_test.go`：`TestAgentHubShowsUsageSpeedsAndQuotaOfTheRecordedSessions`，
+  在 Lithe 桌面端的无头窗口和真实 Core 里装上本插件和 Claude Code、Codex 插件的包，从隔离 HOME 里的两份会话读到
+  用量（按日、按模型、输出速度）和额度，检查画面上的数字，结束时三个插件包逐字节不变。
+- `e2e/host/desktop/internal/workbench/agent_hub_visual_e2e_test.go`：`TestVisualAgentHub`，同一套数据在深色英文、浅色中文下的截图，
+  放在 `docs/assets/e2e/`。
 
 **依赖的宿主能力**：Agent 能力（API-45）的 `lithe/host/agents/usage` 和 `agents.usage.read` 权限
-（[1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，固定 Core [Lithe-core-rust#216](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/216)），
-还没有桌面端版本包含；输出速度需要 [Lithe-core-rust#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217)。
+（[1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，固定的 Core 包含 [Lithe-core-rust#216](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/216)
+和 [#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217)），还没有桌面端版本包含；输出速度来自 #217，Core 不返回时这一节不显示。
 插件视图（`ui` 0）和视图刷新。
 
 **最近验证**：2026-11-28，macOS（Apple Silicon），插件 0.1.0。`cargo test --locked` 30 项通过，
 `cargo clippy --all-targets -- -D warnings` 无警告，`node scripts/package.mjs --platforms darwin` 和 `scripts/package/*.test.mjs` 通过，
-Lithe Store 的 `checkManifest` 通过。还没有装进 Lithe 运行，也没有在 Windows 上运行。
+Lithe Store 的 `checkManifest` 通过。宿主端到端测试：`node scripts/e2e-host.mjs` 按 `lithe-host.json` 从 GitHub 取桌面端
+f26ae47c3（#2492，Core b801e8f），装上本插件 0.1.0、Claude Code 0.2.0、Codex 0.3.0 的 macOS 包，`TestAgentHubShowsUsageSpeedsAndQuotaOfTheRecordedSessions` 通过；
+`TestVisualAgentHub` 两组截图已检查。这是无头窗口里的自动化测试，不算验收；原生窗口里的验证方法还没走，也没有在 Windows 上运行。
 
 **验证方法**（macOS 和 Windows 各一遍）：
 

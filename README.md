@@ -16,8 +16,9 @@ Agent 插件通过三个跨插件函数提供（见 [docs/agent-hub-functions.md
 > that export the `agentHub.*` functions. The hub never sees conversation text, titles, session IDs or directories.
 
 > **兼容性**：按插件契约 v0（`schemaVersion: 0`、`pluginAPIVersion: 0`）编写。读取用量需要支持 Agent 能力（API-45）的桌面端：
-> [1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，固定了
-> [Lithe-core-rust#216](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/216) 的 Core，还没有桌面端版本包含它。
+> [1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，固定了包含
+> [Lithe-core-rust#216](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/216) 和
+> [#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217) 的 Core，还没有桌面端版本包含它。
 > 较早的桌面端不认识 `agents.usage.read` 权限，会拒绝安装，所以 0.1.0 作为预发布版本发布，不进 Lithe Store。
 > “输出速度”一节要靠 Core 在 `lithe/host/agents/usage` 里返回 `speeds`
 > （[Lithe-core-rust#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217)）；不返回时这一节不显示，其余照常。
@@ -112,6 +113,39 @@ node --test scripts/package/*.test.mjs         # 核对 dist/ 里的每个包
 
 输出 `dist/agent-hub-<版本>-<平台>.zip` 和它们的 SHA-256。每个包带 `bin/backend`（Windows 是 `bin/backend.exe`）和列出后端所用 crate
 许可证的 `THIRD_PARTY_LICENSES.txt`；只在测试里用到的 crate 不列入。
+
+### 在 Lithe 里的端到端测试
+
+`e2e/host/` 里的测试用 Lithe 桌面端自己的无头测试框架和真实的 Core，经插件安装器装上本仓库的包和 Claude Code、Codex
+两个 Agent 插件的包，像用户一样打开 Agent Hub。测试在一个空的 HOME 下写一份 Claude Code 会话和一份 Codex 会话（各一次几分钟前的调用），
+用 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 指过去，不会读到你自己的会话；两个 CLI 都不运行。允许读取两个插件的会话记录后，窗口在后台同步记录，
+测试检查：
+
+- 用量页按日、按模型的调用次数、输入、输出、缓存读写、推理 Token、缓存命中率，以及 Codex 那次调用的输出速度，都是 Core 从这两份会话算出的值；
+- 额度页显示 Codex 会话上报的套餐、5 小时窗口的已用比例和重置时间；
+- 结束时三个已安装的插件包逐字节不变。
+
+宿主测试框架是桌面端的内部包，所以 `scripts/e2e-host.mjs` 把 `e2e/host/lithe-host.json` 固定的宿主提交检出到 `.artifacts/lithe-host`
+（只取 `desktop/` 和 `scripts/`），把 `e2e/host/desktop/` 下的测试复制进去，再用宿主的 `scripts/desktop/desktop-go.sh test` 构建固定的 Core 并运行。
+目前只在 macOS 上运行：
+
+```bash
+node scripts/package.mjs --platforms darwin    # 先打出 dist/agent-hub-<版本>-darwin.zip
+LITHE_TEST_CLAUDE_CODE_ARCHIVE=../lithe-plugin-claude-code/dist/claude-code-0.2.0-darwin.zip \
+LITHE_TEST_CODEX_ARCHIVE=../lithe-plugin-codex/dist/codex-0.3.0-darwin.zip \
+node scripts/e2e-host.mjs
+```
+
+`--source`、`--ref` 换一个宿主分支或本地检出；加 `--tags vivahead,lithevisual --run '^TestVisualAgentHub$'` 并设置
+`LITHE_VISUAL_OUTPUT_DIR` 时，同一套数据拍下深色英文和浅色中文两组截图，下面这几张就是这样拍的：
+
+| 用量 · 按模型（深色 / English） | 额度（浅色 / 中文） |
+| --- | --- |
+| ![](docs/assets/e2e/agent-hub-usage-by-model-dark-en.png) | ![](docs/assets/e2e/agent-hub-quota-light-zh-Hans.png) |
+| **用量 · 按日（浅色 / 中文）** | **额度（深色 / English）** |
+| ![](docs/assets/e2e/agent-hub-usage-by-day-light-zh-Hans.png) | ![](docs/assets/e2e/agent-hub-quota-dark-en.png) |
+
+升级 `lithe-host.json` 的固定提交时，宿主内部测试框架的变化可能要求一起改测试。
 
 ## 功能矩阵
 
