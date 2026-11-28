@@ -1,0 +1,15 @@
+{
+  "repository": "https://github.com/1lck/Lithe-IDEA.git",
+  "revision": "f26ae47c384f92aa5971861fc30281c43fd77430",
+  "packages": {
+    "./internal/workbench": "^TestAgentHubShowsUsageSpeedsAndQuotaOfTheRecordedSessions$"
+  },
+  "requiredEnvironment": {
+    "LITHE_TEST_AGENT_HUB_ARCHIVE": "agent-hub-<version>-darwin.zip to install, for example dist/agent-hub-0.1.0-darwin.zip",
+    "LITHE_TEST_CLAUDE_CODE_ARCHIVE": "claude-code-<version>-darwin.zip from lithe-plugin-claude-code, for example ../lithe-plugin-claude-code/dist/claude-code-0.2.0-darwin.zip",
+    "LITHE_TEST_CODEX_ARCHIVE": "codex-<version>-darwin.zip from lithe-plugin-codex, for example ../lithe-plugin-codex/dist/codex-0.3.0-darwin.zip"
+  },
+  "repositoryEnvironment": {
+    "LITHE_TEST_AGENT_HUB_ARCHIVE": "dist/agent-hub-0.1.0-darwin.zip"
+  }
+}

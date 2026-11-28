@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 0,
+  "id": "io.github.lithe-idea.agent-hub",
+  "displayName": "Agent Hub",
+  "version": "0.1.0",
+  "pluginAPIVersion": 0,
+  "requires": {
+    "backend": 0,
+    "pluginFunctions": 0,
+    "ui": 0
+  },
+  "vendor": {
+    "id": "io.github.lithe-idea",
+    "displayName": "Lithe Community",
+    "signatureRequirement": "none"
+  },
+  "repository": "https://github.com/Lithe-IDEA/lithe-plugin-agent-hub",
+  "permissions": [
+    "agents.usage.read",
+    "backend.launch",
+    "editor.open",
+    "ui.contribute",
+    "views.refresh",
+    "workspace.metadata"
+  ],
+  "activationEvents": [
+    "onView:io.github.lithe-idea.agent-hub.hub"
+  ],
+  "pluginFunctions": {
+    "calls": [
+      {
+        "id": "agentHub.describe",
+        "version": 1
+      },
+      {
+        "id": "agentHub.providers",
+        "version": 1
+      },
+      {
+        "id": "agentHub.resources",
+        "version": 1
+      }
+    ]
+  },
+  "ui": {
+    "toolWindows": [
+      {
+        "id": "io.github.lithe-idea.agent-hub.hub",
+        "title": "Agent Hub",
+        "placement": "bottom",
+        "view": {
+          "function": "hub.view"
+        },
+        "icon": {
+          "host": "services"
+        }
+      }
+    ]
+  },
+  "backend": {
+    "launch": {
+      "kind": "packaged",
+      "path": "bin/backend"
+    }
+  }
+}

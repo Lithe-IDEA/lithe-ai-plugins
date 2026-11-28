@@ -1,0 +1,35 @@
+[package]
+name = "agent-hub-backend"
+description = "The Agent Hub plugin's backend: the tool window that sums the usage and quotas of the user's coding agents and lists the resources and model providers their plugins report."
+# Kept equal to the plugin's version; scripts/package.mjs refuses a mismatch.
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.87"
+publish = false
+
+[[bin]]
+name = "backend"
+path = "src/main.rs"
+
+[dependencies]
+# Local day boundaries and reset times are shown in the user's time zone.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# The Rust plugin SDK has no release tag yet. This is the Lithe-core-rust main
+# commit of #216, which adds lithe/host/agents/usage (API-45) to the SDK.
+lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "e4c2eb14ba7dff6eab217d7330fb0b601b997687" }
+serde_json = "1"
+
+[dev-dependencies]
+# Core's own checks of the manifest and of a view result, the ones every host
+# runs before installing the plugin and drawing a view; the tests pass
+# plugin.json and each tab through them. Same commit as the SDK.
+lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "e4c2eb14ba7dff6eab217d7330fb0b601b997687" }
+lithe-plugin-model = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "e4c2eb14ba7dff6eab217d7330fb0b601b997687" }
+lithe-plugin-ui = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "e4c2eb14ba7dff6eab217d7330fb0b601b997687" }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+opt-level = "s"
