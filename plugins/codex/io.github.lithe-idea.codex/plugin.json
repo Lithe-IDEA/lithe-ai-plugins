@@ -20,7 +20,7 @@
     "displayName": "Lithe Community",
     "signatureRequirement": "none"
   },
-  "repository": "https://github.com/Lithe-IDEA/lithe-plugin-codex",
+  "repository": "https://github.com/Lithe-IDEA/lithe-ai-plugins",
   "permissions": [
     "agents.native",
     "agents.run",

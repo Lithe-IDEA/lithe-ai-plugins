@@ -14,7 +14,7 @@
     "displayName": "Lithe Community",
     "signatureRequirement": "none"
   },
-  "repository": "https://github.com/Lithe-IDEA/lithe-plugin-agent-hub",
+  "repository": "https://github.com/Lithe-IDEA/lithe-ai-plugins",
   "permissions": [
     "agents.usage.read",
     "backend.launch",

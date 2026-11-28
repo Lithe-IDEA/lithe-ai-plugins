@@ -164,7 +164,7 @@ nvm 或任意 npm 前缀下装的 `claude` 都能认出安装位置；原生安�
 ## claude-agent-hub
 
 **能力**：导出 `agentHub.describe`、`agentHub.resources`、`agentHub.providers`（版本 1），
-格式见 [Agent Hub 的说明](https://github.com/Lithe-IDEA/lithe-plugin-agent-hub/blob/main/docs/agent-hub-functions.md)：
+格式见 [Agent Hub 的说明](../../hub/docs/agent-hub-functions.md)：
 
 - 资源：管理员、用户和每个项目文件夹的指令、记忆、MCP 服务器、子代理、斜杠命令、技能、规则、Hooks、环境变量名、权限规则，标出范围、位置和是否停用；
 - 模型与供应商：当前模型和来源，Anthropic、Bedrock、Vertex、Foundry 中哪个在用，地址（去掉凭据部分）和存放密钥的环境变量名；

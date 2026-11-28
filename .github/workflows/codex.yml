@@ -1,0 +1,24 @@
+name: Codex
+
+on:
+  pull_request:
+    paths:
+      - plugins/codex/**
+      - .github/workflows/codex.yml
+      - .github/workflows/plugin.yml
+  push:
+    branches: [main]
+    paths:
+      - plugins/codex/**
+      - .github/workflows/codex.yml
+      - .github/workflows/plugin.yml
+
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    uses: ./.github/workflows/plugin.yml
+    with:
+      directory: codex
+      package: io.github.lithe-idea.codex

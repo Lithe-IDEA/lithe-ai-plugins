@@ -2,8 +2,8 @@
 
 让 [Lithe](https://github.com/1lck/Lithe-IDEA) 的 Agent 工具窗口直接使用 Claude Code：在 Lithe 里对话、批准工具调用、查看计划和改动；
 在终端里打开 Claude Code；把本机的 Claude Code 会话记录交给 Lithe 统计用量、列出历史和全文搜索；
-再把 Claude Code 的指令、记忆、MCP 服务器、技能、命令、Hooks 和当前模型、供应商告诉 [Agent Hub](https://github.com/Lithe-IDEA/lithe-plugin-agent-hub)。
-这是一个**社区插件**，按插件契约 v0 编写，由一份 `plugin.json` 和一个 Rust 编写的小后端组成。插件不带 Claude Code 本身，用的是用户自己安装的 `claude`。
+再把 Claude Code 的指令、记忆、MCP 服务器、技能、命令、Hooks 和当前模型、供应商告诉 [Agent Hub](../hub)。
+按插件契约 v0 编写，由一份 `plugin.json` 和一个 Rust 编写的小后端组成。插件不带 Claude Code 本身，用的是用户自己安装的 `claude`。
 
 > English: runs the Claude Code CLI you installed inside Lithe's Agent tool window over its stream-json protocol —
 > streamed replies, tool calls with diffs, the plan, permission prompts answered in Lithe, per-turn usage and quota
@@ -17,7 +17,6 @@
 > 还没有桌面端版本包含它。较早的桌面端不认识 `agents` 能力和 `agents.*` 权限，会拒绝安装；只有 #216 的 Core 会拒绝只为 Agent 的命令行工具声明的安装方式。
 > 0.3.0 上报会话设置（模型、推理强度和权限模式），需要 [Lithe-core-rust#220](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/220) 的 Core；较早的 Core 拒收这个事件，插件照常对话，只是不能在 Lithe 里切换。
 > 0.4.0 在权限模式里加上“自动”和“不询问”，要求同样的 Core。
-> 所以 0.1.0 到 0.4.0 都作为预发布版本发布，不进 Lithe Store。
 > 按 Claude Code 2.1.332 的真实输出核对过。
 
 ## 功能
@@ -59,7 +58,7 @@
 | `workspace.metadata` | 列出打开的项目文件夹（`lithe/host/workspace/getFolders`），读取项目里的 Claude Code 配置 |
 
 `pluginFunctions.exports` 导出 `agentHub.describe`、`agentHub.resources`、`agentHub.providers`（版本 1，`workspace` 上下文），
-格式见 [Agent Hub 的说明](https://github.com/Lithe-IDEA/lithe-plugin-agent-hub/blob/main/docs/agent-hub-functions.md)。
+格式见 [Agent Hub 的说明](../hub/docs/agent-hub-functions.md)。
 
 ## 工作方式
 
@@ -117,7 +116,7 @@
 
 1. 先安装 [Claude Code](https://docs.claude.com/en/docs/claude-code)，在终端里运行一次 `claude` 完成登录。也可以先装插件：找不到 `claude` 时，
    插件管理的 Claude Code 卡片上有“安装”（需要 npm），装好后仍要在终端里运行一次 `claude` 登录。
-2. 从 [Releases](https://github.com/Lithe-IDEA/lithe-plugin-claude-code/releases) 下载对应平台的包：macOS 用 `claude-code-<版本>-darwin.zip`，
+2. 按下面的“本地构建和测试”在本目录打出对应平台的包（在 `dist/` 下）：macOS 用 `claude-code-<版本>-darwin.zip`，
    Windows x64 用 `claude-code-<版本>-windows-x64.zip`，Windows ARM64 用 `claude-code-<版本>-windows-arm64.zip`。
 3. 在 Lithe 中打开 **设置 → 插件**，点击页面标题栏右侧的 **从文件安装…**，选中这个 zip，核对 SHA-256 和权限后确认。
 4. 打开 Agent 工具窗口，选择 Claude Code。要统计用量和搜索历史，在 **设置 → AI → Agent** 打开它的“读取会话文件”。
@@ -129,7 +128,7 @@
 ```bash
 cd backend && cargo test --locked && cargo clippy --all-targets -- -D warnings && cd ..
 node scripts/build-backend.mjs darwin          # 写到 .artifacts/backend-darwin/
-node scripts/package.mjs --platforms darwin    # CI 和发布时三个平台都打
+node scripts/package.mjs --platforms darwin    # CI 三个平台都打
 node --test scripts/package/*.test.mjs         # 核对 dist/ 里的每个包
 ```
 
@@ -152,14 +151,6 @@ cd backend && CLAUDE_SESSIONS_DIR=~/.claude/projects cargo test real_sessions --
 ## 功能矩阵
 
 插件各项能力在 macOS 和 Windows 上的实现与验收状态见 [docs/feature-matrix.md](docs/feature-matrix.md)。
-
-## 发布新版本
-
-1. 修改 `io.github.lithe-idea.claude-code/plugin.json` 和 `backend/Cargo.toml` 的版本：修复升修订号，加功能升次版本号。
-   新功能要求还没有发布的宿主能力时照样升次版本号，作为预发布版本发布。合入 `main`。
-2. 推送同名标签 `v<版本>`。`Release` 工作流核对标签与版本一致、打包并发布 Release（说明里附 SHA-256 和 `docs/releases/v<版本>.md`）。
-   `release.yml` 里 `PRERELEASE_TAGS` 列出的版本标为预发布：目前是依赖 API-45 桌面端的 `v0.1.0`、`v0.2.0`、`v0.3.0` 和 `v0.4.0`。
-3. Lithe Store 的自动追踪会发现稳定版本并开合并请求；预发布版本需要时在 Store 中手工提交条目。
 
 ## 许可
 

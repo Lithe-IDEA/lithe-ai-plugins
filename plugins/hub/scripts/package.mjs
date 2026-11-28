@@ -15,7 +15,7 @@
 // downloaded at build or install time. Packaging needs POSIX zip, so it runs on
 // macOS or Linux.
 //
-// Usage: node scripts/package.mjs [--expect-tag <tag>] [--platforms darwin,windows-x64,windows-arm64]
+// Usage: node scripts/package.mjs [--platforms darwin,windows-x64,windows-arm64]
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -34,7 +34,6 @@ const PLATFORMS = {
 
 const { values } = parseArgs({
   options: {
-    "expect-tag": { type: "string" },
     platforms: { type: "string", default: Object.keys(PLATFORMS).join(",") },
   },
 });
@@ -52,9 +51,6 @@ if (manifest.backend?.launch?.kind !== "packaged" || manifest.backend.launch.pat
 }
 const cargoVersion = /^\[package\][^[]*?^version = "([^"]+)"/ms.exec(readFileSync("backend/Cargo.toml", "utf8"))?.[1];
 if (cargoVersion !== manifest.version) problems.push(`backend/Cargo.toml version ${cargoVersion} must equal plugin.json version ${manifest.version}`);
-if (values["expect-tag"] !== undefined && values["expect-tag"] !== `v${manifest.version}`) {
-  problems.push(`tag ${values["expect-tag"]} does not match plugin.json version ${manifest.version} (expected v${manifest.version})`);
-}
 for (const platform of platforms) {
   const spec = PLATFORMS[platform];
   if (!spec) {

@@ -3,7 +3,7 @@
 为 [Lithe](https://github.com/1lck/Lithe-IDEA) 提供一个管理所有 Agent 的工具窗口：按日、Agent、模型统计调用次数、Token、
 缓存命中率、按 API 价格折算的费用和输出速度；查看各 Agent 的额度用了多少、什么时候重置；列出各 Agent 的指令、记忆、
 MCP 服务器、技能、Hooks、环境变量、子代理、斜杠命令和规则；查看各 Agent 当前用的模型和供应商。
-这是一个**社区插件**，按插件契约 v0 编写，由一份 `plugin.json` 和一个画界面的小后端（Rust 编写）组成。
+按插件契约 v0 编写，由一份 `plugin.json` 和一个画界面的小后端（Rust 编写）组成。
 
 Agent Hub 本身不认识任何具体的 Agent。用量和额度来自 Lithe Core 汇总的本机会话记录；资源和供应商由 Claude Code、Codex 等
 Agent 插件通过三个跨插件函数提供（见 [docs/agent-hub-functions.md](docs/agent-hub-functions.md)），
@@ -19,7 +19,7 @@ Agent 插件通过三个跨插件函数提供（见 [docs/agent-hub-functions.md
 > [1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，固定了包含
 > [Lithe-core-rust#216](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/216) 和
 > [#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217) 的 Core，还没有桌面端版本包含它。
-> 较早的桌面端不认识 `agents.usage.read` 权限，会拒绝安装，所以 0.1.0 作为预发布版本发布，不进 Lithe Store。
+> 较早的桌面端不认识 `agents.usage.read` 权限，会拒绝安装。
 > “输出速度”一节要靠 Core 在 `lithe/host/agents/usage` 里返回 `speeds`
 > （[Lithe-core-rust#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217)）；不返回时这一节不显示，其余照常。
 
@@ -89,7 +89,7 @@ Agent 插件通过三个跨插件函数提供（见 [docs/agent-hub-functions.md
 
 ## 安装
 
-1. 从 [Releases](https://github.com/Lithe-IDEA/lithe-plugin-agent-hub/releases) 下载对应平台的包：macOS 用 `agent-hub-<版本>-darwin.zip`，
+1. 按下面的“本地构建和测试”在本目录打出对应平台的包（在 `dist/` 下）：macOS 用 `agent-hub-<版本>-darwin.zip`，
    Windows x64 用 `agent-hub-<版本>-windows-x64.zip`，Windows ARM64 用 `agent-hub-<版本>-windows-arm64.zip`。
 2. 在 Lithe 中打开 **设置 → 插件**，点击页面标题栏右侧的 **从文件安装…**，选中这个 zip，核对 SHA-256 和权限后确认。
 3. 打开底部的 **Agent Hub** 工具窗口。要看到资源和供应商，再安装 Claude Code、Codex 等 Agent 插件。
@@ -101,7 +101,7 @@ Agent 插件通过三个跨插件函数提供（见 [docs/agent-hub-functions.md
 ```bash
 cd backend && cargo test --locked && cargo clippy --all-targets -- -D warnings && cd ..
 node scripts/build-backend.mjs darwin          # 写到 .artifacts/backend-darwin/
-node scripts/package.mjs --platforms darwin    # CI 和发布时三个平台都打
+node scripts/package.mjs --platforms darwin    # CI 三个平台都打
 node --test scripts/package/*.test.mjs         # 核对 dist/ 里的每个包
 ```
 
@@ -116,7 +116,7 @@ node --test scripts/package/*.test.mjs         # 核对 dist/ 里的每个包
 
 ### 在 Lithe 里的端到端测试
 
-`e2e/host/` 里的测试用 Lithe 桌面端自己的无头测试框架和真实的 Core，经插件安装器装上本仓库的包和 Claude Code、Codex
+`e2e/host/` 里的测试用 Lithe 桌面端自己的无头测试框架和真实的 Core，经插件安装器装上本插件的包和同一仓库里 Claude Code、Codex
 两个 Agent 插件的包，像用户一样打开 Agent Hub。测试在一个空的 HOME 下写一份 Claude Code 会话和一份 Codex 会话（各一次几分钟前的调用），
 用 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 指过去，不会读到你自己的会话；两个 CLI 都不运行。允许读取两个插件的会话记录后，窗口在后台同步记录，
 测试检查：
@@ -131,8 +131,8 @@ node --test scripts/package/*.test.mjs         # 核对 dist/ 里的每个包
 
 ```bash
 node scripts/package.mjs --platforms darwin    # 先打出 dist/agent-hub-<版本>-darwin.zip
-LITHE_TEST_CLAUDE_CODE_ARCHIVE=../lithe-plugin-claude-code/dist/claude-code-0.2.0-darwin.zip \
-LITHE_TEST_CODEX_ARCHIVE=../lithe-plugin-codex/dist/codex-0.3.0-darwin.zip \
+(cd ../claude-code && node scripts/build-backend.mjs darwin && node scripts/package.mjs --platforms darwin)
+(cd ../codex && node scripts/build-backend.mjs darwin && node scripts/package.mjs --platforms darwin)
 node scripts/e2e-host.mjs
 ```
 
@@ -150,14 +150,6 @@ node scripts/e2e-host.mjs
 ## 功能矩阵
 
 插件各项能力在 macOS 和 Windows 上的实现与验收状态见 [docs/feature-matrix.md](docs/feature-matrix.md)。
-
-## 发布新版本
-
-1. 修改 `io.github.lithe-idea.agent-hub/plugin.json` 和 `backend/Cargo.toml` 的版本：修复升修订号，加功能升次版本号。
-   新功能要求还没有发布的宿主能力时照样升次版本号，作为预发布版本发布。合入 `main`。
-2. 推送同名标签 `v<版本>`。`Release` 工作流核对标签与版本一致、打包并发布 Release（说明里附 SHA-256 和 `docs/releases/v<版本>.md`）。
-   `release.yml` 里 `PRERELEASE_TAGS` 列出的版本标为预发布：目前是依赖 API-45 桌面端的 `v0.1.0`。
-3. Lithe Store 的自动追踪会发现稳定版本并开合并请求；预发布版本需要时在 Store 中手工提交条目。
 
 ## 许可
 

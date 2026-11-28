@@ -177,7 +177,7 @@ Agent 工具窗口找不到 `codex` 时提示并打开插件管理里的本插�
 ## codex-agent-hub
 
 **能力**：导出 `agentHub.describe`、`agentHub.resources`、`agentHub.providers`（版本 1），
-格式见 [Agent Hub 的说明](https://github.com/Lithe-IDEA/lithe-plugin-agent-hub/blob/main/docs/agent-hub-functions.md)：
+格式见 [Agent Hub 的说明](../../hub/docs/agent-hub-functions.md)：
 
 - 资源：管理员、用户和每个项目文件夹的指令、MCP 服务器、技能、子代理、自定义提示词、Hooks、规则、环境变量名，标出范围、位置和是否停用；
 - 模型与供应商：当前模型和来源（哪个配置文件或配置档），当前供应商、内置的 OpenAI 和自定义供应商的地址（去掉凭据部分）和存放密钥的环境变量名，配置档列表；
