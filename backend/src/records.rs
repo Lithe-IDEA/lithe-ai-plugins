@@ -34,7 +34,11 @@ const MAX_TITLE: usize = 512;
 /// Messages of one read item.
 const MAX_MESSAGES: usize = 2048;
 /// Text of one message.
-const MAX_MESSAGE: usize = 1024 * 1024;
+const MAX_MESSAGE: usize = 256 * 1024;
+/// Encoded size of all the messages of one read, which must fit Core's 1 MiB
+/// function result with room for the envelope. Messages past it are left
+/// out; a host that pages a record in ranges well below it never meets it.
+const MAX_MESSAGES_BYTES: usize = 896 * 1024;
 /// Longest tool name of a message.
 const MAX_TOOL_NAME: usize = 256;
 /// Quota windows of one report.
@@ -508,8 +512,9 @@ fn title(lines: &[Value]) -> Option<String> {
 fn messages(lines: &[Value]) -> Vec<Value> {
     let items = lines.iter().any(|line| completed(line).is_some());
     let mut messages = Vec::new();
+    let mut size = 0;
     let mut push = |role: &str, text: &str, at: Option<i64>, tool: Option<&str>| {
-        if messages.len() >= MAX_MESSAGES || text.trim().is_empty() {
+        if messages.len() >= MAX_MESSAGES || size >= MAX_MESSAGES_BYTES || text.trim().is_empty() {
             return;
         }
         let mut message = json!({ "role": role, "text": head(text.trim(), MAX_MESSAGE) });
@@ -522,7 +527,14 @@ fn messages(lines: &[Value]) -> Vec<Value> {
         {
             message["toolName"] = tool.into();
         }
-        messages.push(message);
+        // The first message that does not fit ends the answer, so what it
+        // holds stays in order.
+        size += message.to_string().len() + 1;
+        if size <= MAX_MESSAGES_BYTES {
+            messages.push(message);
+        } else {
+            size = MAX_MESSAGES_BYTES;
+        }
     };
     for line in lines {
         let at = string(line, "timestamp").and_then(timestamp_ms);
@@ -903,5 +915,35 @@ mod tests {
             &json!({ "agentID": "codex", "sourceID": "sessions", "mode": "x", "items": [] })
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_read_answer_fits_cores_result_bound() {
+        // Eight prompts of 200 KiB each hold more than one answer may carry.
+        let lines: Vec<String> = (0..8)
+            .map(|n| {
+                let message = format!("{n}{}", "x".repeat(200 * 1024));
+                line(
+                    "2026-11-28T00:00:00.000Z",
+                    "event_msg",
+                    json!({ "type": "user_message", "message": message }),
+                )
+                .to_string()
+            })
+            .collect();
+        let answer = read(
+            &json!({ "agentID": "codex", "sourceID": "sessions", "mode": "messages",
+            "items": [{ "path": "/p", "lines": lines }] }),
+        )
+        .expect("messages");
+        assert!(answer.to_string().len() < 1024 * 1024);
+        let messages = answer["items"][0]["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 4);
+        for (n, message) in messages.iter().enumerate() {
+            assert!(message["text"]
+                .as_str()
+                .unwrap()
+                .starts_with(&n.to_string()));
+        }
     }
 }
