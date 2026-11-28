@@ -23,8 +23,8 @@
 | `claude-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答、工具调用、计划、权限、用量、额度、取消、继续 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用 Claude Code 2.1.332 核对了命令行、权限往返和额度格式（插件 0.1.0）；还没有在 Lithe 里运行过 |
 | `claude-cli-install` | 找不到 `claude` 时从插件管理用 npm 安装，装好的 `claude` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
 | `claude-terminal` | 在 Lithe 终端里运行 `claude`、`claude update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
-| `claude-session-records` | 会话文件交给 Lithe 统计用量、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 756 个真实会话文件经 Core 会话缓存读取，0 个失败（插件 0.1.0）；还没有在 Lithe 里运行过 |
-| `claude-agent-hub` | 为 Agent Hub 提供资源、模型和供应商 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过（插件 0.1.0）；还没有和 Agent Hub 一起在 Lithe 里运行过 |
+| `claude-session-records` | 会话文件交给 Lithe 统计用量、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 756 个真实会话文件经 Core 会话缓存读取，0 个失败（插件 0.1.0）；Agent Hub 的宿主端到端测试装上插件 0.2.0 的包，用量页的数字和会话一致；原生窗口和 Windows 未验收 |
+| `claude-agent-hub` | 为 Agent Hub 提供资源、模型和供应商 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过（插件 0.1.0）；Agent Hub 的宿主端到端测试装了本插件但只检查用量和额度，资源页和模型与供应商页还没有在 Lithe 里运行过 |
 
 ## claude-native-session
 
@@ -48,7 +48,7 @@
   额度改为 `unifiedWindows` 一次给出所有窗口（插件已按新格式解析），只记录了字段名，没有记录内容。
 
 **依赖的宿主能力**：Agent 能力（API-45）的原生会话（`agents` 0、`agents.native`），
-在 [1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)（固定 Core [Lithe-core-rust#216](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/216)）里，还没有桌面端版本包含。
+在 [1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)（固定的 Core 包含 [Lithe-core-rust#216](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/216) 和 [#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217)）里，还没有桌面端版本包含。
 
 **最近验证**：2026-11-28，macOS（Apple Silicon），插件 0.1.0。`cargo test --locked` 通过，`cargo clippy --all-targets -- -D warnings` 无警告，
 `node scripts/package.mjs --platforms darwin` 和 `scripts/package/*.test.mjs` 通过，Lithe Store 的 `checkManifest` 通过。
@@ -140,7 +140,7 @@ nvm 或任意 npm 前缀下装的 `claude` 都能认出安装位置；原生安�
 
 **依赖的宿主能力**：Agent 能力（API-45）的会话记录（`sessionSources`、`agents.sessions.read`），同上。
 
-**最近验证**：同 `claude-native-session`，另加上面的真实会话同步。
+**最近验证**：同 `claude-native-session`，另加上面的真实会话同步。宿主端到端测试：Agent Hub 仓库的 `node scripts/e2e-host.mjs` 按它的 `lithe-host.json` 取桌面端 f26ae47c3（[1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，Core b801e8f），把 Agent Hub 0.1.0、Claude Code 0.2.0、Codex 0.3.0 的 macOS 包装进 Lithe 的无头窗口和真实 Core，在隔离的 `CLAUDE_CONFIG_DIR` 里写一份会话，由本插件的 `claude.sessions.scan` 解析；Agent Hub 用量页上 `claude-opus-5-5` 的调用、输入、输出、缓存读写和缓存命中率与会话里的数字一致，Claude Code 不出现在额度页（会话里没有额度），结束时插件包逐字节不变。这是无头窗口里的自动化测试，不算验收。
 
 **验证方法**（macOS 和 Windows 各一遍）：
 
@@ -166,7 +166,7 @@ nvm 或任意 npm 前缀下装的 `claude` 都能认出安装位置；原生安�
 
 **依赖的宿主能力**：跨插件调用（`pluginFunctions` 0）和工作区服务，在 #2492 里；调用方是 Agent Hub 插件。
 
-**最近验证**：同 `claude-native-session`。还没有和 Agent Hub 一起在 Lithe 里运行过。
+**最近验证**：同 `claude-native-session`。`claude-session-records` 里的宿主端到端测试装了本插件，但只检查用量和额度；资源页和模型与供应商页还没有在 Lithe 里运行过。
 
 **验证方法**（macOS 和 Windows 各一遍）：
 
