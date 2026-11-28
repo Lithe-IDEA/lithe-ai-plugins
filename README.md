@@ -25,7 +25,7 @@
 | 功能 | 内容 |
 | --- | --- |
 | 原生会话 | 在 Agent 工具窗口里和 Claude Code 对话：回答和思考随写随显示；工具调用带标题、类别、文件位置、改动和输出末尾；`TodoWrite` 显示成计划；每轮结束给出 Token 用量和结束原因；可以中途取消，也可以从历史里继续以前的会话 |
-| 模型、推理强度和模式 | 会话开始时列出 Claude Code 提供的模型和每个模型支持的推理强度，以及权限模式（默认、自动接受编辑、计划），交给 Lithe 的模型菜单、推理强度滑块和模式菜单；用户选的值马上发给 CLI，读回生效的设置后再显示。CLI 不接受时提示用户，显示仍在生效的值 |
+| 模型、推理强度和模式 | 会话开始时列出 Claude Code 提供的模型和每个模型支持的推理强度，以及权限模式（Manual、Accept edits、Plan、Auto、Don't Ask：名称和顺序照搬 Claude Code 自己的模式菜单），交给 Lithe 的模型菜单、推理强度滑块和模式菜单；用户选的值马上发给 CLI，读回生效的设置后再显示。CLI 不接受时提示用户，显示仍在生效的值 |
 | 权限 | Claude Code 要用工具时在 Lithe 里询问：允许、拒绝；Claude Code 给出建议时还有“总是允许”，按它给的建议更新它自己的权限规则。没有进行中的一轮、已有 16 个请求在等、或 Core 拒收了请求时，按拒绝回答，不让 CLI 一直等 |
 | 额度 | Claude Code 上报的 5 小时、7 天（含 Opus、Sonnet 单独的 7 天）额度窗口的已用比例和重置时间，交给 Lithe 和 Agent Hub 显示 |
 | 终端 | 在 Lithe 的终端里直接运行 `claude`；“更新”运行 `claude update` |
@@ -79,7 +79,9 @@
 - 用户在 Lithe 里改了设置，Core 发 `didSetConfigOption`，后端只发列出过的值：模型用 `set_model`，推理强度用 `apply_flag_settings` 的
   `effortLevel`（Claude Code 内存里的命令行设置层，不改用户的设置文件），模式用 `set_permission_mode`。CLI 回答控制请求不按顺序，
   所以改动被回答后才再用 `get_settings` 读回，再上报；CLI 拒绝时给出提示，并再报一次仍在生效的设置。
-  模式只提供默认、自动接受编辑（`acceptEdits`）和计划（`plan`）；CLI 已经处在跳过权限询问的模式（比如 `bypassPermissions`）时显示它，
+  模式提供 `default`、`acceptEdits`、`plan`、`auto`、`dontAsk`，名称和顺序照搬 Claude Code 自己的模式菜单（Shift+Tab 的顺序：
+  Manual、Accept edits、Plan、Auto、Don't Ask）。CLI 不在协议里列出模式，所以这份名单由插件跟着支持的 CLI 版本维护，宿主不另起名字。
+  `bypassPermissions` 不提供：CLI 只在用 `--dangerously-skip-permissions` 启动时接受它；会话已经处在这个模式时显示为 Bypass Permissions，
   用户可以切走，但不能从 Lithe 切回去。CLI 自己切换模式（比如退出计划模式）时按它的 `status` 消息更新。
 - 额度来自 CLI 的 `rate_limit_event`：Claude Code 2.1 在 `unifiedWindows` 里一次给出所有窗口，较早的版本每次给一个窗口，两种都认。
   套餐外用量（`overage`）不是有重置时间的窗口，不显示。

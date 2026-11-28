@@ -27,17 +27,15 @@ const MAX_LABEL: usize = 1024;
 /// Claude Code's effort levels from least to most; a level it adds later is
 /// listed after them, in its order.
 const EFFORT_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-/// The permission modes Lithe offers, with their names and descriptions, in
-/// the order the menu lists them. Bypassing permissions is not offered: the
-/// CLI takes it only when launched with `--dangerously-skip-permissions`; a
-/// session already in it shows it so the user can leave it.
+/// The permission modes Lithe offers: the values `--permission-mode` and
+/// `set_permission_mode` take, named as Claude Code's own mode picker names
+/// them, in the order Shift+Tab cycles through them. Claude Code lists no
+/// modes over its protocol, so the plugin keeps this list with the CLI it
+/// supports. Bypassing permissions is not offered: the CLI takes it only when
+/// launched with `--dangerously-skip-permissions`; a session already in it
+/// shows it so the user can leave it.
 const MODES: &[(&str, &str, &str)] = &[
-    ("default", "Default", "Ask before edits and commands"),
-    (
-        "auto",
-        "Auto",
-        "A safety check approves routine actions and asks about risky ones",
-    ),
+    ("default", "Manual", "Ask before edits and commands"),
     ("acceptEdits", "Accept edits", "Edit files without asking"),
     (
         "plan",
@@ -45,8 +43,13 @@ const MODES: &[(&str, &str, &str)] = &[
         "Plan without editing files or running commands",
     ),
     (
+        "auto",
+        "Auto",
+        "A safety check approves routine actions and asks about risky ones",
+    ),
+    (
         "dontAsk",
-        "Don't ask",
+        "Don't Ask",
         "Never ask; do only what your permission rules allow",
     ),
 ];
@@ -108,7 +111,7 @@ fn effort_name(effort: &str) -> String {
 /// The name shown for a mode Lithe does not offer but the CLI is in.
 fn mode_name(mode: &str) -> String {
     match mode {
-        "bypassPermissions" => "Bypass permissions",
+        "bypassPermissions" => "Bypass Permissions",
         other => other,
     }
     .to_string()
@@ -281,8 +284,10 @@ impl Settings {
         for (known, name, description) in MODES {
             values.push(json!({ "value": known, "name": name, "description": description }));
         }
-        Some(json!({ "id": MODE, "name": "Mode", "category": "mode",
-            "currentValue": mode, "options": values }))
+        Some(
+            json!({ "id": MODE, "name": "Permission mode", "category": "mode",
+            "currentValue": mode, "options": values }),
+        )
     }
 
     /// The `configOptions` event, or `None` while nothing is known.
@@ -380,7 +385,7 @@ mod tests {
         assert_eq!(options[2]["currentValue"], "default");
         assert_eq!(options[2]["options"].as_array().map(Vec::len), Some(5));
         assert_eq!(
-            options[2]["options"][1],
+            options[2]["options"][3],
             json!({ "value": "auto", "name": "Auto",
                 "description": "A safety check approves routine actions and asks about risky ones" })
         );
@@ -411,7 +416,7 @@ mod tests {
         assert_eq!(options[1]["currentValue"], "bypassPermissions");
         assert_eq!(
             options[1]["options"][0],
-            json!({ "value": "bypassPermissions", "name": "Bypass permissions" })
+            json!({ "value": "bypassPermissions", "name": "Bypass Permissions" })
         );
         assert_eq!(options[1]["options"].as_array().map(Vec::len), Some(6));
         assert!(settings.offers(MODE, "plan"));
