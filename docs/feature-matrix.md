@@ -20,7 +20,7 @@
 
 | ID | 能力 | macOS | Windows | 最近验证 |
 | --- | --- | --- | --- | --- |
-| `codex-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答和思考摘要、工具调用、计划、审批、用量、额度、取消、继续、切换模型和推理强度 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用 Codex CLI 0.172.0 在空的 `CODEX_HOME` 下跑通了握手和打开线程（插件 0.1.0）；模型和推理强度的端到端测试通过（插件 0.4.0）；还没有在 Lithe 里运行过 |
+| `codex-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答和思考摘要、工具调用、计划、审批、用量、额度、取消、继续、切换模型、推理强度、权限档案和审批人 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用 Codex CLI 0.172.0 在空的 `CODEX_HOME` 下跑通了握手和打开线程（插件 0.1.0）；模型和推理强度的端到端测试通过（插件 0.4.0）；权限档案和审批人的端到端测试通过，按档案开一轮只对照过 Codex 0.172.0 的协议 schema（插件 0.5.0）；还没有在 Lithe 里运行过 |
 | `codex-cli-install` | 找不到 `codex` 时从插件管理用 npm 安装，装好的 `codex` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
 | `codex-terminal` | 在 Lithe 终端里运行 `codex`、`codex update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
 | `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；Agent Hub 的宿主端到端测试装上插件 0.3.0 的包，用量、输出速度和额度和会话一致；原生窗口和 Windows 未验收 |
@@ -40,7 +40,12 @@
 - 每轮结束上报 Token 用量、上下文占用和结束原因（完成、取消、上下文超限、被拒绝、出错）；`account/rateLimits/updated` 上报额度窗口和套餐类型；
 - 取消发送 `turn/interrupt`；子代理线程的消息不显示；ChatGPT 登录令牌的刷新请求按不支持拒绝；
 - 线程打开后用 `model/list` 列出模型和每个模型支持的推理强度，上报为会话设置（`configOptions` 的 `model` 和 `thoughtLevel`）；
-  用户选的模型和强度随之后每一次 `turn/start` 发出，换成不支持当前强度的模型时改用它的默认强度。
+  用户选的模型和强度随之后每一次 `turn/start` 发出，换成不支持当前强度的模型时改用它的默认强度；
+- `initialize` 声明 `experimentalApi`，同时用 `permissionProfile/list` 列出权限档案，上报为 `mode` 类别的设置：
+  档案名单完全来自 Codex，内置档案用 Codex `/permissions` 菜单的名称和说明；当前档案来自 `activePermissionProfile`，
+  为 null 时显示“Custom permissions”；审批人（`approvalsReviewer`：user、auto_review）是单独一项设置；
+  完全访问和用户要求不允许的档案不提供，正在使用时照样显示；选好的档案和审批人随之后每一次 `turn/start` 的 `permissions`、`approvalsReviewer` 发出，
+  不再发 `approvalPolicy`、`sandboxPolicy`。
 
 **证据**：
 
@@ -51,11 +56,13 @@
   `tool_items_carry_title_kind_location_diff_and_output`、`the_plan_update_is_the_plan`、
   `approvals_are_asked_answered_and_declined_when_unseen`、`the_completed_turn_reports_its_usage_and_how_it_ended`、
   `a_cancel_interrupts_once_codex_named_the_turn`、`rate_limits_merge_sparse_updates`、
-  `models_are_listed_page_by_page_and_a_pick_goes_with_the_next_turn`、`a_failed_model_list_offers_nothing`；
+  `models_are_listed_page_by_page_and_a_pick_goes_with_the_next_turn`、`a_failed_model_list_offers_nothing`、
+  `a_picked_profile_and_reviewer_go_with_the_next_turn`、`a_failed_profile_list_offers_the_other_settings`；
   `backend/src/settings.rs`：`a_page_keeps_visible_models_with_efforts_from_least_to_most`、`the_options_name_the_model_and_its_efforts`、
-  `an_unknown_effort_falls_back_and_an_unlisted_model_has_no_efforts`。
+  `an_unknown_effort_falls_back_and_an_unlisted_model_has_no_efforts`、`the_profiles_are_the_ones_codex_lists_named_as_codex_names_them`、
+  `without_a_listing_no_profile_is_offered`。
 - `backend/src/main.rs`：`a_native_session_translates_both_ways` 用进程内管道模拟 Core 走一次完整会话
-  （开始、握手、提示词排队到线程打开、列出模型并上报设置、审批请求、允许、本轮结束、用户改推理强度后下一轮带上它）。
+  （开始、握手、提示词排队到线程打开、列出模型和权限档案并上报设置、审批请求、允许、本轮结束、用户改推理强度和权限档案后下一轮带上它们）。
 - 2026-11-28 用 Codex CLI 0.172.0 实际运行 `codex app-server --listen stdio://`，`CODEX_HOME` 指向空的临时目录（不复制任何凭据），
   按后端的顺序发 `initialize`、`initialized`、`thread/start`：都得到结果，线程 ID 和模型都在，进程正常退出。只记录了字段名，没有记录内容。
 

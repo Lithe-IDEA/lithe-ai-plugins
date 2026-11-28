@@ -75,8 +75,9 @@ jobs:
           # reject the agents permissions, so it is published as a pre-release.
           # v0.2.0 adds an installer of the agent's CLI, which needs the Core of
           # Lithe-core-rust#217 as well. v0.4.0 reports the session settings
-          # (model and reasoning effort), which need Lithe-core-rust#220.
-          PRERELEASE_TAGS: v0.1.0 v0.2.0 v0.3.0 v0.4.0
+          # (model and reasoning effort), which need Lithe-core-rust#220;
+          # v0.5.0 adds the permissions profile and approvals reviewer to them.
+          PRERELEASE_TAGS: v0.1.0 v0.2.0 v0.3.0 v0.4.0 v0.5.0
         run: |
           prerelease=false
           for tag in $PRERELEASE_TAGS; do

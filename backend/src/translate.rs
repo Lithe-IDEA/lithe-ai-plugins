@@ -10,8 +10,11 @@
 //! and `thread/start` or `thread/resume`; a prompt that comes before the
 //! thread is ready waits for it. Each prompt is one `turn/start`, and a
 //! cancel is `turn/interrupt` once Codex has named the turn. The models come
-//! from `model/list`; the model and reasoning effort the user picks go with
-//! the next `turn/start` (see `settings.rs`).
+//! from `model/list` and the permissions profiles from
+//! `permissionProfile/list`; the model, reasoning effort, profile and
+//! approvals reviewer the user picks go with the next `turn/start` (see
+//! `settings.rs`). Picking a profile for a turn is part of Codex's
+//! experimental API, which `initialize` opts into.
 //!
 //! Only the session's own thread is shown: subagents run in threads of their
 //! own, whose notifications carry another thread ID and are skipped. Text and
@@ -23,7 +26,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{json, Value};
 
-use crate::settings::{self, Model};
+use crate::settings::{self, Access, Model, Profile};
 use crate::text::{head, label, one_line, tail};
 use crate::usage::{self, Counts};
 
@@ -119,6 +122,9 @@ enum Call {
     Interrupt,
     /// A page of `model/list`; the number of pages read before it.
     Models(usize),
+    /// A page of `permissionProfile/list`; the number of pages read before
+    /// it.
+    Profiles(usize),
 }
 
 /// How an approval is answered.
@@ -169,6 +175,18 @@ pub struct Translator {
     /// The model and effort the user picked, sent with each `turn/start`.
     chosen_model: Option<String>,
     chosen_effort: Option<String>,
+    /// The profiles Codex listed and the thread's profile and reviewer, as
+    /// Codex last reported them or the user picked them.
+    access: Access,
+    /// `permissionProfile/list` was asked for and has not answered every
+    /// page yet.
+    profiles_pending: bool,
+    /// Profile pages read so far.
+    profile_listing: Vec<Profile>,
+    /// The profile and reviewer the user picked, sent with each
+    /// `turn/start`.
+    chosen_profile: Option<String>,
+    chosen_reviewer: Option<String>,
     /// The last settings reported, to report only changes.
     reported_settings: Option<Value>,
     /// Items whose text streamed this turn.
@@ -235,6 +253,11 @@ impl Translator {
             listing: Vec::new(),
             chosen_model: None,
             chosen_effort: None,
+            access: Access::default(),
+            profiles_pending: false,
+            profile_listing: Vec::new(),
+            chosen_profile: None,
+            chosen_reviewer: None,
             reported_settings: None,
             streamed: HashSet::new(),
             tools: BTreeMap::new(),
@@ -257,11 +280,12 @@ impl Translator {
     }
 
     /// The `initialize` request, written once before anything else. Lithe
-    /// names itself; Codex records the client of every session.
+    /// names itself; Codex records the client of every session. The
+    /// experimental API lets a turn name its permissions profile.
     pub fn initialize(&mut self) -> String {
         let params = json!({
             "clientInfo": { "name": "lithe", "title": "Lithe", "version": env!("CARGO_PKG_VERSION") },
-            "capabilities": { "optOutNotificationMethods": OPT_OUT },
+            "capabilities": { "experimentalApi": true, "optOutNotificationMethods": OPT_OUT },
         });
         self.request(Call::Initialize, "initialize", params)
             .to_string()
@@ -294,13 +318,20 @@ impl Translator {
         if let Some(effort) = &self.chosen_effort {
             params["effort"] = effort.as_str().into();
         }
+        if let Some(profile) = &self.chosen_profile {
+            params["permissions"] = profile.as_str().into();
+        }
+        if let Some(reviewer) = &self.chosen_reviewer {
+            params["approvalsReviewer"] = reviewer.as_str().into();
+        }
         let start = self.request(Call::Turn(turn), "turn/start", params);
         effects.write(start);
     }
 
     /// The user picked `value` for setting `option`. It goes with the next
     /// `turn/start`; a model that does not support the effort gets its
-    /// default effort.
+    /// default effort. A profile or reviewer Lithe does not offer, such as
+    /// full access, cannot be picked.
     pub fn set_setting(&mut self, option: &str, value: &str) -> Effects {
         let mut effects = Effects::default();
         let models = self.models.clone().unwrap_or_default();
@@ -321,6 +352,14 @@ impl Translator {
                 self.effort = Some(value.to_string());
                 self.chosen_effort = Some(value.to_string());
             }
+            settings::PERMISSIONS if self.access.offers(option, value) => {
+                self.access.profile = Some(value.to_string());
+                self.chosen_profile = Some(value.to_string());
+            }
+            settings::REVIEWER if self.access.offers(option, value) => {
+                self.access.reviewer = Some(value.to_string());
+                self.chosen_reviewer = Some(value.to_string());
+            }
             _ => return effects,
         }
         self.report_session(&mut effects);
@@ -328,14 +367,18 @@ impl Translator {
         effects
     }
 
-    /// The settings of the thread, once it is open and the models are
-    /// listed; reported only when they changed.
+    /// The settings of the thread, once it is open and the models and
+    /// profiles are listed; reported only when they changed.
     fn report_settings(&mut self, effects: &mut Effects) {
-        let (Some(_), Some(models)) = (&self.thread, &self.models) else {
+        if self.thread.is_none() || self.models.is_none() || self.profiles_pending {
             return;
-        };
-        let Some(event) = settings::options(models, self.model.as_deref(), self.effort.as_deref())
-        else {
+        }
+        let Some(event) = settings::options(
+            self.models.as_deref(),
+            self.model.as_deref(),
+            self.effort.as_deref(),
+            &self.access,
+        ) else {
             return;
         };
         if self.reported_settings.as_ref() != Some(&event) {
@@ -360,6 +403,28 @@ impl Translator {
             }
             _ => {
                 self.models = Some(std::mem::take(&mut self.listing));
+                self.report_settings(effects);
+            }
+        }
+    }
+
+    /// A page of permissions profiles; the next is asked for while there is
+    /// one, up to [`settings::MAX_PAGES`].
+    fn profiles_listed(&mut self, pages: usize, result: &Value, effects: &mut Effects) {
+        let (page, next) = settings::profile_page(result);
+        settings::extend_profiles(&mut self.profile_listing, page);
+        match next {
+            Some(cursor) if pages + 1 < settings::MAX_PAGES => {
+                let list = self.request(
+                    Call::Profiles(pages + 1),
+                    "permissionProfile/list",
+                    json!({ "cwd": self.cwd, "cursor": cursor }),
+                );
+                effects.write(list);
+            }
+            _ => {
+                self.access.profiles = Some(std::mem::take(&mut self.profile_listing));
+                self.profiles_pending = false;
                 self.report_settings(effects);
             }
         }
@@ -521,6 +586,13 @@ impl Translator {
                 effects.write(open);
                 let list = self.request(Call::Models(0), "model/list", json!({}));
                 effects.write(list);
+                let profiles = self.request(
+                    Call::Profiles(0),
+                    "permissionProfile/list",
+                    json!({ "cwd": self.cwd }),
+                );
+                self.profiles_pending = true;
+                effects.write(profiles);
             }
             (Call::Thread, Some(result)) => self.thread_opened(result, effects),
             (Call::Initialize | Call::Thread, None) => {
@@ -543,9 +615,21 @@ impl Translator {
             }
             (Call::Interrupt, _) => {}
             (Call::Models(pages), Some(result)) => self.listed(pages, result, effects),
-            // Without the models there is nothing to pick from; the session
-            // runs on Codex's configured model.
-            (Call::Models(_), None) => {}
+            // Without the models there is no model to pick; the session runs
+            // on Codex's configured model.
+            (Call::Models(_), None) => {
+                self.listing.clear();
+                self.models = Some(Vec::new());
+                self.report_settings(effects);
+            }
+            (Call::Profiles(pages), Some(result)) => self.profiles_listed(pages, result, effects),
+            // Without the profiles there is no profile to pick; the session
+            // keeps the permissions Codex's configuration sets.
+            (Call::Profiles(_), None) => {
+                self.profile_listing.clear();
+                self.profiles_pending = false;
+                self.report_settings(effects);
+            }
         }
     }
 
@@ -562,6 +646,7 @@ impl Translator {
             .or_else(|| string(thread, "reasoningEffort"))
             .map(str::to_string);
         self.version = string(thread, "cliVersion").map(str::to_string);
+        self.access.report(result);
         self.report_session(effects);
         self.report_settings(effects);
         if let Some((turn, text)) = self.queued.take() {
@@ -707,7 +792,9 @@ impl Translator {
                     self.model = Some(model.to_string());
                 }
                 self.effort = string(settings, "effort").map(str::to_string);
+                self.access.report(settings);
                 self.report_session(effects);
+                self.report_settings(effects);
             }
             _ => {}
         }
@@ -1258,13 +1345,17 @@ mod tests {
         )
     }
 
-    /// A translator whose thread is open and whose turn 1 Codex runs as `t1`.
+    /// A translator whose thread is open and whose turn 1 Codex runs as `t1`;
+    /// Codex lists no permissions profile.
     fn running() -> Translator {
         let mut translator = Translator::new("/w", None);
         translator.initialize();
         translator.output(&lines(&[json!({ "id": "lithe-1", "result": {} })]));
-        translator.output(&lines(&[json!({ "id": "lithe-2", "result": {
-            "thread": { "id": THREAD, "cliVersion": "0.172.0" }, "model": "gpt-5.5" } })]));
+        translator.output(&lines(&[
+            json!({ "id": "lithe-2", "result": {
+                "thread": { "id": THREAD, "cliVersion": "0.172.0" }, "model": "gpt-5.5" } }),
+            json!({ "id": "lithe-4", "result": { "data": [] } }),
+        ]));
         let started = translator.prompt(1, "go");
         let id = written(&started)[0]["id"].clone();
         translator.output(&lines(&[
@@ -1697,7 +1788,8 @@ mod tests {
     #[test]
     fn models_are_listed_page_by_page_and_a_pick_goes_with_the_next_turn() {
         let mut translator = running();
-        // running() wrote initialize, thread/start, model/list and turn/start.
+        // running() wrote initialize, thread/start, model/list,
+        // permissionProfile/list and turn/start.
         let first = translator.output(&lines(&[json!({ "id": "lithe-3", "result": {
             "data": [{ "id": "gpt-5.5", "model": "gpt-5.5", "displayName": "GPT-5.5",
                 "isDefault": true, "defaultReasoningEffort": "medium",
@@ -1752,6 +1844,131 @@ mod tests {
 
         // An unknown setting changes nothing.
         assert_eq!(translator.set_setting("mode", "plan"), Effects::default());
+    }
+
+    /// A translator whose thread has profile `:workspace` and reviewer
+    /// `user`, with one model listed; the profiles are not listed yet.
+    fn opened() -> (Translator, Value) {
+        let mut translator = Translator::new("/w", None);
+        let init: Value = serde_json::from_str(&translator.initialize()).expect("JSON");
+        assert_eq!(init["params"]["capabilities"]["experimentalApi"], true);
+        let handshake = translator.output(&lines(&[json!({ "id": "lithe-1", "result": {} })]));
+        let list = written(&handshake)
+            .into_iter()
+            .find(|line| line["method"] == "permissionProfile/list")
+            .expect("profiles asked for");
+        assert_eq!(list["params"], json!({ "cwd": "/w" }));
+        let shown = translator.output(&lines(&[
+            json!({ "id": "lithe-2", "result": {
+                "thread": { "id": THREAD, "cliVersion": "0.172.0" }, "model": "gpt-5.5",
+                "activePermissionProfile": { "id": ":workspace" },
+                "approvalsReviewer": "user" } }),
+            json!({ "id": "lithe-3", "result": { "data": [
+                { "id": "gpt-5.5", "model": "gpt-5.5", "displayName": "GPT-5.5" }] } }),
+        ]));
+        assert!(
+            shown
+                .events
+                .iter()
+                .all(|event| event["kind"] != "configOptions"),
+            "nothing is offered before the profiles are listed"
+        );
+        (translator, list["id"].clone())
+    }
+
+    #[test]
+    fn a_picked_profile_and_reviewer_go_with_the_next_turn() {
+        let (mut translator, list) = opened();
+        let first = translator.output(&lines(&[json!({ "id": list, "result": {
+            "data": [{ "id": ":read-only", "allowed": true },
+                { "id": ":workspace", "allowed": true }],
+            "nextCursor": "more" } })]));
+        assert!(first.events.is_empty(), "nothing before the last page");
+        let next = &written(&first)[0];
+        assert_eq!(next["method"], "permissionProfile/list");
+        assert_eq!(next["params"], json!({ "cwd": "/w", "cursor": "more" }));
+        let last = translator.output(&lines(&[json!({ "id": next["id"], "result": {
+            "data": [{ "id": ":danger-full-access", "allowed": true }] } })]));
+        let offered = &last.events[0];
+        let profile = &offered["configOptions"][1];
+        assert_eq!(profile["id"], settings::PERMISSIONS);
+        assert_eq!(profile["currentValue"], ":workspace");
+        assert_eq!(profile["options"][1]["name"], "Default");
+        assert!(
+            !offered.to_string().contains(":danger-full-access"),
+            "full access is not offered"
+        );
+        assert_eq!(offered["configOptions"][2]["id"], settings::REVIEWER);
+        assert_eq!(offered["configOptions"][2]["currentValue"], "user");
+
+        // Full access and a reviewer Lithe does not offer cannot be picked.
+        assert_eq!(
+            translator.set_setting(settings::PERMISSIONS, ":danger-full-access"),
+            Effects::default()
+        );
+        assert_eq!(
+            translator.set_setting(settings::REVIEWER, "guardian_subagent"),
+            Effects::default()
+        );
+        let picked = translator.set_setting(settings::PERMISSIONS, ":read-only");
+        assert!(picked.writes.is_empty());
+        assert_eq!(
+            picked.events[0]["configOptions"][1]["currentValue"],
+            ":read-only"
+        );
+        translator.set_setting(settings::REVIEWER, "auto_review");
+        let started = written(&translator.prompt(1, "look"));
+        assert_eq!(started[0]["method"], "turn/start");
+        assert_eq!(started[0]["params"]["permissions"], ":read-only");
+        assert_eq!(started[0]["params"]["approvalsReviewer"], "auto_review");
+        assert!(started[0]["params"].get("sandboxPolicy").is_none());
+        assert!(started[0]["params"].get("approvalPolicy").is_none());
+
+        // Codex confirms the pick.
+        let confirmed = translator.output(&lines(&[notify(
+            "thread/settings/updated",
+            json!({ "threadId": THREAD, "threadSettings": {
+                "model": "gpt-5.5", "activePermissionProfile": { "id": ":read-only" },
+                "approvalsReviewer": "auto_review" } }),
+        )]));
+        assert!(
+            confirmed
+                .events
+                .iter()
+                .all(|event| event["kind"] != "configOptions"),
+            "nothing new to report"
+        );
+        // Permissions no profile names are shown as custom.
+        let custom = translator.output(&lines(&[notify(
+            "thread/settings/updated",
+            json!({ "threadId": THREAD, "threadSettings": {
+                "model": "gpt-5.5", "activePermissionProfile": null,
+                "approvalsReviewer": "auto_review" } }),
+        )]));
+        let custom = custom
+            .events
+            .iter()
+            .rfind(|event| event["kind"] == "configOptions")
+            .expect("settings");
+        assert_eq!(custom["configOptions"][1]["currentValue"], "(custom)");
+    }
+
+    #[test]
+    fn a_failed_profile_list_offers_the_other_settings() {
+        let (mut translator, list) = opened();
+        let failed = translator.output(&lines(&[json!({ "id": list,
+            "error": { "code": -32600, "message": "experimental" } })]));
+        let ids: Vec<&str> = failed.events[0]["configOptions"]
+            .as_array()
+            .expect("settings")
+            .iter()
+            .filter_map(|setting| setting["id"].as_str())
+            .collect();
+        assert_eq!(ids, [settings::MODEL, settings::REVIEWER]);
+        assert_eq!(
+            translator.set_setting(settings::PERMISSIONS, ":read-only"),
+            Effects::default()
+        );
     }
 
     #[test]

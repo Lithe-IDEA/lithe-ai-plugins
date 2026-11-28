@@ -1,11 +1,25 @@
-//! The session settings the user may change: the model and the reasoning
-//! effort, as Lithe's `configOptions`.
+//! The session settings the user may change: the model, the reasoning
+//! effort, the permissions profile and who reviews approval requests, as
+//! Lithe's `configOptions`.
 //!
 //! Codex lists its models with `model/list`, page by page; a hidden model is
 //! skipped. Each model names the reasoning efforts it supports and its
-//! default one. A choice goes with the next `turn/start`, whose `model` and
-//! `effort` hold for that turn and the ones after it, so a model picked
-//! while a turn runs takes effect with the next prompt.
+//! default one. A choice goes with the next `turn/start`, whose `model`,
+//! `effort`, `permissions` and `approvalsReviewer` hold for that turn and the
+//! ones after it, so a setting picked while a turn runs takes effect with the
+//! next prompt.
+//!
+//! The permissions profiles are the ones Codex lists with
+//! `permissionProfile/list`: its built-in ones and those the user's
+//! configuration defines, so the plugin keeps no list of its own. The
+//! built-in ones are named as Codex's own `/permissions` picker names them,
+//! since Codex lists them without a description. The profile in force comes
+//! from `activePermissionProfile` of the thread's answer and of
+//! `thread/settings/updated`. Full access, which runs anything without
+//! asking, is not offered; it, a profile the user's requirements do not
+//! allow, or permissions no profile names are shown while in force so the
+//! user can leave them. The reviewer is one of the values `approvalsReviewer`
+//! takes.
 
 use serde_json::{json, Value};
 
@@ -15,6 +29,48 @@ use crate::text::label;
 pub const MODEL: &str = "model";
 /// The reasoning effort setting's ID.
 pub const EFFORT: &str = "effort";
+/// The permissions profile setting's ID.
+pub const PERMISSIONS: &str = "permissions";
+/// The approvals reviewer setting's ID.
+pub const REVIEWER: &str = "reviewer";
+/// Codex's built-in profiles, named and described as its `/permissions`
+/// picker names them.
+const BUILT_IN: &[(&str, &str, &str)] = &[
+    (
+        ":read-only",
+        "Read Only",
+        "Codex can read files in the current workspace. Approval is required to edit files or access the internet.",
+    ),
+    (
+        ":workspace",
+        "Default",
+        "Codex can read and edit files in the current workspace, and run commands. Approval is required to access the internet or edit other files.",
+    ),
+    (
+        FULL_ACCESS,
+        "Full Access",
+        "Codex can edit files outside this workspace and access the internet without asking for approval.",
+    ),
+];
+/// The built-in profile that runs anything without asking.
+const FULL_ACCESS: &str = ":danger-full-access";
+/// The value shown while Codex names no profile for the thread's
+/// permissions; no profile ID has parentheses.
+const CUSTOM: (&str, &str, &str) = (
+    "(custom)",
+    "Custom permissions",
+    "The sandbox and approval policy your Codex configuration sets",
+);
+/// The reviewers `approvalsReviewer` takes, with their names and
+/// descriptions.
+const REVIEWERS: &[(&str, &str, &str)] = &[
+    ("user", "You", "Codex asks you to approve"),
+    (
+        "auto_review",
+        "Auto-review",
+        "A reviewer agent approves or denies requests in your place",
+    ),
+];
 /// Values of one setting (contract limit).
 const MAX_VALUES: usize = 128;
 /// Longest ID, name or description (contract limit).
@@ -167,6 +223,156 @@ pub fn effort_for(models: &[Model], model: &str, effort: Option<&str>) -> Option
         .map(str::to_string)
 }
 
+/// A permissions profile Codex lists.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Profile {
+    /// What `turn/start` takes as `permissions`.
+    pub id: String,
+    pub description: Option<String>,
+    /// The user's requirements allow picking it.
+    pub allowed: bool,
+}
+
+/// The profiles of one `permissionProfile/list` answer and the cursor of the
+/// next page.
+pub fn profile_page(result: &Value) -> (Vec<Profile>, Option<String>) {
+    let profiles = result["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            Some(Profile {
+                id: value(item["id"].as_str())?,
+                description: item["description"]
+                    .as_str()
+                    .and_then(|text| label(text, MAX_LABEL)),
+                allowed: item["allowed"] == true,
+            })
+        })
+        .collect();
+    (profiles, value(result["nextCursor"].as_str()))
+}
+
+/// Adds a page's profiles to `profiles`, skipping ones already listed; at
+/// most [`MAX_VALUES`] are kept.
+pub fn extend_profiles(profiles: &mut Vec<Profile>, page: Vec<Profile>) {
+    for profile in page {
+        if profiles.len() >= MAX_VALUES {
+            return;
+        }
+        if !profiles.iter().any(|known| known.id == profile.id) {
+            profiles.push(profile);
+        }
+    }
+}
+
+/// What the thread may do without asking, as Codex reports it, and the
+/// profiles it lists.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Access {
+    /// From `permissionProfile/list`; `None` until listed.
+    pub profiles: Option<Vec<Profile>>,
+    /// Codex reported which profile, if any, the thread has.
+    pub known: bool,
+    /// The thread's profile; `None` while Codex names none.
+    pub profile: Option<String>,
+    /// Who reviews approval requests; `None` until Codex reports it.
+    pub reviewer: Option<String>,
+}
+
+impl Access {
+    /// Takes the profile and reviewer a thread's answer or `threadSettings`
+    /// names. `activePermissionProfile` is null while no profile names the
+    /// thread's permissions; an answer without it says nothing of them.
+    pub fn report(&mut self, fields: &Value) {
+        if let Some(active) = fields.get("activePermissionProfile") {
+            self.known = true;
+            self.profile = value(active["id"].as_str());
+        }
+        if let Some(reviewer) = value(fields["approvalsReviewer"].as_str()) {
+            self.reviewer = Some(reviewer);
+        }
+    }
+
+    /// Whether the user may pick `value` for `setting`: a listed profile the
+    /// requirements allow, other than full access, or a known reviewer.
+    pub fn offers(&self, setting: &str, value: &str) -> bool {
+        match setting {
+            PERMISSIONS => self
+                .profiles
+                .iter()
+                .flatten()
+                .any(|profile| profile.id == value && offered(profile)),
+            REVIEWER => REVIEWERS.iter().any(|(known, _, _)| *known == value),
+            _ => false,
+        }
+    }
+}
+
+fn offered(profile: &Profile) -> bool {
+    profile.allowed && profile.id != FULL_ACCESS
+}
+
+/// The name and description of profile `id`: Codex's words for a built-in
+/// one, else its ID and the description Codex lists.
+fn profile_value(id: &str, listed: Option<&Profile>) -> Value {
+    let built_in = BUILT_IN.iter().find(|(known, _, _)| *known == id);
+    let name = built_in.map_or(id, |(_, name, _)| name);
+    let description = listed
+        .and_then(|profile| profile.description.as_deref())
+        .or(built_in.map(|(_, _, description)| *description));
+    let mut entry = json!({ "value": id, "name": name });
+    if let Some(description) = description {
+        entry["description"] = description.into();
+    }
+    entry
+}
+
+fn profile_option(access: &Access) -> Option<Value> {
+    let profiles = access.profiles.as_ref().filter(|_| access.known)?;
+    let mut values: Vec<Value> = Vec::new();
+    let current = match access.profile.as_deref() {
+        Some(id) => {
+            if !profiles
+                .iter()
+                .any(|profile| profile.id == id && offered(profile))
+            {
+                let listed = profiles.iter().find(|profile| profile.id == id);
+                values.push(profile_value(id, listed));
+            }
+            id
+        }
+        None => {
+            let (id, name, description) = CUSTOM;
+            values.push(json!({ "value": id, "name": name, "description": description }));
+            id
+        }
+    };
+    for profile in profiles.iter().filter(|profile| offered(profile)) {
+        if values.len() >= MAX_VALUES {
+            break;
+        }
+        values.push(profile_value(&profile.id, Some(profile)));
+    }
+    Some(
+        json!({ "id": PERMISSIONS, "name": "Permissions", "category": "mode",
+        "currentValue": current, "options": values }),
+    )
+}
+
+fn reviewer_option(access: &Access) -> Option<Value> {
+    let current = access.reviewer.as_deref()?;
+    let mut values: Vec<Value> = Vec::new();
+    if !REVIEWERS.iter().any(|(known, _, _)| *known == current) {
+        values.push(json!({ "value": current, "name": current }));
+    }
+    for (known, name, description) in REVIEWERS {
+        values.push(json!({ "value": known, "name": name, "description": description }));
+    }
+    Some(json!({ "id": REVIEWER, "name": "Approvals reviewer",
+        "currentValue": current, "options": values }))
+}
+
 fn described(mut entry: Value, description: &Option<String>) -> Value {
     if let Some(description) = description {
         entry["description"] = description.as_str().into();
@@ -174,12 +380,34 @@ fn described(mut entry: Value, description: &Option<String>) -> Value {
     entry
 }
 
-/// The `configOptions` event for the thread's `model` and `effort`, or
-/// `None` while no model is known. A model Codex uses but does not list,
-/// such as a hidden one, is offered first so the current value is one of
-/// the values; its efforts are unknown, so no effort is offered with it.
-pub fn options(models: &[Model], model: Option<&str>, effort: Option<&str>) -> Option<Value> {
-    let current = current_model(models, model).filter(|current| value(Some(current)).is_some())?;
+/// The `configOptions` event for the thread's `model`, `effort` and
+/// `access`, or `None` while none is known. `models` is `None` until listed;
+/// without models there is no model to pick. A model Codex uses but does not
+/// list, such as a hidden one, is offered first so the current value is one
+/// of the values; its efforts are unknown, so no effort is offered with it.
+pub fn options(
+    models: Option<&[Model]>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    access: &Access,
+) -> Option<Value> {
+    let mut settings = models
+        .map(|models| model_options(models, model, effort))
+        .unwrap_or_default();
+    settings.extend(profile_option(access));
+    settings.extend(reviewer_option(access));
+    (!settings.is_empty()).then(|| json!({ "kind": "configOptions", "configOptions": settings }))
+}
+
+fn model_options(models: &[Model], model: Option<&str>, effort: Option<&str>) -> Vec<Value> {
+    if models.is_empty() {
+        return Vec::new();
+    }
+    let Some(current) =
+        current_model(models, model).filter(|current| value(Some(current)).is_some())
+    else {
+        return Vec::new();
+    };
     let mut values: Vec<Value> = Vec::new();
     if !models.iter().any(|known| known.value == current) {
         values.push(json!({ "value": current, "name": current }));
@@ -219,7 +447,7 @@ pub fn options(models: &[Model], model: Option<&str>, effort: Option<&str>) -> O
             "options": efforts,
         }));
     }
-    Some(json!({ "kind": "configOptions", "configOptions": settings }))
+    settings
 }
 
 #[cfg(test)]
@@ -271,7 +499,13 @@ mod tests {
     #[test]
     fn the_options_name_the_model_and_its_efforts() {
         let models = listed();
-        let event = options(&models, Some("gpt-5.5"), Some("high")).expect("options");
+        let event = options(
+            Some(&models),
+            Some("gpt-5.5"),
+            Some("high"),
+            &Access::default(),
+        )
+        .expect("options");
         assert_eq!(event["kind"], "configOptions");
         let settings = event["configOptions"].as_array().expect("settings");
         assert_eq!(settings[0]["id"], MODEL);
@@ -294,7 +528,7 @@ mod tests {
     fn an_unknown_effort_falls_back_and_an_unlisted_model_has_no_efforts() {
         let models = listed();
         // No model named: Codex's default; no effort named: the default effort.
-        let event = options(&models, None, None).expect("options");
+        let event = options(Some(&models), None, None, &Access::default()).expect("options");
         assert_eq!(event["configOptions"][0]["currentValue"], "gpt-5.5");
         assert_eq!(event["configOptions"][1]["currentValue"], "medium");
         // The mini model does not support high: its default instead.
@@ -303,7 +537,13 @@ mod tests {
             Some("low")
         );
 
-        let event = options(&models, Some("secret"), Some("high")).expect("options");
+        let event = options(
+            Some(&models),
+            Some("secret"),
+            Some("high"),
+            &Access::default(),
+        )
+        .expect("options");
         let settings = event["configOptions"].as_array().expect("settings");
         assert_eq!(settings.len(), 1);
         assert_eq!(
@@ -312,6 +552,122 @@ mod tests {
         );
         assert_eq!(settings[0]["options"].as_array().map(Vec::len), Some(3));
 
-        assert_eq!(options(&[], None, None), None);
+        assert_eq!(options(Some(&[]), None, None, &Access::default()), None);
+        assert_eq!(
+            options(Some(&[]), Some("gpt-5.5"), None, &Access::default()),
+            None,
+            "without a listing there is no model to pick"
+        );
+    }
+
+    fn access() -> Access {
+        let (mut profiles, next) = profile_page(&json!({ "data": [
+            { "id": ":read-only", "allowed": true },
+            { "id": ":workspace", "allowed": true },
+            { "id": ":danger-full-access", "allowed": true },
+            { "id": "locked", "description": "Only the docs folder", "allowed": false },
+        ], "nextCursor": "page-2" }));
+        assert_eq!(next.as_deref(), Some("page-2"));
+        let (page, next) = profile_page(&json!({ "data": [
+            { "id": "docs", "description": "Write only under docs/", "allowed": true },
+            { "id": ":workspace", "allowed": true },
+            { "id": "bad\nline", "allowed": true },
+        ] }));
+        assert_eq!(next, None);
+        extend_profiles(&mut profiles, page);
+        let mut access = Access {
+            profiles: Some(profiles),
+            ..Access::default()
+        };
+        access.report(&json!({ "activePermissionProfile": { "id": ":workspace" },
+            "approvalsReviewer": "user" }));
+        access
+    }
+
+    fn values(setting: &Value) -> Vec<&str> {
+        setting["options"]
+            .as_array()
+            .expect("values")
+            .iter()
+            .filter_map(|value| value["value"].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn the_profiles_are_the_ones_codex_lists_named_as_codex_names_them() {
+        let mut access = access();
+        let event = options(None, None, None, &access).expect("options");
+        let settings = event["configOptions"].as_array().expect("settings");
+        assert_eq!(settings.len(), 2, "no model before the listing");
+        let profile = &settings[0];
+        assert_eq!(profile["id"], PERMISSIONS);
+        assert_eq!(profile["category"], "mode");
+        assert_eq!(profile["currentValue"], ":workspace");
+        // Full access and a profile the requirements do not allow are not
+        // offered; one the user defined is, with its own description.
+        assert_eq!(values(profile), [":read-only", ":workspace", "docs"]);
+        assert_eq!(profile["options"][1]["name"], "Default");
+        assert_eq!(
+            profile["options"][2],
+            json!({ "value": "docs", "name": "docs", "description": "Write only under docs/" })
+        );
+        let reviewer = &settings[1];
+        assert_eq!(reviewer["id"], REVIEWER);
+        assert_eq!(reviewer.get("category"), None);
+        assert_eq!(reviewer["currentValue"], "user");
+        assert_eq!(values(reviewer), ["user", "auto_review"]);
+
+        assert!(access.offers(PERMISSIONS, "docs"));
+        assert!(!access.offers(PERMISSIONS, ":danger-full-access"));
+        assert!(!access.offers(PERMISSIONS, "locked"));
+        assert!(!access.offers(PERMISSIONS, CUSTOM.0));
+        assert!(access.offers(REVIEWER, "auto_review"));
+        assert!(!access.offers(REVIEWER, "guardian_subagent"));
+
+        // Full access in force is shown first so the user can leave it.
+        access.report(
+            &json!({ "activePermissionProfile": { "id": ":danger-full-access" },
+            "approvalsReviewer": "guardian_subagent" }),
+        );
+        let event = options(None, None, None, &access).expect("options");
+        let profile = &event["configOptions"][0];
+        assert_eq!(profile["currentValue"], ":danger-full-access");
+        assert_eq!(profile["options"][0]["name"], "Full Access");
+        assert_eq!(values(profile).len(), 4);
+        let reviewer = &event["configOptions"][1];
+        assert_eq!(
+            values(reviewer),
+            ["guardian_subagent", "user", "auto_review"]
+        );
+
+        // An answer that does not name the profile keeps the one known.
+        access.report(&json!({ "approvalsReviewer": "user" }));
+        assert_eq!(access.profile.as_deref(), Some(":danger-full-access"));
+        // Permissions no profile names are shown as custom.
+        access.report(&json!({ "activePermissionProfile": null }));
+        let event = options(None, None, None, &access).expect("options");
+        let profile = &event["configOptions"][0];
+        assert_eq!(profile["currentValue"], CUSTOM.0);
+        assert_eq!(profile["options"][0]["name"], "Custom permissions");
+    }
+
+    #[test]
+    fn without_a_listing_no_profile_is_offered() {
+        let mut access = Access::default();
+        access.report(&json!({ "activePermissionProfile": { "id": ":workspace" } }));
+        assert_eq!(options(None, None, None, &access), None);
+        assert!(!access.offers(PERMISSIONS, ":workspace"));
+        let listed_none = Access {
+            profiles: Some(Vec::new()),
+            ..access
+        };
+        let event = options(None, None, None, &listed_none).expect("options");
+        assert_eq!(values(&event["configOptions"][0]), [":workspace"]);
+        // An answer that does not say which profile the thread has offers none.
+        let unknown = Access {
+            profiles: listed_none.profiles,
+            ..Access::default()
+        };
+        assert_eq!(options(None, None, None, &unknown), None);
     }
 }

@@ -325,9 +325,10 @@ mod tests {
     }
 
     /// One native session end to end: Core starts it, the backend
-    /// initializes the app server, opens a thread and lists the models, a
-    /// prompt becomes a turn, an approval round-trips, the completed turn
-    /// ends it, and the effort the user picks goes with the next turn.
+    /// initializes the app server, opens a thread and lists the models and
+    /// permissions profiles, a prompt becomes a turn, an approval
+    /// round-trips, the completed turn ends it, and the effort and profile
+    /// the user picks go with the next turn.
     #[test]
     fn a_native_session_translates_both_ways() {
         let mut core = Core::start();
@@ -340,11 +341,13 @@ mod tests {
         assert_eq!(core.written[0]["params"]["clientInfo"]["name"], "lithe");
         let id = core.written[0]["id"].clone();
         core.output(&[json!({ "id": id, "result": { "userAgent": "codex" } })]);
-        core.written_count(4);
+        core.written_count(5);
         assert_eq!(core.written[1], json!({ "method": "initialized" }));
         assert_eq!(core.written[2]["method"], "thread/start");
         assert_eq!(core.written[2]["params"]["cwd"], "/w");
         assert_eq!(core.written[3]["method"], "model/list");
+        assert_eq!(core.written[4]["method"], "permissionProfile/list");
+        assert_eq!(core.written[4]["params"]["cwd"], "/w");
 
         // A prompt before the thread is open waits for it.
         core.notify(
@@ -353,17 +356,20 @@ mod tests {
         );
         let id = core.written[2]["id"].clone();
         core.output(&[json!({ "id": id, "result": {
-            "thread": { "id": THREAD, "cliVersion": "0.172.0" }, "model": "gpt-5.5" } })]);
+            "thread": { "id": THREAD, "cliVersion": "0.172.0" }, "model": "gpt-5.5",
+            "activePermissionProfile": { "id": ":workspace" }, "approvalsReviewer": "user" } })]);
         // The turn is written before the session is reported.
-        core.until(|_, core| core.written.len() >= 5 && core.event("session").is_some());
-        assert_eq!(core.written[4]["method"], "turn/start");
-        assert_eq!(core.written[4]["params"]["input"][0]["text"], "build it");
-        assert!(core.written[4]["params"].get("model").is_none());
+        core.until(|_, core| core.written.len() >= 6 && core.event("session").is_some());
+        assert_eq!(core.written[5]["method"], "turn/start");
+        assert_eq!(core.written[5]["params"]["input"][0]["text"], "build it");
+        assert!(core.written[5]["params"].get("model").is_none());
+        assert!(core.written[5]["params"].get("permissions").is_none());
         let session = core.event("session").expect("session").clone();
         assert_eq!(session["agentSessionID"], THREAD);
         assert_eq!(session["agentVersion"], "0.172.0");
 
-        // The models arrive and are offered with the model's efforts.
+        // The models and profiles arrive and are offered with the model's
+        // efforts, the profiles named as Codex names them.
         let list = core.written[3]["id"].clone();
         core.output(&[json!({ "id": list, "result": { "data": [
             { "id": "gpt-5.5", "model": "gpt-5.5", "displayName": "GPT-5.5", "isDefault": true,
@@ -373,13 +379,24 @@ mod tests {
                   { "reasoningEffort": "medium", "description": "Balanced" },
                   { "reasoningEffort": "high", "description": "Thorough" }] }
         ], "nextCursor": null } })]);
+        let profiles = core.written[4]["id"].clone();
+        core.output(&[json!({ "id": profiles, "result": { "data": [
+            { "id": ":read-only", "allowed": true },
+            { "id": ":workspace", "allowed": true },
+            { "id": ":danger-full-access", "allowed": true }
+        ] } })]);
         core.until(|_, core| core.event("configOptions").is_some());
         let offered = core.event("configOptions").expect("settings").clone();
         assert_eq!(offered["configOptions"][0]["currentValue"], "gpt-5.5");
         assert_eq!(offered["configOptions"][1]["id"], "effort");
         assert_eq!(offered["configOptions"][1]["currentValue"], "medium");
+        let mode = &offered["configOptions"][2];
+        assert_eq!(mode["category"], "mode");
+        assert_eq!(mode["currentValue"], ":workspace");
+        assert_eq!(mode["options"][0]["name"], "Read Only");
+        assert_eq!(mode["options"].as_array().map(Vec::len), Some(2));
 
-        let id = core.written[4]["id"].clone();
+        let id = core.written[5]["id"].clone();
         core.output(&[
             json!({ "id": id, "result": { "turn": { "id": "t1" } } }),
             json!({ "id": 7, "method": "item/commandExecution/requestApproval",
@@ -396,9 +413,9 @@ mod tests {
             json!({ "session": "agent-1", "turn": 1,
                 "permission": asked["permission"], "option": "allow" }),
         );
-        core.written_count(6);
+        core.written_count(7);
         assert_eq!(
-            core.written[5],
+            core.written[6],
             json!({ "id": 7, "result": { "decision": "accept" } })
         );
 
@@ -412,23 +429,30 @@ mod tests {
             "completed"
         );
 
-        // The user picks a higher effort; it is reported and sent with the
-        // next turn.
+        // The user picks a higher effort and the read-only profile; they are
+        // reported and sent with the next turn.
         core.notify(
             "lithe/host/agents/didSetConfigOption",
             json!({ "session": "agent-1", "option": "effort", "value": "high" }),
         );
+        core.notify(
+            "lithe/host/agents/didSetConfigOption",
+            json!({ "session": "agent-1", "option": "permissions", "value": ":read-only" }),
+        );
         core.until(|_, core| {
-            core.last_event("configOptions")
-                .is_some_and(|event| event["configOptions"][1]["currentValue"] == "high")
+            core.last_event("configOptions").is_some_and(|event| {
+                event["configOptions"][1]["currentValue"] == "high"
+                    && event["configOptions"][2]["currentValue"] == ":read-only"
+            })
         });
         core.notify(
             "lithe/host/agents/didPrompt",
             json!({ "session": "agent-1", "turn": 2, "text": "again" }),
         );
-        core.written_count(7);
-        assert_eq!(core.written[6]["method"], "turn/start");
-        assert_eq!(core.written[6]["params"]["effort"], "high");
+        core.written_count(8);
+        assert_eq!(core.written[7]["method"], "turn/start");
+        assert_eq!(core.written[7]["params"]["effort"], "high");
+        assert_eq!(core.written[7]["params"]["permissions"], ":read-only");
 
         core.notify(
             "lithe/host/agents/didExit",
