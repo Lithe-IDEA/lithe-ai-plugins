@@ -445,14 +445,29 @@ mod tests {
                     && event["configOptions"][2]["currentValue"] == ":read-only"
             })
         });
+        // Attachments: an image goes by path, a file link is named in the text.
         core.notify(
             "lithe/host/agents/didPrompt",
-            json!({ "session": "agent-1", "turn": 2, "text": "again" }),
+            json!({ "session": "agent-1", "turn": 2, "text": "again",
+                "attachments": [
+                    { "type": "image", "path": "/w/shot.png", "name": "shot.png",
+                        "uri": "file:///w/shot.png", "mimeType": "image/png" },
+                    { "type": "file", "path": "/w/notes.md", "name": "notes.md",
+                        "uri": "file:///w/notes.md" },
+                ] }),
         );
         core.written_count(8);
         assert_eq!(core.written[7]["method"], "turn/start");
         assert_eq!(core.written[7]["params"]["effort"], "high");
         assert_eq!(core.written[7]["params"]["permissions"], ":read-only");
+        assert_eq!(
+            core.written[7]["params"]["input"],
+            json!([
+                { "type": "text", "text": "again\n\n[@notes.md](file:///w/notes.md)",
+                    "text_elements": [] },
+                { "type": "localImage", "path": "/w/shot.png" },
+            ])
+        );
 
         core.notify(
             "lithe/host/agents/didExit",

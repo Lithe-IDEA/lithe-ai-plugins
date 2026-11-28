@@ -298,8 +298,9 @@ impl Translator {
     }
 
     /// The user's prompt with the paths of its images starts `turn`. Codex
-    /// reads each image itself (`localImage`); Core already checked that the
-    /// file is a PNG, JPEG, GIF or WebP image within its limits.
+    /// reads each image itself (`localImage`), at any size; Core sends as
+    /// images only files whose first bytes are of a type the manifest's
+    /// `imageTypes` lists.
     pub fn prompt_images(&mut self, turn: u64, text: &str, images: Vec<String>) -> Effects {
         self.end_turn();
         self.turn = Some(turn);

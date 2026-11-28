@@ -7,15 +7,14 @@
 //! Diagnostics carry only a category code, once per code and session.
 
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::Read;
+use std::fs;
 
-use base64::Engine;
 use lithe_plugin_sdk::{
-    AgentImage, AgentSession, AgentSessionHandle, AgentSessionStart, Diagnostics, FunctionError,
-    PluginError,
+    text_with_links, AgentAttachment, AgentSession, AgentSessionHandle, AgentSessionStart,
+    Diagnostics, FunctionError, PluginError,
 };
 
+use crate::images::{self, Limits, Unusable};
 use crate::launch::AGENT;
 use crate::translate::{Effects, Translator};
 
@@ -23,15 +22,10 @@ use crate::translate::{Effects, Translator};
 const BATCH: usize = 256;
 /// Core's answer when the session already ended.
 const SESSION_GONE: i64 = -32016;
-/// Bytes of one image sent to the CLI. The Messages API takes an image of at
-/// most 5 MB in base64, which is 3.75 MiB of bytes; Core already keeps the
-/// images of one prompt under 10 MiB, so the line stays under Core's 16 MiB
-/// write limit.
-const MAX_IMAGE_BYTES: u64 = 3 * 1024 * 1024 + 768 * 1024;
-/// What the user is told when an image is too large for Claude Code.
-const IMAGE_TOO_LARGE: &str = "Claude Code takes images of at most 3.75 MB.";
-/// What the user is told when an image could no longer be read.
+/// What the user is told when an image is gone or not one this plugin reads.
 const IMAGE_UNREADABLE: &str = "An image of this prompt could not be read.";
+/// What the user is told when an image has more pixels than can be scaled.
+const IMAGE_TOO_LARGE: &str = "An image of this prompt is too large to scale down for Claude Code.";
 
 pub struct ClaudeSession {
     handle: AgentSessionHandle,
@@ -107,22 +101,21 @@ impl ClaudeSession {
     }
 }
 
-/// The bytes of the image at `path` in base64, read up to
-/// [`MAX_IMAGE_BYTES`]. Core checked the file when the user sent it; it may
-/// have changed or gone since.
-fn read_image(path: &str) -> Result<String, &'static str> {
-    let file = File::open(path).map_err(|_| IMAGE_UNREADABLE)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_IMAGE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| IMAGE_UNREADABLE)?;
-    if bytes.is_empty() {
-        return Err(IMAGE_UNREADABLE);
-    }
-    if bytes.len() as u64 > MAX_IMAGE_BYTES {
-        return Err(IMAGE_TOO_LARGE);
-    }
-    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+/// The prompt's images as the CLI takes them, `(media type, base64)` in the
+/// user's order, each scaled down when the Messages API takes it smaller.
+/// Core described each file when the user sent it; it may have changed or
+/// gone since.
+fn read_images(images: &[AgentAttachment]) -> Result<Vec<(String, String)>, Unusable> {
+    let limits = Limits::of(images.len());
+    images
+        .iter()
+        .map(|image| {
+            let bytes = fs::read(&image.path).map_err(|_| Unusable::Unreadable)?;
+            let media_type = image.mime_type.as_deref().unwrap_or_default();
+            let prepared = images::prepare(&bytes, media_type, limits)?;
+            Ok((prepared.media_type, prepared.data))
+        })
+        .collect()
 }
 
 impl ClaudeSession {
@@ -148,24 +141,31 @@ impl AgentSession for ClaudeSession {
         self.send_prompt(effects)
     }
 
-    fn prompt_images(
+    /// Images go to the CLI as base64 image blocks before the text, the way
+    /// the CLI sends a pasted image; file links are named in the text, so the
+    /// CLI reads them with its own tools like a file the user mentions.
+    fn prompt_attachments(
         &mut self,
         turn: u64,
         text: String,
-        images: Vec<AgentImage>,
+        attachments: Vec<AgentAttachment>,
     ) -> Result<(), FunctionError> {
-        let mut encoded = Vec::with_capacity(images.len());
-        for image in images {
-            match read_image(&image.path) {
-                Ok(data) => encoded.push((image.mime_type, data)),
-                Err(message) => {
-                    // Neither the path nor the bytes are noted.
-                    self.note("session.imageRefused");
-                    let effects = self.translator.refuse_prompt(turn, message);
-                    return self.apply(effects);
-                }
+        let (images, files): (Vec<_>, Vec<_>) =
+            attachments.into_iter().partition(AgentAttachment::is_image);
+        let encoded = match read_images(&images) {
+            Ok(encoded) => encoded,
+            Err(unusable) => {
+                // Neither the path nor the bytes are noted.
+                let (code, message) = match unusable {
+                    Unusable::Unreadable => ("session.imageUnreadable", IMAGE_UNREADABLE),
+                    Unusable::TooLarge => ("session.imageTooLarge", IMAGE_TOO_LARGE),
+                };
+                self.note(code);
+                let effects = self.translator.refuse_prompt(turn, message);
+                return self.apply(effects);
             }
-        }
+        };
+        let text = text_with_links(&text, &files);
         let effects = self.translator.prompt_images(turn, &text, &encoded);
         self.send_prompt(effects)
     }
@@ -201,37 +201,51 @@ impl AgentSession for ClaudeSession {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::io::Cursor;
+
+    use base64::Engine;
+    use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 
     use super::*;
 
+    fn attachment(path: &std::path::Path, mime_type: Option<&str>) -> AgentAttachment {
+        let path = path.to_str().expect("path").to_string();
+        AgentAttachment {
+            mime_type: mime_type.map(str::to_string),
+            name: "image.png".to_string(),
+            uri: format!("file://{path}"),
+            path,
+        }
+    }
+
     #[test]
-    fn images_are_read_in_base64_within_the_limit() {
+    fn images_are_read_whole_and_a_gone_or_broken_one_cannot_go() {
         let dir = std::env::temp_dir().join(format!("lithe-claude-image-{}", std::process::id()));
         fs::create_dir_all(&dir).expect("scratch");
+        let mut bytes = Vec::new();
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(3, 2, Rgb([1, 2, 3])))
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .expect("encode");
         let small = dir.join("small.png");
-        fs::write(&small, b"\x89PNG\r\n\x1a\n").expect("small");
-        let large = dir.join("large.png");
-        fs::write(&large, vec![0u8; MAX_IMAGE_BYTES as usize + 1]).expect("large");
-        let empty = dir.join("empty.png");
-        fs::write(&empty, b"").expect("empty");
+        fs::write(&small, &bytes).expect("small");
+        let broken = dir.join("broken.png");
+        fs::write(&broken, b"\x89PNG\r\n\x1a\n").expect("broken");
 
+        let read = read_images(&[attachment(&small, Some("image/png"))]).expect("read");
         assert_eq!(
-            read_image(small.to_str().expect("path")),
-            Ok("iVBORw0KGgo=".to_string())
+            read,
+            vec![(
+                "image/png".to_string(),
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            )]
         );
         assert_eq!(
-            read_image(large.to_str().expect("path")),
-            Err(IMAGE_TOO_LARGE)
+            read_images(&[attachment(&broken, Some("image/png"))]),
+            Err(Unusable::Unreadable)
         );
         assert_eq!(
-            read_image(empty.to_str().expect("path")),
-            Err(IMAGE_UNREADABLE)
-        );
-        let gone = dir.join("gone.png");
-        assert_eq!(
-            read_image(gone.to_str().expect("path")),
-            Err(IMAGE_UNREADABLE)
+            read_images(&[attachment(&dir.join("gone.png"), Some("image/png"))]),
+            Err(Unusable::Unreadable)
         );
         fs::remove_dir_all(&dir).expect("cleanup");
     }

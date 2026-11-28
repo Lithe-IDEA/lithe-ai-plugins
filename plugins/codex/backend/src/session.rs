@@ -9,8 +9,8 @@
 use std::collections::HashSet;
 
 use lithe_plugin_sdk::{
-    AgentImage, AgentSession, AgentSessionHandle, AgentSessionStart, Diagnostics, FunctionError,
-    PluginError,
+    text_with_links, AgentAttachment, AgentSession, AgentSessionHandle, AgentSessionStart,
+    Diagnostics, FunctionError, PluginError,
 };
 
 use crate::launch::{self, AGENT};
@@ -129,12 +129,19 @@ impl AgentSession for CodexSession {
         self.send_prompt(effects)
     }
 
-    fn prompt_images(
+    /// Images go to Codex by path, which it reads itself as it reads an
+    /// image the user attaches in its own client; file links are named in the
+    /// text, so Codex reads them with its own tools like a file the user
+    /// mentions.
+    fn prompt_attachments(
         &mut self,
         turn: u64,
         text: String,
-        images: Vec<AgentImage>,
+        attachments: Vec<AgentAttachment>,
     ) -> Result<(), FunctionError> {
+        let (images, files): (Vec<_>, Vec<_>) =
+            attachments.into_iter().partition(AgentAttachment::is_image);
+        let text = text_with_links(&text, &files);
         let paths = images.into_iter().map(|image| image.path).collect();
         let effects = self.translator.prompt_images(turn, &text, paths);
         self.send_prompt(effects)
