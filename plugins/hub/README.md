@@ -118,11 +118,14 @@ node --test scripts/package/*.test.mjs         # 核对 dist/ 里的每个包
 
 `e2e/host/` 里的测试用 Lithe 桌面端自己的无头测试框架和真实的 Core，经插件安装器装上本插件的包和同一仓库里 Claude Code、Codex
 两个 Agent 插件的包，像用户一样打开 Agent Hub。测试在一个空的 HOME 下写一份 Claude Code 会话和一份 Codex 会话（各一次几分钟前的调用），
-用 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 指过去，不会读到你自己的会话；两个 CLI 都不运行。允许读取两个插件的会话记录后，窗口在后台同步记录，
-测试检查：
+放在这个 HOME 下的 `~/.claude` 和 `~/.codex`，再用 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 指过去，不会读到你自己的会话和配置；两个 CLI 都不运行。
+同一个 HOME 和测试项目里还写了两个 CLI 的用户配置和项目里的 `AGENTS.md`、`CLAUDE.md`、`.mcp.json`，名称和地址都是编的，不含任何密钥。
+允许读取两个插件的会话记录、窗口在后台同步完记录后，测试检查：
 
 - 用量页按日、按模型的调用次数、输入、输出、缓存读写、推理 Token、缓存命中率，以及 Codex 那次调用的输出速度，都是 Core 从这两份会话算出的值；
 - 额度页显示 Codex 会话上报的套餐、5 小时窗口的已用比例和重置时间；
+- 资源库页列出两个插件在用户目录和项目里找到的指令和 MCP 服务器，标明是哪个 Agent、用户还是项目；用户目录下的位置写成 `~/…`，不出现 HOME 的真实路径；
+- 供应商页显示两个 Agent 的当前模型和模型来源，以及 Codex 配置里自定义的供应商、它的地址和存放密钥的环境变量名；
 - 结束时三个已安装的插件包逐字节不变。
 
 宿主测试框架是桌面端的内部包，所以 `scripts/e2e-host.mjs` 把 `e2e/host/lithe-host.json` 固定的宿主提交检出到 `.artifacts/lithe-host`
@@ -137,13 +140,17 @@ node scripts/e2e-host.mjs
 ```
 
 `--source`、`--ref` 换一个宿主分支或本地检出；加 `--tags vivahead,lithevisual --run '^TestVisualAgentHub$'` 并设置
-`LITHE_VISUAL_OUTPUT_DIR` 时，同一套数据拍下深色英文和浅色中文两组截图，下面这几张就是这样拍的：
+`LITHE_VISUAL_OUTPUT_DIR` 时，同一套数据拍下深色英文和浅色中文两组截图（资源库页先展开所有类别），下面这几张就是这样拍的：
 
 | 用量 · 按模型（深色 / English） | 额度（浅色 / 中文） |
 | --- | --- |
 | ![](docs/assets/e2e/agent-hub-usage-by-model-dark-en.png) | ![](docs/assets/e2e/agent-hub-quota-light-zh-Hans.png) |
 | **用量 · 按日（浅色 / 中文）** | **额度（深色 / English）** |
 | ![](docs/assets/e2e/agent-hub-usage-by-day-light-zh-Hans.png) | ![](docs/assets/e2e/agent-hub-quota-dark-en.png) |
+| **资源库（深色 / English）** | **资源库（浅色 / 中文）** |
+| ![](docs/assets/e2e/agent-hub-resources-dark-en.png) | ![](docs/assets/e2e/agent-hub-resources-light-zh-Hans.png) |
+| **供应商（深色 / English）** | **供应商（浅色 / 中文）** |
+| ![](docs/assets/e2e/agent-hub-providers-dark-en.png) | ![](docs/assets/e2e/agent-hub-providers-light-zh-Hans.png) |
 
 升级 `lithe-host.json` 的固定提交时，宿主内部测试框架的变化可能要求一起改测试。
 

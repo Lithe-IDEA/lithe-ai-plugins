@@ -24,7 +24,7 @@
 | `codex-cli-install` | 找不到 `codex` 时从插件管理用 npm 安装，装好的 `codex` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
 | `codex-terminal` | 在 Lithe 终端里运行 `codex`、`codex update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
 | `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；Agent Hub 的宿主端到端测试装上插件 0.3.0 的包，用量、输出速度和额度和会话一致；原生窗口和 Windows 未验收 |
-| `codex-agent-hub` | 为 Agent Hub 提供资源、模型和供应商 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值（插件 0.1.0）；Agent Hub 的宿主端到端测试装了本插件但只检查用量和额度，资源页和模型与供应商页还没有在 Lithe 里运行过 |
+| `codex-agent-hub` | 为 Agent Hub 提供资源、模型和供应商 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值（插件 0.1.0）；Agent Hub 的宿主端到端测试装了本插件 0.5.0，资源页和模型与供应商页的检查通过（桌面端 6066c6a5d）；原生窗口和 Windows 未验收 |
 
 ## codex-native-session
 
@@ -194,7 +194,7 @@ Agent 工具窗口找不到 `codex` 时提示并打开插件管理里的本插�
 
 **依赖的宿主能力**：跨插件调用（`pluginFunctions` 0）和工作区服务，在 #2492 里；调用方是 Agent Hub 插件。
 
-**最近验证**：同 `codex-native-session`。`codex-session-records` 里的宿主端到端测试装了本插件，但只检查用量和额度；资源页和模型与供应商页还没有在 Lithe 里运行过。
+**最近验证**：同 `codex-native-session`。2026-11-28 Agent Hub 的宿主端到端测试（`TestAgentHubShowsUsageQuotaResourcesAndProvidersOfTheAgents`，桌面端 6066c6a5d）装了本插件 0.5.0，从隔离 HOME 里编的用户配置和项目文件读到的指令、MCP 服务器、当前模型和模型来源都对得上，用户目录下的位置写成 `~/…`。这是无头窗口里的自动化测试，不算验收；原生窗口和 Windows 还没走验证方法。
 
 **验证方法**（macOS 和 Windows 各一遍）：
 

@@ -11,9 +11,11 @@ import (
 	"github.com/vivaui/viva/headless"
 )
 
-// TestVisualAgentHub captures the hub over the sessions TestAgentHubShowsUsageSpeedsAndQuotaOfTheRecordedSessions
-// writes, with the same checks: the Usage tab by day and by model, and the Quota tab, in the dark
-// theme in English and the light theme in Chinese. The images go to LITHE_VISUAL_OUTPUT_DIR.
+// TestVisualAgentHub captures the hub over the sessions and configuration
+// TestAgentHubShowsUsageQuotaResourcesAndProvidersOfTheAgents writes, with the same checks: the
+// Usage tab by day and by model, the Quota tab, the Resources tab with every category open and
+// the Providers tab, in the dark theme in English and the light theme in Chinese. The images go
+// to LITHE_VISUAL_OUTPUT_DIR.
 func TestVisualAgentHub(t *testing.T) {
 	out := os.Getenv("LITHE_VISUAL_OUTPUT_DIR")
 	if out == "" {
@@ -53,6 +55,8 @@ func TestVisualAgentHub(t *testing.T) {
 			h.openHub(t)
 			h.readUsage(t, look.words, shot)
 			h.readQuota(t, look.words, shot)
+			h.readResources(t, look.words, shot)
+			h.readProviders(t, look.words, shot)
 			h.finish(t)
 		})
 	}

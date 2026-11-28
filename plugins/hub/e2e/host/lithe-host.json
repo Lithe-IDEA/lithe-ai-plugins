@@ -1,8 +1,8 @@
 {
   "repository": "https://github.com/1lck/Lithe-IDEA.git",
-  "revision": "f26ae47c384f92aa5971861fc30281c43fd77430",
+  "revision": "6066c6a5df50883c86247ef71e54505a96ebc97c",
   "packages": {
-    "./internal/workbench": "^TestAgentHubShowsUsageSpeedsAndQuotaOfTheRecordedSessions$"
+    "./internal/workbench": "^TestAgentHubShowsUsageQuotaResourcesAndProvidersOfTheAgents$"
   },
   "requiredEnvironment": {
     "LITHE_TEST_AGENT_HUB_ARCHIVE": "agent-hub-<version>-darwin.zip to install, for example dist/agent-hub-0.1.0-darwin.zip",

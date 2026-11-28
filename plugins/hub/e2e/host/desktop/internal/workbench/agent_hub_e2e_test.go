@@ -24,16 +24,19 @@ import (
 	"github.com/vivaui/viva/app"
 )
 
-// This opt-in integration test installs the released Agent Hub, Claude Code and Codex archives
+// This opt-in integration test installs the Agent Hub, Claude Code and Codex archives
 // through the real installer into a window over the real Core, and reads the hub as a user does.
 // It writes one Claude Code session and one Codex session, each with one model call made a few
 // minutes ago, below an empty home, so no session of the user's own is read. The user lets
 // Lithe read the sessions of both plugins, the window syncs the session records in the
 // background, and the hub's Usage tab then shows what Core summed from them: the calls, the
 // token counts, the cache hit rate and the output speed of the Codex call, by day and by model.
-// Its Quota tab shows the quota the Codex session reported. Neither CLI runs: the plugins'
-// backends only read the session lines Core hands them. At the end every installed package is
-// byte for byte as installed.
+// Its Quota tab shows the quota the Codex session reported. The test also writes each CLI's
+// user configuration and the project's instruction and MCP files: the Resources tab lists what
+// both agent plugins found in them, and the Providers tab each agent's model and the provider
+// the Codex configuration defines. Neither CLI runs: the plugins' backends only read the
+// session lines Core hands them and the configuration files. At the end every installed package
+// is byte for byte as installed.
 
 const (
 	agentHubPluginID    = "io.github.lithe-idea.agent-hub"
@@ -68,12 +71,14 @@ type agentHubSessions struct {
 	at time.Time
 	// resetsAt is when the Codex quota window resets.
 	resetsAt time.Time
+	// home is the test's HOME; the CLIs keep their files in .claude and .codex below it.
+	home string
 }
 
-// writeAgentHubSessions writes the two sessions of project and points the environment at the
-// directories the CLIs keep them in: CLAUDE_CONFIG_DIR and CODEX_HOME, as a user sets them, and
-// an empty HOME, so the fallback directories below the home hold nothing and the session
-// record cache lives below the test's own cache directory. The login shell is not read.
+// writeAgentHubSessions writes the two sessions of project below a new, otherwise empty HOME
+// and points CLAUDE_CONFIG_DIR and CODEX_HOME at the directories the CLIs keep them in by
+// default, ~/.claude and ~/.codex, so nothing of the user's own is read and the session record
+// cache lives below the test's own cache directory. The login shell is not read.
 //
 // The Claude Code call reads 500 input tokens, 4,000 cached ones and writes 500 to the cache,
 // and answers with 1,400. The Codex call sends 12,000 input tokens, 9,000 of them cached, and
@@ -81,14 +86,15 @@ type agentHubSessions struct {
 // 1.5 s: 240 tokens a second. Its session last reported 42% of the 5 hour window used.
 func writeAgentHubSessions(t *testing.T, project string) agentHubSessions {
 	t.Helper()
-	home, claudeHome, codexHome := t.TempDir(), t.TempDir(), t.TempDir()
+	home := t.TempDir()
+	claudeHome, codexHome := filepath.Join(home, ".claude"), filepath.Join(home, ".codex")
 	t.Setenv("HOME", home)
 	t.Setenv("CLAUDE_CONFIG_DIR", claudeHome)
 	t.Setenv("CODEX_HOME", codexHome)
 	t.Setenv(loginenv.SkipVariable, "1")
 
 	at := time.Now().Add(-5 * time.Minute).UTC().Truncate(time.Second)
-	sessions := agentHubSessions{at: at, resetsAt: at.Add(3 * time.Hour)}
+	sessions := agentHubSessions{at: at, resetsAt: at.Add(3 * time.Hour), home: home}
 	stamp := func(offset time.Duration) string { return at.Add(offset).Format("2006-01-02T15:04:05.000Z") }
 
 	const claudeSession = "5f0e6b1c-2d7a-4c8e-9b3f-1a2b3c4d5e6f"
@@ -150,6 +156,88 @@ func writeAgentHubLines(t *testing.T, path string, values []map[string]any) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte(text.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// agentHubConfigs is what writeAgentHubConfigs writes that the Resources and Providers tabs
+// show: an MCP server in each CLI's user configuration and the Codex provider it uses.
+const (
+	agentHubCodexServer   = "docs"
+	agentHubClaudeServer  = "browser"
+	agentHubProviderName  = "Team gateway"
+	agentHubProviderURL   = "https://llm.example.com/v1"
+	agentHubProviderKey   = "TEAM_API_KEY"
+	agentHubCodexModel    = "gpt-5.5"
+	agentHubProjectServer = "issues"
+)
+
+// writeAgentHubConfigs writes the configuration the two plugins hand the hub: each CLI's user
+// files in its directory below home, and the project's AGENTS.md, CLAUDE.md and .mcp.json.
+// Every name and address is made up, and no file holds a key, a token or a password.
+func writeAgentHubConfigs(t *testing.T, home, project string) {
+	t.Helper()
+	files := map[string]string{
+		".codex/config.toml": `model = "` + agentHubCodexModel + `"
+model_provider = "team"
+approval_policy = "on-request"
+
+[model_providers.team]
+name = "` + agentHubProviderName + `"
+base_url = "` + agentHubProviderURL + `"
+env_key = "` + agentHubProviderKey + `"
+
+[profiles.fast]
+model = "gpt-5.5-mini"
+model_provider = "openai"
+
+[mcp_servers.` + agentHubCodexServer + `]
+url = "https://mcp.example.com/docs"
+
+[mcp_servers.db]
+command = "db-mcp"
+enabled = false
+
+[shell_environment_policy.set]
+GOFLAGS = "-mod=mod"
+`,
+		".codex/AGENTS.md":                     "Answer briefly.\n",
+		".codex/prompts/review.md":             "---\ndescription: Review the staged changes\n---\nReview the diff.\n",
+		".codex/skills/release-notes/SKILL.md": "---\nname: release-notes\ndescription: Drafts release notes from merged changes\n---\n",
+		".codex/agents/reviewer.toml":          "name = \"reviewer\"\ndescription = \"Reviews diffs\"\ndeveloper_instructions = \"Review the diff.\"\n",
+		".codex/rules/default.rules":           "prefix_rule(pattern = [\"go\", \"test\"], decision = \"allow\")\n",
+		".codex/hooks.json": `{ "hooks": { "PreToolUse": [{ "matcher": "shell",
+  "hooks": [{ "type": "command", "command": "guard" }] }] } }
+`,
+		".claude/CLAUDE.md": "Answer briefly.\n",
+		".claude/settings.json": `{ "model": "opus", "env": { "MAX_THINKING_TOKENS": "8000" },
+  "permissions": { "allow": ["Bash(go test:*)"], "deny": ["Read(./.env)"] },
+  "hooks": { "PostToolUse": [{ "matcher": "Edit|Write", "hooks": [{ "type": "command", "command": "gofmt -w" }] }] } }
+`,
+		// With CLAUDE_CONFIG_DIR set, Claude Code keeps its global state in that directory.
+		".claude/.claude.json":          `{ "mcpServers": { "` + agentHubClaudeServer + `": { "type": "stdio", "command": "browser-mcp" } } }` + "\n",
+		".claude/agents/reviewer.md":    "---\nname: reviewer\ndescription: Reviews diffs\n---\nReview the diff.\n",
+		".claude/commands/fix-issue.md": "---\ndescription: Fix a GitHub issue\n---\nFix the issue.\n",
+		".claude/skills/pdf/SKILL.md":   "---\nname: pdf\ndescription: Reads PDFs\n---\n",
+	}
+	for name, text := range files {
+		writeAgentHubFile(t, filepath.Join(home, filepath.FromSlash(name)), text)
+	}
+	for name, text := range map[string]string{
+		"AGENTS.md": "Run go test before committing.\n",
+		"CLAUDE.md": "Run go test before committing.\n",
+		".mcp.json": `{ "mcpServers": { "` + agentHubProjectServer + `": { "type": "http", "url": "https://mcp.example.com/issues" } } }` + "\n",
+	} {
+		writeAgentHubFile(t, filepath.Join(project, name), text)
+	}
+}
+
+func writeAgentHubFile(t *testing.T, path, text string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -226,9 +314,13 @@ func agentHubDigest(t *testing.T, root string) map[string]string {
 
 // agentHubWords are the hub's words the test reads and clicks, in one interface language.
 type agentHubWords struct {
-	byModel, quota                                             string
+	byModel, quota                                              string
 	calls, input, output, cacheRead, cacheWrite, reasoning, hit string
 	cost, plan, fiveHours, used, resets, updated, codex         string
+	resources, providers, currentModel, modelFrom, provider     string
+	inUse, user, project                                        string
+	// mcpServers and instructions are two of the Resources tab's categories.
+	mcpServers, instructions string
 }
 
 var agentHubEnglish = agentHubWords{
@@ -236,6 +328,9 @@ var agentHubEnglish = agentHubWords{
 	calls: "Calls", input: "Input", output: "Output", cacheRead: "Cache read", cacheWrite: "Cache write",
 	reasoning: "Reasoning", hit: "Cache hit rate", cost: "At API prices",
 	plan: "Plan", fiveHours: "5 h", used: "Used", resets: "Resets", updated: "Updated", codex: "Codex",
+	resources: "Resources", providers: "Providers", currentModel: "Current model", modelFrom: "Model from",
+	provider: "Current provider", inUse: "In use", user: "User", project: "Project",
+	mcpServers: "MCP servers", instructions: "Instructions",
 }
 
 var agentHubChinese = agentHubWords{
@@ -243,6 +338,9 @@ var agentHubChinese = agentHubWords{
 	calls: "调用", input: "输入", output: "输出", cacheRead: "缓存读取", cacheWrite: "缓存写入",
 	reasoning: "推理", hit: "缓存命中率", cost: "按 API 价格估算",
 	plan: "套餐", fiveHours: "5 小时", used: "已用", resets: "重置", updated: "更新于", codex: "Codex",
+	resources: "资源库", providers: "供应商", currentModel: "当前模型", modelFrom: "模型来源",
+	provider: "当前供应商", inUse: "使用中", user: "用户", project: "项目",
+	mcpServers: "MCP 服务器", instructions: "指令",
 }
 
 // agentHubHarness is a window in language over the real Core, with the three plugins installed
@@ -265,6 +363,7 @@ func newAgentHubHarness(t *testing.T, theme, language string, open func(app.Conf
 		t.Fatal(err)
 	}
 	sessions := writeAgentHubSessions(t, project)
+	writeAgentHubConfigs(t, sessions.home, project)
 	prefs := store.At(t.TempDir())
 	if err := prefs.Save(settingsFile, settings{Theme: themeChoice(theme), Language: language, DisableAutoSave: true}); err != nil {
 		t.Fatal(err)
@@ -523,6 +622,128 @@ func (h *agentHubHarness) readQuota(t *testing.T, words agentHubWords, shot func
 	}
 }
 
+// agentHubCategory is the Resources tab's category whose label starts with word, nil when the
+// tree does not list it.
+func agentHubCategory(nodes []pluginview.Node, word string) *pluginview.Item {
+	tree := agentHubNode(nodes, agentHubID("resources"))
+	if tree == nil {
+		return nil
+	}
+	for index := range tree.Items {
+		if strings.HasPrefix(tree.Items[index].Label, word+" (") {
+			return &tree.Items[index]
+		}
+	}
+	return nil
+}
+
+// agentHubLists reports whether category lists a resource called name whose detail holds
+// every one of parts.
+func agentHubLists(category *pluginview.Item, name string, parts ...string) bool {
+	if category == nil {
+		return false
+	}
+	for _, child := range category.Children {
+		if child.Label != name {
+			continue
+		}
+		found := true
+		for _, part := range parts {
+			found = found && strings.Contains(child.Detail, part)
+		}
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+// readResources checks the Resources tab: what both agent plugins found in their user
+// directories and in the project, under one category each, every file in the home directory
+// shown below ~. It then opens every category, as the screenshot shows them.
+func (h *agentHubHarness) readResources(t *testing.T, words agentHubWords, shot func(string)) {
+	t.Helper()
+	h.clickText(words.resources)
+	nodes := h.awaitNodes(t, "the hub's resources of both agents", func(nodes []pluginview.Node) bool {
+		servers := agentHubCategory(nodes, words.mcpServers)
+		return agentHubLists(servers, agentHubCodexServer, words.codex) &&
+			agentHubLists(servers, agentHubClaudeServer, "Claude Code") &&
+			agentHubLists(servers, agentHubProjectServer, "Claude Code")
+	})
+	instructions := agentHubCategory(nodes, words.instructions)
+	for _, want := range [][]string{
+		{"AGENTS.md", words.codex, words.user, "~/.codex/AGENTS.md"},
+		{"AGENTS.md", words.codex, words.project + " · AGENTS.md"},
+		{"CLAUDE.md", "Claude Code", words.user, "~/.claude/CLAUDE.md"},
+		{"CLAUDE.md", "Claude Code", words.project + " · CLAUDE.md"},
+	} {
+		if !agentHubLists(instructions, want[0], want[1:]...) {
+			t.Fatalf("the instructions do not list %q, they list %+v", want, instructions.Children)
+		}
+	}
+	tree := agentHubNode(nodes, agentHubID("resources"))
+	labels := make([]string, 0, len(tree.Items))
+	for _, item := range tree.Items {
+		labels = append(labels, item.Label)
+		for _, child := range item.Children {
+			if strings.Contains(child.Label+child.Detail, h.sessions.home) {
+				t.Fatalf("%s shows the home directory: %q %q", item.Label, child.Label, child.Detail)
+			}
+		}
+	}
+	// A double click opens a category. From the last up, so the ones above stay in place.
+	for index := len(labels) - 1; index >= 0; index-- {
+		at := center(h.shownText(labels[index]))
+		if err := h.driver.DoubleClick(at.X, at.Y); err != nil {
+			t.Fatal(err)
+		}
+		h.settle()
+	}
+	for _, drawn := range []string{"~/.codex/AGENTS.md", agentHubCodexServer, agentHubClaudeServer, agentHubProjectServer} {
+		if !h.shows(drawn) {
+			t.Fatalf("the Resources tab does not draw %q", drawn)
+		}
+	}
+	if shot != nil {
+		shot("resources")
+	}
+}
+
+// readProviders checks the Providers tab: each agent's model and provider, and the provider
+// the Codex configuration defines with its address and the name of its key variable.
+func (h *agentHubHarness) readProviders(t *testing.T, words agentHubWords, shot func(string)) {
+	t.Helper()
+	h.clickText(words.providers)
+	nodes := h.awaitNodes(t, "the hub's providers of both agents", func(nodes []pluginview.Node) bool {
+		return agentHubNode(nodes, agentHubSection(words.codex)) != nil && agentHubNode(nodes, agentHubSection("Claude Code")) != nil
+	})
+	codex := agentHubNode(nodes, agentHubSection(words.codex))
+	_, pairs := agentHubPairs(codex)
+	if pairs[words.currentModel] != agentHubCodexModel || pairs[words.modelFrom] != "~/.codex/config.toml" ||
+		pairs[words.provider] != agentHubProviderName {
+		t.Fatalf("the Codex providers show %v, want model %s from ~/.codex/config.toml and provider %s",
+			pairs, agentHubCodexModel, agentHubProviderName)
+	}
+	table := agentHubNode(codex.Children, func(node *pluginview.Node) bool { return node.Type == "table" })
+	if table == nil {
+		t.Fatal("the Codex providers have no table")
+	}
+	agentHubSame(t, "the Codex provider row", agentHubRows(table)[agentHubProviderName],
+		[]string{agentHubProviderURL, agentHubProviderKey, "~/.codex/config.toml", words.inUse})
+	_, pairs = agentHubPairs(agentHubNode(nodes, agentHubSection("Claude Code")))
+	if pairs[words.currentModel] != "opus" || pairs[words.modelFrom] != "~/.claude/settings.json" {
+		t.Fatalf("the Claude Code providers show %v, want model opus from ~/.claude/settings.json", pairs)
+	}
+	for _, drawn := range []string{agentHubProviderURL, agentHubProviderKey, agentHubProviderName} {
+		if !h.shows(drawn) {
+			t.Fatalf("the Providers tab does not draw %q", drawn)
+		}
+	}
+	if shot != nil {
+		shot("providers")
+	}
+}
+
 // finish stops the plugins' backends and checks every package is as installed.
 func (h *agentHubHarness) finish(t *testing.T) {
 	t.Helper()
@@ -543,11 +764,13 @@ func (h *agentHubHarness) finish(t *testing.T) {
 	}
 }
 
-func TestAgentHubShowsUsageSpeedsAndQuotaOfTheRecordedSessions(t *testing.T) {
+func TestAgentHubShowsUsageQuotaResourcesAndProvidersOfTheAgents(t *testing.T) {
 	h := newAgentHubHarness(t, "dark", "en", nil)
 	h.allowSessions(t)
 	h.openHub(t)
 	h.readUsage(t, agentHubEnglish, nil)
 	h.readQuota(t, agentHubEnglish, nil)
+	h.readResources(t, agentHubEnglish, nil)
+	h.readProviders(t, agentHubEnglish, nil)
 	h.finish(t)
 }
