@@ -1,0 +1,861 @@
+//! `claude.sessions.scan` and `claude.sessions.read`: Claude Code's session
+//! files as Lithe session records.
+//!
+//! Claude Code writes one JSON object per line to
+//! `projects/<directory>/<session>.jsonl`, and a subagent's conversation to
+//! `projects/<directory>/<session>/subagents/agent-<id>.jsonl`. Each content
+//! block of an API response is its own `assistant` line, all with the
+//! message's ID and its usage so far, so the last line of a message is its
+//! call. A subagent's calls belong to the session that ran it, as a thread.
+//!
+//! Scanning never reads anything but the lines Core hands over, and the
+//! state it keeps between chunks holds only session IDs.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use lithe_plugin_sdk::{FunctionError, PluginError};
+use serde_json::{json, Map, Value};
+
+use crate::launch::AGENT;
+use crate::text::{head, project_key, timestamp_ms, token};
+use crate::translate::tool_title;
+use crate::usage;
+
+/// `agents[].sessionSources[].id` in plugin.json.
+pub const SOURCE: &str = "projects";
+
+/// Session IDs a file's state remembers per list.
+const MAX_STATE_SESSIONS: usize = 128;
+/// Longest session ID the state remembers. Claude Code's are 36-byte UUIDs;
+/// four full lists of the longest stay well under Core's 64 KiB of state.
+const MAX_STATE_ID: usize = 64;
+/// Searchable text of one span.
+const MAX_SPAN: usize = 256 * 1024;
+/// Longest working directory Core accepts.
+const MAX_CWD: usize = 4096;
+/// Title Core keeps.
+const MAX_TITLE: usize = 512;
+/// Messages of one read item.
+const MAX_MESSAGES: usize = 2048;
+/// Text of one message.
+const MAX_MESSAGE: usize = 256 * 1024;
+/// Encoded size of all the messages of one read, which must fit Core's 1 MiB
+/// function result with room for the envelope. Messages past it are left
+/// out; a host that pages a record in ranges well below it never meets it.
+const MAX_MESSAGES_BYTES: usize = 896 * 1024;
+
+/// User text the CLI writes for itself: command echoes, their output and
+/// reminders, which are neither titles nor the user's words.
+const GENERATED: &[&str] = &["<command-", "<local-command-", "<system-reminder>"];
+
+fn check_source(params: &Value) -> Result<(), FunctionError> {
+    if params["agentID"] == AGENT && params["sourceID"] == SOURCE {
+        return Ok(());
+    }
+    Err(PluginError::new(
+        "claude.sessions.unknownSource",
+        "This plugin reads only Claude Code's projects directory.",
+    )
+    .into())
+}
+
+/// A subagent's file: `…/subagents/agent-<id>.jsonl`.
+fn is_subagent_file(path: &str) -> bool {
+    let path = Path::new(path);
+    let named = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("agent-"));
+    let parent = path
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "subagents");
+    named && parent
+}
+
+fn string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn token_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    string(value, key).filter(|value| token(value))
+}
+
+/// The user's own words in a `user` line, or `None` for a tool result, a
+/// line the CLI wrote for itself or one without text.
+fn prompt_text(line: &Value) -> Option<String> {
+    if line["isMeta"] == true || line["isCompactSummary"] == true {
+        return None;
+    }
+    let text = match &line["message"]["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => {
+            if blocks.iter().any(|block| block["type"] == "tool_result") {
+                return None;
+            }
+            blocks
+                .iter()
+                .filter(|block| block["type"] == "text")
+                .filter_map(|block| string(block, "text"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        _ => return None,
+    };
+    let text = text.trim();
+    if text.is_empty() || GENERATED.iter().any(|prefix| text.starts_with(prefix)) {
+        return None;
+    }
+    Some(text.to_string())
+}
+
+/// The text blocks of an assistant line, joined.
+fn assistant_text(line: &Value) -> String {
+    line["message"]["content"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| string(block, "text"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What a file's scans remember, so a later chunk does not overwrite it: the
+/// sessions whose start and title were already reported, those the user
+/// named, whose name no generated title replaces, and those whose working
+/// directory is the project Claude Code keeps the file in.
+#[derive(Default)]
+struct State {
+    started: BTreeSet<String>,
+    titled: BTreeSet<String>,
+    named: BTreeSet<String>,
+    homed: BTreeSet<String>,
+}
+
+impl State {
+    fn load(value: &Value) -> Self {
+        let list = |key: &str| -> BTreeSet<String> {
+            value[key]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|id| Self::fits(id))
+                .take(MAX_STATE_SESSIONS)
+                .map(str::to_string)
+                .collect()
+        };
+        if value["v"] != 1 {
+            return Self::default();
+        }
+        Self {
+            started: list("started"),
+            titled: list("titled"),
+            named: list("named"),
+            homed: list("homed"),
+        }
+    }
+
+    fn save(&self) -> Value {
+        json!({ "v": 1, "started": self.started, "titled": self.titled,
+            "named": self.named, "homed": self.homed })
+    }
+
+    /// Whether the state keeps `id`; longer IDs could take the state past
+    /// Core's limit.
+    fn fits(id: &str) -> bool {
+        id.len() <= MAX_STATE_ID && token(id)
+    }
+
+    fn remember(set: &mut BTreeSet<String>, id: &str) -> bool {
+        if set.contains(id) || set.len() >= MAX_STATE_SESSIONS || !Self::fits(id) {
+            return false;
+        }
+        set.insert(id.to_string());
+        true
+    }
+}
+
+/// One line's place in the file.
+#[derive(Clone, Copy)]
+struct Range {
+    start: u64,
+    end: u64,
+}
+
+impl Range {
+    fn of(line: &Value) -> Option<Self> {
+        let start = line["offset"].as_u64()?;
+        let end = start.checked_add(line["length"].as_u64()?)?;
+        (start < end).then_some(Self { start, end })
+    }
+
+    fn json(self) -> Value {
+        json!({ "start": self.start, "end": self.end })
+    }
+}
+
+/// Answers a scan request with the chunk's records.
+pub fn scan(params: &Value) -> Result<Value, FunctionError> {
+    check_source(params)?;
+    let path = string(params, "path").unwrap_or_default();
+    let subagent = is_subagent_file(path);
+    // `projects/<project>/<session>.jsonl`
+    let project = Path::new(path)
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    let mut state = params.get("state").map(State::load).unwrap_or_default();
+    let mut sessions: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    let mut calls: BTreeMap<String, Value> = BTreeMap::new();
+    let mut spans = Vec::new();
+    let lines = params["lines"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for chunk_line in lines {
+        let Some(range) = Range::of(chunk_line) else {
+            continue;
+        };
+        let Ok(line @ Value::Object(_)) =
+            serde_json::from_str::<Value>(string(chunk_line, "text").unwrap_or_default())
+        else {
+            continue;
+        };
+        let Some(session) = token_of(&line, "sessionId") else {
+            continue;
+        };
+        let at = string(&line, "timestamp").and_then(timestamp_ms);
+        let kind = string(&line, "type").unwrap_or_default();
+        if !subagent {
+            let place = Place { project, at, range };
+            describe(&mut sessions, &mut state, session, &line, kind, place);
+        }
+        match kind {
+            "assistant" => {
+                if let Some((key, call)) = call(&line, session, at, range) {
+                    // Later lines of a message carry its usage so far.
+                    calls.insert(key, call);
+                }
+                let text = assistant_text(&line);
+                if !text.trim().is_empty() {
+                    spans.push(span(session, at, range, &text));
+                }
+            }
+            "user" => {
+                if let Some(text) = prompt_text(&line) {
+                    spans.push(span(session, at, range, &text));
+                }
+            }
+            _ => {}
+        }
+    }
+    let sessions: Vec<Value> = sessions.into_values().map(Value::Object).collect();
+    Ok(json!({
+        "sessions": sessions,
+        "calls": calls.into_values().collect::<Vec<_>>(),
+        "spans": spans,
+        "state": state.save(),
+    }))
+}
+
+/// Where a line is: the project directory of its file, when known, and the
+/// line's time and bytes.
+struct Place<'a> {
+    project: Option<&'a str>,
+    at: Option<i64>,
+    range: Range,
+}
+
+/// Whether `line` holds a non-blank string at `key`.
+fn has_text(line: &Value, key: &str) -> bool {
+    string(line, key).is_some_and(|text| !text.trim().is_empty())
+}
+
+/// Adds what `line` says about its session to the session's record.
+fn describe(
+    sessions: &mut BTreeMap<String, Map<String, Value>>,
+    state: &mut State,
+    session: &str,
+    line: &Value,
+    kind: &str,
+    place: Place<'_>,
+) {
+    let record = sessions.entry(session.to_string()).or_insert_with(|| {
+        let mut record = Map::new();
+        record.insert("sessionID".into(), session.into());
+        record
+    });
+    // A session that changes directory, for example into a worktree, may be
+    // moved to that directory's project. Its working directory is the one
+    // of the project the file is in, as `claude --resume` lists it there;
+    // the latest one when none matches.
+    if let Some(cwd) = string(line, "cwd")
+        .filter(|cwd| !cwd.is_empty() && cwd.len() <= MAX_CWD && !cwd.chars().any(char::is_control))
+    {
+        if place.project == Some(project_key(cwd).as_str()) {
+            State::remember(&mut state.homed, session);
+            record.insert("cwd".into(), cwd.into());
+        } else if !state.homed.contains(session) {
+            record.insert("cwd".into(), cwd.into());
+        }
+    }
+    if let Some(at) = place.at {
+        if State::remember(&mut state.started, session) {
+            record.insert("startedAtMs".into(), at.into());
+        }
+        record.insert("updatedAtMs".into(), at.into());
+    }
+    if let Some(version) = token_of(line, "version") {
+        record.insert("agentVersion".into(), version.into());
+    }
+    // Claude Code's order: the name the user gave (`/rename`), then the
+    // title it generated, then the first prompt. The latest of each kind
+    // wins.
+    let titled = match kind {
+        "custom-title" if has_text(line, "customTitle") => {
+            State::remember(&mut state.named, session);
+            State::remember(&mut state.titled, session);
+            true
+        }
+        "ai-title" if has_text(line, "aiTitle") && !state.named.contains(session) => {
+            State::remember(&mut state.titled, session);
+            true
+        }
+        "user" => prompt_text(line).is_some() && State::remember(&mut state.titled, session),
+        _ => false,
+    };
+    if titled {
+        record.insert("titleRange".into(), place.range.json());
+    }
+}
+
+/// The model call an assistant line records, keyed by its message.
+fn call(line: &Value, session: &str, at: Option<i64>, range: Range) -> Option<(String, Value)> {
+    let at = at?;
+    let message = &line["message"];
+    let synthetic = string(message, "model") == Some("<synthetic>");
+    let mut call = Map::new();
+    let key = if line["isApiErrorMessage"] == true {
+        let key = token_of(line, "uuid")?;
+        let category = token_of(line, "error").unwrap_or("unknown");
+        call.insert("errorCategory".into(), category.into());
+        call.insert("tokens".into(), json!({}));
+        key
+    } else if synthetic {
+        // The CLI's own placeholder, such as an interrupted reply.
+        return None;
+    } else {
+        let key = token_of(message, "id")?;
+        call.insert(
+            "tokens".into(),
+            Value::Object(usage::tokens(&message["usage"])),
+        );
+        if let Some(model) = token_of(message, "model") {
+            call.insert("model".into(), model.into());
+        }
+        if let Some(requested) = token_of(line, "requestedModel") {
+            call.insert("requestedModel".into(), requested.into());
+        }
+        if let Some(request) = token_of(line, "requestId") {
+            call.insert("requestID".into(), request.into());
+        }
+        if let Some(effort) = token_of(line, "effort").or_else(|| token_of(line, "perTurnEffort")) {
+            call.insert("effort".into(), effort.into());
+        }
+        key
+    };
+    call.insert("key".into(), key.into());
+    call.insert("sessionID".into(), session.into());
+    call.insert("startedAtMs".into(), at.into());
+    call.insert("compaction".into(), false.into());
+    call.insert("range".into(), range.json());
+    if let Some(thread) = token_of(line, "agentId") {
+        call.insert("threadID".into(), thread.into());
+    }
+    Some((key.to_string(), Value::Object(call)))
+}
+
+fn span(session: &str, at: Option<i64>, range: Range, text: &str) -> Value {
+    let mut span = json!({ "sessionID": session, "range": range.json(),
+        "text": head(text.trim(), MAX_SPAN) });
+    if let Some(at) = at {
+        span["atMs"] = at.into();
+    }
+    span
+}
+
+/// Answers a read request: each item's title or messages.
+pub fn read(params: &Value) -> Result<Value, FunctionError> {
+    check_source(params)?;
+    let titles = match string(params, "mode") {
+        Some("titles") => true,
+        Some("messages") => false,
+        _ => {
+            return Err(PluginError::new(
+                "claude.sessions.unknownMode",
+                "Session records are read as titles or messages.",
+            )
+            .into())
+        }
+    };
+    let items: Vec<Value> = params["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|item| {
+            let lines: Vec<Value> = item["lines"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .filter(Value::is_object)
+                .collect();
+            if titles {
+                match title(&lines) {
+                    Some(title) => json!({ "title": title }),
+                    None => json!({}),
+                }
+            } else {
+                json!({ "messages": messages(&lines) })
+            }
+        })
+        .collect();
+    Ok(json!({ "items": items }))
+}
+
+/// The title a title range holds: the user's name for the session, Claude
+/// Code's title or the first prompt.
+fn title(lines: &[Value]) -> Option<String> {
+    lines.iter().find_map(|line| {
+        let text = match string(line, "type") {
+            Some("custom-title") => string(line, "customTitle").map(str::to_string),
+            Some("ai-title") => string(line, "aiTitle").map(str::to_string),
+            Some("user") => prompt_text(line),
+            _ => None,
+        }?;
+        let text = crate::text::one_line(&text);
+        let text = head(&text, MAX_TITLE).trim_end();
+        (!text.is_empty()).then(|| text.to_string())
+    })
+}
+
+/// The conversation of the lines: prompts, replies, thinking and tool calls.
+fn messages(lines: &[Value]) -> Vec<Value> {
+    let mut messages = Vec::new();
+    let mut size = 0;
+    let mut push = |role: &str, text: &str, at: Option<i64>, tool: Option<&str>| {
+        if messages.len() >= MAX_MESSAGES || size >= MAX_MESSAGES_BYTES || text.trim().is_empty() {
+            return;
+        }
+        let mut message = json!({ "role": role, "text": head(text.trim(), MAX_MESSAGE) });
+        if let Some(at) = at {
+            message["atMs"] = at.into();
+        }
+        if let Some(tool) = tool {
+            message["toolName"] = head(tool, 256).into();
+        }
+        // The first message that does not fit ends the answer, so what it
+        // holds stays in order.
+        size += message.to_string().len() + 1;
+        if size <= MAX_MESSAGES_BYTES {
+            messages.push(message);
+        } else {
+            size = MAX_MESSAGES_BYTES;
+        }
+    };
+    for line in lines {
+        let at = string(line, "timestamp").and_then(timestamp_ms);
+        match string(line, "type") {
+            Some("user") => {
+                if let Some(text) = prompt_text(line) {
+                    push("user", &text, at, None);
+                }
+            }
+            Some("assistant") if line["isApiErrorMessage"] != true => {
+                let blocks = line["message"]["content"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                for block in blocks {
+                    match string(block, "type") {
+                        Some("text") => push(
+                            "assistant",
+                            string(block, "text").unwrap_or_default(),
+                            at,
+                            None,
+                        ),
+                        Some("thinking") => push(
+                            "thought",
+                            string(block, "thinking").unwrap_or_default(),
+                            at,
+                            None,
+                        ),
+                        Some("tool_use") => {
+                            let name = string(block, "name").filter(|name| !name.is_empty());
+                            let name = name.unwrap_or("tool");
+                            let title = tool_title(name, &block["input"]);
+                            push("tool", title.as_deref().unwrap_or(name), at, Some(name));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    messages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Frames `values` as Core hands a chunk over, from `offset`.
+    fn chunk(offset: u64, values: &[Value]) -> Vec<Value> {
+        let mut at = offset;
+        values
+            .iter()
+            .map(|value| {
+                let text = value.to_string();
+                let length = text.len() as u64 + 1;
+                let line = json!({ "offset": at, "length": length, "text": text });
+                at += length;
+                line
+            })
+            .collect()
+    }
+
+    fn params(path: &str, lines: Vec<Value>, state: Option<Value>) -> Value {
+        let mut params = json!({ "agentID": "claude", "sourceID": "projects",
+            "path": path, "lines": lines });
+        if let Some(state) = state {
+            params["state"] = state;
+        }
+        params
+    }
+
+    const S: &str = "0b9e6e0c-6f4b-4a53-9d3c-6ad1c3a2f1aa";
+
+    fn session_lines() -> Vec<Value> {
+        vec![
+            json!({ "type": "user", "sessionId": S, "cwd": "/w/app", "version": "2.9.0",
+                "timestamp": "2026-11-28T00:00:00.000Z", "isMeta": true,
+                "message": { "role": "user", "content": "<local-command-caveat>x" } }),
+            json!({ "type": "user", "sessionId": S, "cwd": "/w/app", "version": "2.9.0",
+                "timestamp": "2026-11-28T00:00:01.000Z",
+                "message": { "role": "user", "content": "Fix the build\nplease" } }),
+            json!({ "type": "assistant", "sessionId": S, "timestamp": "2026-11-28T00:00:02.000Z",
+                "requestId": "req_1", "requestedModel": "claude-opus-5-5", "effort": "xhigh",
+                "message": { "id": "msg_1", "model": "claude-opus-5-5",
+                    "content": [{ "type": "thinking", "thinking": "hm" }],
+                    "usage": { "input_tokens": 3, "output_tokens": 1 } } }),
+            json!({ "type": "assistant", "sessionId": S, "timestamp": "2026-11-28T00:00:03.000Z",
+                "requestId": "req_1", "requestedModel": "claude-opus-5-5", "effort": "xhigh",
+                "message": { "id": "msg_1", "model": "claude-opus-5-5",
+                    "content": [{ "type": "text", "text": "Done." }],
+                    "usage": { "input_tokens": 3, "output_tokens": 40, "cache_read_input_tokens": 9 } } }),
+            json!({ "type": "assistant", "sessionId": S, "timestamp": "2026-11-28T00:00:04.000Z",
+                "uuid": "u-err", "isApiErrorMessage": true, "error": "rate_limit",
+                "message": { "id": "x", "model": "<synthetic>", "content": [] } }),
+            json!({ "type": "session-owner", "sessionId": S, "accountUuid": "never-read" }),
+        ]
+    }
+
+    /// The session's title range and working directory after each chunk,
+    /// kept as Core keeps them: the latest present value.
+    fn scan_chunks(path: &str, chunks: &[Vec<Value>]) -> (Option<Value>, Option<Value>) {
+        let (mut state, mut offset) = (None, 0);
+        let (mut title, mut cwd) = (None, None);
+        for values in chunks {
+            let lines = chunk(offset, values);
+            offset = lines.last().map_or(offset, |line| {
+                line["offset"].as_u64().unwrap() + line["length"].as_u64().unwrap()
+            });
+            let answer = scan(&params(path, lines, state.take())).expect("scan");
+            for session in answer["sessions"].as_array().unwrap() {
+                title = session.get("titleRange").cloned().or(title);
+                cwd = session.get("cwd").cloned().or(cwd);
+            }
+            state = Some(answer["state"].clone());
+        }
+        (title, cwd)
+    }
+
+    #[test]
+    fn the_users_name_outranks_the_generated_title_across_chunks() {
+        let line =
+            |kind: &str, key: &str, text: &str| json!({ "type": kind, "sessionId": S, key: text });
+        let prompt = json!({ "type": "user", "sessionId": S,
+            "message": { "role": "user", "content": "Fix it" } });
+        let named = line("custom-title", "customTitle", "Release");
+        let generated = line("ai-title", "aiTitle", "Build fix");
+        let at = |values: &[Value], index: usize| {
+            let lines = chunk(0, values);
+            json!({ "start": lines[index]["offset"],
+                "end": lines[index]["offset"].as_u64().unwrap() + lines[index]["length"].as_u64().unwrap() })
+        };
+        let path = "/h/.claude/projects/-w-app/s.jsonl";
+
+        // The generated title replaces the first prompt and a newer one replaces it.
+        let values = [prompt.clone(), generated.clone(), generated.clone()];
+        let (title, _) = scan_chunks(path, &[values.to_vec()]);
+        assert_eq!(title, Some(at(&values, 2)));
+
+        // A name, then generated titles in this and later chunks: the name stays.
+        let values = [prompt.clone(), named.clone(), generated.clone()];
+        let (title, _) = scan_chunks(path, &[values[..2].to_vec(), values[2..].to_vec()]);
+        assert_eq!(title, Some(at(&values, 1)));
+        let (title, _) = scan_chunks(path, &[values.to_vec()]);
+        assert_eq!(title, Some(at(&values, 1)));
+
+        // A blank name is no name.
+        let values = [generated.clone(), line("custom-title", "customTitle", " ")];
+        let (title, _) = scan_chunks(path, &[values.to_vec()]);
+        assert_eq!(title, Some(at(&values, 0)));
+    }
+
+    #[test]
+    fn the_working_directory_is_the_files_project() {
+        let at = |cwd: &str| json!({ "type": "user", "sessionId": S, "cwd": cwd });
+        let path = "/h/.claude/projects/-w-app/s.jsonl";
+
+        // Into a worktree and back out, across chunks: the project's directory.
+        let (_, cwd) = scan_chunks(
+            path,
+            &[
+                vec![at("/w/app"), at("/w/app/.claude/worktrees/x")],
+                vec![at("/w/app/.claude/worktrees/y")],
+            ],
+        );
+        assert_eq!(cwd, Some(json!("/w/app")));
+
+        // Moved to the worktree's project: the worktree, though it came later.
+        let (_, cwd) = scan_chunks(
+            "/h/.claude/projects/-w-app--claude-worktrees-x/s.jsonl",
+            &[vec![
+                at("/w/app"),
+                at("/w/app/.claude/worktrees/x"),
+                at("/w/app"),
+            ]],
+        );
+        assert_eq!(cwd, Some(json!("/w/app/.claude/worktrees/x")));
+
+        // No directory matches: the latest.
+        let (_, cwd) = scan_chunks(path, &[vec![at("/w/one")], vec![at("/w/two")]]);
+        assert_eq!(cwd, Some(json!("/w/two")));
+    }
+
+    #[test]
+    fn the_state_stays_within_cores_limit() {
+        let long = "x".repeat(200);
+        let mut values = Vec::new();
+        for index in 0..200 {
+            let session = format!("{index:03}-{}", &long[..60]);
+            values.push(
+                json!({ "type": "custom-title", "sessionId": session, "customTitle": "n",
+                "cwd": "/w/app", "timestamp": "2026-11-28T00:00:00.000Z" }),
+            );
+            values.push(
+                json!({ "type": "user", "sessionId": format!("{index}{long}"),
+                "cwd": "/w/app", "timestamp": "2026-11-28T00:00:00.000Z",
+                "message": { "content": "hi" } }),
+            );
+        }
+        let answer = scan(&params(
+            "/h/.claude/projects/-w-app/s.jsonl",
+            chunk(0, &values),
+            None,
+        ))
+        .expect("scan");
+        let state = answer["state"].to_string();
+        assert!(state.len() < 64 * 1024, "{} bytes", state.len());
+        assert_eq!(
+            answer["state"]["named"].as_array().unwrap().len(),
+            MAX_STATE_SESSIONS
+        );
+        // The long IDs are not remembered at all.
+        assert!(!state.contains(&long));
+    }
+
+    #[test]
+    fn scans_sessions_calls_and_spans() {
+        let answer = scan(&params(
+            "/h/.claude/projects/-w-app/s.jsonl",
+            chunk(100, &session_lines()),
+            None,
+        ))
+        .expect("scan");
+        let sessions = answer["sessions"].as_array().expect("sessions");
+        assert_eq!(sessions.len(), 1);
+        let session = &sessions[0];
+        assert_eq!(session["sessionID"], S);
+        assert_eq!(session["cwd"], "/w/app");
+        assert_eq!(session["startedAtMs"], 1_795_824_000_000_i64);
+        assert_eq!(session["updatedAtMs"], 1_795_824_004_000_i64);
+        assert_eq!(session["agentVersion"], "2.9.0");
+        // The first real prompt is the title, not the CLI's caveat.
+        let lines = chunk(100, &session_lines());
+        assert_eq!(session["titleRange"]["start"], lines[1]["offset"]);
+        assert!(!answer.to_string().contains("never-read"));
+
+        let calls = answer["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 2);
+        let call = calls
+            .iter()
+            .find(|call| call["key"] == "msg_1")
+            .expect("msg_1");
+        assert_eq!(
+            call["tokens"],
+            json!({ "input": 3, "output": 40, "cacheRead": 9 })
+        );
+        assert_eq!(call["model"], "claude-opus-5-5");
+        assert_eq!(call["requestID"], "req_1");
+        assert_eq!(call["effort"], "xhigh");
+        assert_eq!(call["range"]["start"], lines[3]["offset"]);
+        let failed = calls
+            .iter()
+            .find(|call| call["key"] == "u-err")
+            .expect("error");
+        assert_eq!(failed["errorCategory"], "rate_limit");
+        assert!(failed.get("model").is_none());
+
+        let spans: Vec<&Value> = answer["spans"].as_array().expect("spans").iter().collect();
+        let texts: Vec<&Value> = spans.iter().map(|span| &span["text"]).collect();
+        assert_eq!(texts, vec!["Fix the build\nplease", "Done."]);
+
+        // The next chunk keeps the start and the first title.
+        let next = scan(&params(
+            "/h/.claude/projects/-w-app/s.jsonl",
+            chunk(
+                5000,
+                &[json!({ "type": "user", "sessionId": S,
+                "timestamp": "2026-11-28T01:00:00.000Z", "message": { "content": "more" } })],
+            ),
+            Some(answer["state"].clone()),
+        ))
+        .expect("next");
+        let session = &next["sessions"][0];
+        assert!(session.get("startedAtMs").is_none());
+        assert!(session.get("titleRange").is_none());
+        assert_eq!(session["updatedAtMs"], 1_795_827_600_000_i64);
+        // Claude Code's own title still wins later.
+        let titled = scan(&params(
+            "/h/.claude/projects/-w-app/s.jsonl",
+            chunk(
+                6000,
+                &[json!({ "type": "ai-title", "sessionId": S, "aiTitle": "Build fix" })],
+            ),
+            Some(next["state"].clone()),
+        ))
+        .expect("titled");
+        assert_eq!(titled["sessions"][0]["titleRange"]["start"], 6000);
+    }
+
+    #[test]
+    fn a_subagent_file_adds_calls_to_its_session_as_a_thread() {
+        let line = json!({ "type": "assistant", "sessionId": S, "agentId": "a1b2",
+            "isSidechain": true, "timestamp": "2026-11-28T00:00:02.000Z",
+            "message": { "id": "msg_s", "model": "claude-haiku-5-5", "content": [],
+                "usage": { "input_tokens": 1, "output_tokens": 2 } } });
+        let answer = scan(&params(
+            "/h/.claude/projects/-w-app/s/subagents/agent-a1b2.jsonl",
+            chunk(0, &[line]),
+            None,
+        ))
+        .expect("scan");
+        assert_eq!(answer["sessions"], json!([]));
+        assert_eq!(answer["calls"][0]["threadID"], "a1b2");
+        assert_eq!(answer["calls"][0]["sessionID"], S);
+    }
+
+    #[test]
+    fn refuses_other_sources_and_skips_bad_lines() {
+        let mut other = params("/p.jsonl", Vec::new(), None);
+        other["sourceID"] = "elsewhere".into();
+        assert!(scan(&other).is_err());
+        let lines = vec![
+            json!({ "offset": 0, "length": 4, "text": "{no" }),
+            json!({ "offset": 4, "length": 0, "text": "{}" }),
+        ];
+        let answer = scan(&params("/p.jsonl", lines, Some(json!({ "v": 9 })))).expect("scan");
+        assert_eq!(answer["sessions"], json!([]));
+        assert_eq!(
+            answer["state"],
+            json!({ "v": 1, "started": [], "titled": [], "named": [], "homed": [] })
+        );
+    }
+
+    #[test]
+    fn reads_titles_and_messages() {
+        let text =
+            |values: &[Value]| -> Vec<String> { values.iter().map(Value::to_string).collect() };
+        let answer = read(&json!({ "agentID": "claude", "sourceID": "projects", "mode": "titles",
+            "items": [
+                { "path": "/p", "lines": text(&[json!({ "type": "ai-title", "aiTitle": "Build fix" })]) },
+                { "path": "/p", "lines": text(&[json!({ "type": "custom-title", "customTitle": "Release" })]) },
+                { "path": "/p", "lines": text(&[json!({ "type": "user", "message": { "content": "a\nb" } })]) },
+                { "path": "/p", "lines": [] }
+            ] }))
+        .expect("titles");
+        assert_eq!(
+            answer,
+            json!({ "items": [{ "title": "Build fix" }, { "title": "Release" }, { "title": "a b" }, {}] })
+        );
+
+        let lines = text(&session_lines());
+        let answer = read(
+            &json!({ "agentID": "claude", "sourceID": "projects", "mode": "messages",
+            "items": [{ "path": "/p", "lines": lines }] }),
+        )
+        .expect("messages");
+        let messages = answer["items"][0]["messages"].as_array().expect("messages");
+        let roles: Vec<&Value> = messages.iter().map(|m| &m["role"]).collect();
+        assert_eq!(roles, vec!["user", "thought", "assistant"]);
+        assert_eq!(messages[0]["atMs"], 1_795_824_001_000_i64);
+
+        let tool = read(&json!({ "agentID": "claude", "sourceID": "projects", "mode": "messages",
+            "items": [{ "path": "/p", "lines": text(&[json!({ "type": "assistant", "message": {
+                "content": [{ "type": "tool_use", "name": "Bash", "input": { "command": "ls" } }] } })]) }] }))
+        .expect("tool");
+        assert_eq!(
+            tool["items"][0]["messages"][0],
+            json!({ "role": "tool", "text": "Bash(ls)", "toolName": "Bash" })
+        );
+        assert!(read(
+            &json!({ "agentID": "claude", "sourceID": "projects", "mode": "x", "items": [] })
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_read_answer_fits_cores_result_bound() {
+        // Eight prompts of 200 KiB each hold more than one answer may carry.
+        let prompt = |n: usize| {
+            json!({ "type": "user", "message": { "content": format!("{n}{}", "x".repeat(200 * 1024)) } })
+                .to_string()
+        };
+        let lines: Vec<String> = (0..8).map(prompt).collect();
+        let answer = read(
+            &json!({ "agentID": "claude", "sourceID": "projects", "mode": "messages",
+            "items": [{ "path": "/p", "lines": lines }] }),
+        )
+        .expect("messages");
+        assert!(answer.to_string().len() < 1024 * 1024);
+        let messages = answer["items"][0]["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 4);
+        for (n, message) in messages.iter().enumerate() {
+            assert!(message["text"]
+                .as_str()
+                .unwrap()
+                .starts_with(&n.to_string()));
+        }
+    }
+}

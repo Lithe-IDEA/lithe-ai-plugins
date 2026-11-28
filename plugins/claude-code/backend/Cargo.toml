@@ -1,0 +1,39 @@
+[package]
+name = "claude-code-backend"
+description = "The Claude Code plugin's backend: translates the CLI's stream-json sessions for Lithe, parses its session files, and tells Agent Hub about its configuration."
+# Kept equal to the plugin's version; scripts/package.mjs refuses a mismatch.
+version = "0.4.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.87"
+publish = false
+
+[[bin]]
+name = "backend"
+path = "src/main.rs"
+
+[dependencies]
+# Session files time every line in RFC 3339.
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+# The Rust plugin SDK has no release tag yet. This is the head of
+# Lithe-core-rust#220, whose Core takes the session settings the plugin
+# reports (configOptions) and passes on the user's picks; it follows #216
+# (native agent sessions, API-45) and #217 (installing an agent's CLI).
+# Replace it with #220's commit on main once that merges.
+lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "c5e80e7c76e3682d3bbbb2f47dceefe8220d3a29" }
+serde_json = "1"
+
+[dev-dependencies]
+# Core's own check of the manifest, the one every host runs before installing
+# the plugin; a test passes plugin.json through it. Same commit as the SDK.
+lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "c5e80e7c76e3682d3bbbb2f47dceefe8220d3a29" }
+# Core's session cache, which checks and stores what the scan function
+# answers; a test reads session files through it the way Lithe does.
+lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "c5e80e7c76e3682d3bbbb2f47dceefe8220d3a29" }
+lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "c5e80e7c76e3682d3bbbb2f47dceefe8220d3a29" }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+opt-level = "s"

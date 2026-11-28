@@ -1,0 +1,188 @@
+# 功能矩阵
+
+本页记录 Claude Code 插件自己的跨平台功能状态。Lithe 主仓库的功能矩阵（`shared/platform-feature-matrix/`）
+只记录宿主能力，不收录插件能力（[1lck/Lithe-IDEA#1915](https://github.com/1lck/Lithe-IDEA/pull/1915)）。
+插件能力的状态、证据和验证方法在这里维护，改动插件行为的 PR 同时更新本页。
+
+## 状态取值
+
+沿用主仓库功能矩阵的取值：
+
+| 字段 | 取值 |
+| --- | --- |
+| 实现 | `implemented` 已实现；`partial` 部分实现；`missing` 未实现；`not-applicable` 该平台不适用 |
+| 验证 | `verified` 已按“验证方法”完整验收；`pending` 尚未完整验收；`not-applicable` 无需验收 |
+
+只有按“验证方法”完整走过一遍，并写明日期、插件版本和宿主版本，才能标 `verified`。
+自动化测试的结果写在“最近验证”里，不能代替验收。
+
+## 总览
+
+| ID | 能力 | macOS | Windows | 最近验证 |
+| --- | --- | --- | --- | --- |
+| `claude-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答、工具调用、计划、权限、用量、额度、取消、继续、切换模型、推理强度和模式 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用 Claude Code 2.1.332 核对了命令行、权限往返和额度格式（插件 0.1.0），以及模型、推理强度和模式的控制请求（插件 0.3.0），`set_permission_mode` 接受 `auto` 和 `dontAsk`（插件 0.4.0）；还没有在 Lithe 里运行过 |
+| `claude-cli-install` | 找不到 `claude` 时从插件管理用 npm 安装，装好的 `claude` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
+| `claude-terminal` | 在 Lithe 终端里运行 `claude`、`claude update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
+| `claude-session-records` | 会话文件交给 Lithe 统计用量、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 756 个真实会话文件经 Core 会话缓存读取，0 个失败（插件 0.1.0）；Agent Hub 的宿主端到端测试装上插件 0.2.0 的包，用量页的数字和会话一致；原生窗口和 Windows 未验收 |
+| `claude-agent-hub` | 为 Agent Hub 提供资源、模型和供应商 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过（插件 0.1.0）；Agent Hub 的宿主端到端测试装了本插件但只检查用量和额度，资源页和模型与供应商页还没有在 Lithe 里运行过 |
+
+## claude-native-session
+
+**能力**：Agent 工具窗口选择 Claude Code 时，Core 用 `claude.launch` 给出的命令行启动用户安装的 `claude`，后端在两边翻译 stream-json：
+
+- 回答和思考按 `--include-partial-messages` 的流式事件显示，随后整条消息不重复显示；
+- 工具调用带标题、类别（读、改、执行、搜索、取网页、思考）、文件位置、`Edit`/`Write`/`MultiEdit` 的改动和输出末尾 64 KiB；`TodoWrite` 显示为计划；
+- `can_use_tool` 请求变成 Lithe 的权限请求，选项是允许、拒绝，CLI 给出建议时还有“总是允许”；
+- 每轮结束上报 Token 用量和结束原因（完成、取消、出错、达到轮数或预算上限）；`rate_limit_event` 上报额度窗口；
+- 取消发送 `interrupt`；继续以前的会话加 `--resume <会话 ID>`；子代理的消息不显示；
+- `initialize` 的回答列出模型和推理强度、`get_settings` 读当前生效的值，上报为会话设置（`configOptions` 的 `model`、`thoughtLevel`、`mode`）；
+  用户的修改用 `set_model`、`apply_flag_settings`（`effortLevel`）、`set_permission_mode` 发给 CLI，改动被回答后再读回上报，CLI 拒绝时提示并显示仍在生效的值。
+
+**证据**：
+
+- `plugin.json`：`agents[].native.function` 为 `claude.launch`，权限 `agents.native`。
+- `backend/src/launch.rs`：`launches_the_declared_tool_in_stream_json`、`resumes_only_a_session_id`。
+- `backend/src/translate.rs`：`streamed_text_is_joined_and_not_repeated_by_the_whole_message`、`tool_calls_carry_title_kind_location_diff_and_output`、
+  `permissions_are_asked_answered_and_denied_when_unseen`、`the_result_reports_usage_and_how_the_turn_ended`、
+  `rate_limits_report_every_window_seen`、`unified_windows_report_all_windows_in_one_event`、`todo_write_is_the_plan`、
+  `settings_are_read_after_initialize_and_a_pick_is_read_back`、`a_pick_not_offered_or_refused_shows_the_settings_in_force`；
+  `backend/src/settings.rs`：`the_models_keep_their_efforts_from_least_to_most`、`the_event_names_the_model_effort_and_mode_in_force`、
+  `values_in_force_but_not_offered_are_shown_and_can_be_left`。
+- `backend/src/main.rs`：`a_native_session_translates_both_ways` 用进程内管道模拟 Core 走一次完整会话（开始、提示词、权限请求、允许、本轮结束、
+  列出模型并上报设置、用户改推理强度后发给 CLI 并读回、退出）。
+- 2026-11-28 用 Claude Code 2.1.332 实际运行同一套参数，核对了 `can_use_tool` 的字段、Lithe 的允许回答被 CLI 接受、
+  额度改为 `unifiedWindows` 一次给出所有窗口（插件已按新格式解析），只记录了字段名，没有记录内容。
+- 2026-11-28 用 Claude Code 2.1.332 不发提示词（不调用模型）地发控制请求：`initialize` 列出 5 个模型，每个都支持 low 到 max 的推理强度，
+  当前权限模式在 `current_permission_mode`；`get_settings` 的 `applied` 给出解析后的模型 ID 和推理强度；`set_model`、`apply_flag_settings`、
+  `set_permission_mode` 都被接受。回答不按发出顺序到达；不认识的模型和模式被拒绝，不认识的推理强度却被静默接受，所以后端只发列出过的值。
+  只输出了模型 ID、推理强度和模式，没有输出账号和 `effective` 的内容。
+
+**依赖的宿主能力**：Agent 能力（API-45）的原生会话（`agents` 0、`agents.native`），
+在 [1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)（固定的 Core 包含 [Lithe-core-rust#216](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/216) 和 [#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217)）里，还没有桌面端版本包含。
+会话设置（`configOptions` 事件、`didSetConfigOption` 通知，`agents` 0 内的补充）需要 [Lithe-core-rust#220](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/220)。
+
+**最近验证**：2026-11-28，macOS（Apple Silicon），插件 0.1.0。`cargo test --locked` 通过，`cargo clippy --all-targets -- -D warnings` 无警告，
+`node scripts/package.mjs --platforms darwin` 和 `scripts/package/*.test.mjs` 通过，Lithe Store 的 `checkManifest` 通过。
+还没有装进 Lithe 运行，也没有在 Windows 上运行。
+
+**验证方法**（macOS 和 Windows 各一遍）：
+
+1. 用包含 #2492 的桌面端安装插件包，本机已装好并登录 Claude Code。
+2. 在 Agent 工具窗口选择 Claude Code，让它读一个文件、改一个文件、运行一条命令：回答逐字出现；每次工具调用先弹权限，允许后显示改动或输出；
+   拒绝后 Claude Code 说明用户拒绝了。
+3. 让它列计划：计划显示成清单并随进度更新。中途取消一轮：本轮标为取消，可以接着发下一条。
+4. 本轮结束后用量和额度显示的数字和 CLI 的 `/cost`、`/status` 一致。
+   在模型菜单里换一个模型、拖动推理强度、切到计划模式：下一条提示词用新的设置（计划模式下只给计划、不改文件），CLI 的 `/status` 能看到同样的模型。
+5. 关闭窗口再从历史里继续这个会话：对话接得上。
+6. 中英文、浅色和深色外观下都看一遍；Lithe 的日志里只有类别代码，没有对话内容。安装目录的文件不变。
+
+## claude-terminal
+
+**能力**：Agent 工具窗口的“在终端中打开”在 Lithe 终端里运行 `claude`；“更新”运行 `claude update`。Core 用 `toolDefinitions` 找到用户安装的 `claude`
+（`~/.local`、Homebrew、`/usr/local` 或 `PATH`），版本按 `X.Y.Z (Claude Code)` 识别。
+
+**证据**：`plugin.json` 的 `agents[].terminal`、`agents[].update`、`toolDefinitions`；`the_manifest_passes_cores_validation` 交给 Core 的清单校验。
+
+**依赖的宿主能力**：Agent 能力（API-45）的终端会话（`agents.run`）和工具定义（`toolDefinitions` 0），同上。
+
+**最近验证**：同 `claude-native-session`。
+
+**验证方法**（macOS 和 Windows 各一遍）：
+
+1. 在 **设置 → 工具** 里能看到 Claude Code 和它的版本；没装时提示安装。
+2. 在终端中打开：Lithe 的终端里出现 Claude Code 的界面，工作目录是当前项目。
+3. 点“更新”：终端里运行 `claude update`，结束后版本号刷新。
+
+## claude-cli-install
+
+**能力**：`commandInstallers` 声明安装 `claude` 的方式，工具是插件自己定义的 `npm`：
+
+- 默认位置：`npm install --global @anthropic-ai/claude-code`，装好后用 `npm prefix --global` 加 `bin` 找到命令；
+- Lithe 管理的目录：`npm install --global --prefix <目录> @anthropic-ai/claude-code`，命令在 `<目录>/bin`，卸载插件时一起删除；
+- 两种都会联网，用户在插件管理里看到完整命令行、会联网和安装位置并确认后才运行。
+
+Agent 工具窗口找不到 `claude` 时提示并打开插件管理里的本插件，Claude Code 的 Agent 卡片上显示缺少的命令和“安装”。
+工具定义多了 npm 的入口布局 `lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe`（2026-11-28 核对 npm 上 2.1.332 的 `bin`），
+nvm 或任意 npm 前缀下装的 `claude` 都能认出安装位置；原生安装的 `~/.local/bin/claude` 照旧按 `~/.local` 找到。
+
+**证据**：`plugin.json` 的 `commandInstallers`、`requires.commandInstallers`、权限 `commands.install`；
+`the_manifest_passes_cores_validation` 核对安装的命令就是 Agent 工具的命令、npm 入口是这个工具的布局，并交给 #217 Core 的清单校验。
+宿主一侧在 #2492 里有测试：受管目录里装好的命令行工具能被解析，缺少时 Agent 窗口打开插件管理的对应插件。
+
+**依赖的宿主能力**：命令安装（`commandInstallers` 0 内为 Agent 命令行工具的补充，
+[Lithe-core-rust#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217)）和 #2492 的桌面端。
+
+**Windows**：npm 在 Windows 上把命令放在前缀目录本身（`claude.cmd`），没有 `bin`，安装方式的目录只能写一个，
+所以 `npm` 的布局只声明 macOS 和 Linux，Windows 上不提供安装，仍需用户自己安装。
+
+**最近验证**：2026-11-28，macOS（Apple Silicon），插件 0.2.0。`cargo test --locked`、`cargo clippy --all-targets -- -D warnings` 通过。
+还没有装进 Lithe 安装过。
+
+**验证方法**（macOS）：
+
+1. 在没有 `claude` 的环境（或把它移出 `PATH`）里用包含 #2492 的桌面端安装插件包。
+2. Agent 工具窗口选择 Claude Code 开始会话：提示找不到命令行工具，点“打开插件管理”到本插件的功能页，卡片显示缺少 `claude` 和“安装”。
+3. 选 Lithe 管理的目录安装：确认框里有完整命令行、会联网和目录；装完卡片不再显示缺少，Agent 会话能开始，**设置 → 工具** 里有版本。
+4. 卸载插件后，受管目录被删除。
+
+## claude-session-records
+
+**能力**：用户在 **设置 → AI → Agent** 打开“读取会话文件”后，Core 读取 `${env:CLAUDE_CONFIG_DIR}/projects` 和 `~/.claude/projects` 下的 `**/*.jsonl`，
+按整行分块交给 `claude.sessions.scan`：
+
+- 每次模型调用：模型、输入、输出、缓存读取、5 分钟和 1 小时缓存写入；同一请求写了多行时只算一次；
+- 会话：标题（依次取 `/rename` 起的名字、自动生成的标题、第一句提示词，起过名字后生成的标题不再替换它）、
+  工作目录（中途换过目录时取和项目目录对应的那个）、CLI 版本、开始和最后活动时间；
+- 子代理文件（`subagents/agent-*.jsonl`）里的调用归到所在会话，带子代理 ID；
+- 搜索用的文本片段；CLI 自己生成的消息不算。
+
+`claude.sessions.read` 按 Core 记下的位置读回标题或消息，给历史列表和继续对话用。
+
+**证据**：
+
+- `plugin.json` 的 `sessionSources`，权限 `agents.sessions.read`。
+- `backend/src/records.rs`：`scans_sessions_calls_and_spans`、`a_subagent_file_adds_calls_to_its_session_as_a_thread`、`reads_titles_and_messages`、
+  `the_users_name_outranks_the_generated_title_across_chunks`、`the_working_directory_is_the_files_project`、
+  `the_state_stays_within_cores_limit`、`refuses_other_sources_and_skips_bad_lines`；`backend/src/usage.rs` 的缓存写入拆分。
+- `backend/src/core_cache.rs`：`cores_cache_accepts_every_record` 经 Core 自己的会话缓存（`lithe-agent-sessions`）同步示例文件，
+  Core 对插件回答的检查原样运行；`real_sessions_pass_cores_checks`（默认忽略）对本机真实会话做同样的同步，只输出计数和错误码。
+- 2026-11-28 在 macOS 上对本机 `~/.claude/projects` 运行 `real_sessions_pass_cores_checks`：756 个文件全部读入，0 个失败，0 行跳过；
+  473 个会话中 435 个有工作目录（全部是会话文件所在项目的目录）、427 个有标题、435 个有 CLI 版本；
+  156790 次调用中 156572 次有模型、22708 次来自子代理。
+
+**依赖的宿主能力**：Agent 能力（API-45）的会话记录（`sessionSources`、`agents.sessions.read`），同上。
+
+**最近验证**：同 `claude-native-session`，另加上面的真实会话同步。宿主端到端测试：Agent Hub 仓库的 `node scripts/e2e-host.mjs` 按它的 `lithe-host.json` 取桌面端 f26ae47c3（[1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，Core b801e8f），把 Agent Hub 0.1.0、Claude Code 0.2.0、Codex 0.3.0 的 macOS 包装进 Lithe 的无头窗口和真实 Core，在隔离的 `CLAUDE_CONFIG_DIR` 里写一份会话，由本插件的 `claude.sessions.scan` 解析；Agent Hub 用量页上 `claude-opus-5-5` 的调用、输入、输出、缓存读写和缓存命中率与会话里的数字一致，Claude Code 不出现在额度页（会话里没有额度），结束时插件包逐字节不变。这是无头窗口里的自动化测试，不算验收。
+
+**验证方法**（macOS 和 Windows 各一遍）：
+
+1. 打开“读取会话文件”，等 Lithe 读完。
+2. Agent 工具窗口的历史列出最近的 Claude Code 会话，标题和 CLI 里 `/resume` 看到的一致；搜索一句说过的话能找到对应会话。
+3. Agent Hub 的用量页按日、按模型的调用次数和 Token 与 Claude Code 的统计对得上；有子代理的会话，子代理的调用也算在内。
+4. 关掉“读取会话文件”后，历史和用量里不再有 Claude Code 的记录。
+
+## claude-agent-hub
+
+**能力**：导出 `agentHub.describe`、`agentHub.resources`、`agentHub.providers`（版本 1），
+格式见 [Agent Hub 的说明](https://github.com/Lithe-IDEA/lithe-plugin-agent-hub/blob/main/docs/agent-hub-functions.md)：
+
+- 资源：管理员、用户和每个项目文件夹的指令、记忆、MCP 服务器、子代理、斜杠命令、技能、规则、Hooks、环境变量名、权限规则，标出范围、位置和是否停用；
+- 模型与供应商：当前模型和来源，Anthropic、Bedrock、Vertex、Foundry 中哪个在用，地址（去掉凭据部分）和存放密钥的环境变量名；
+- 只给名称、说明和位置；不读凭据文件，`~/.claude.json` 只取 MCP 服务器名称和传输方式，用户目录显示为 `~`。
+
+**证据**：
+
+- `plugin.json` 的 `pluginFunctions.exports`，权限 `workspace.metadata`。
+- `backend/src/hub.rs`：`lists_names_and_places_but_no_values`（回答里没有密钥、邮箱和文件内容）、
+  `names_the_model_and_the_provider_in_the_clis_order`（按 Claude Code 的优先级取模型和供应商）、`reads_only_local_folders_and_counts_broken_files`。
+
+**依赖的宿主能力**：跨插件调用（`pluginFunctions` 0）和工作区服务，在 #2492 里；调用方是 Agent Hub 插件。
+
+**最近验证**：同 `claude-native-session`。`claude-session-records` 里的宿主端到端测试装了本插件，但只检查用量和额度；资源页和模型与供应商页还没有在 Lithe 里运行过。
+
+**验证方法**（macOS 和 Windows 各一遍）：
+
+1. 装好 Agent Hub 和本插件，打开一个有 `CLAUDE.md`、`.mcp.json`、`.claude/commands/` 的项目。
+2. Agent Hub 的资源页列出的指令、MCP 服务器、命令、技能和 Claude Code 里 `/memory`、`/mcp`、`/help` 看到的一致；停用的 MCP 服务器标为停用。
+3. 模型与供应商页的模型与 `/model` 一致；改用 Bedrock（`CLAUDE_CODE_USE_BEDROCK=1`）后刷新，当前供应商变成 Bedrock。
+4. 资源和供应商里只有名称和位置，没有任何密钥、环境变量值或邮箱；用户目录显示为 `~`。

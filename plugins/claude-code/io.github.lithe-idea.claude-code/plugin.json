@@ -1,0 +1,253 @@
+{
+  "schemaVersion": 0,
+  "id": "io.github.lithe-idea.claude-code",
+  "displayName": "Claude Code",
+  "version": "0.4.0",
+  "pluginAPIVersion": 0,
+  "requires": {
+    "agents": 0,
+    "backend": 0,
+    "commandInstallers": 0,
+    "pluginFunctions": 0,
+    "toolDefinitions": 0
+  },
+  "requiresTools": [
+    "io.github.lithe-idea.claude-code:claude",
+    "io.github.lithe-idea.claude-code:npm"
+  ],
+  "vendor": {
+    "id": "io.github.lithe-idea",
+    "displayName": "Lithe Community",
+    "signatureRequirement": "none"
+  },
+  "repository": "https://github.com/Lithe-IDEA/lithe-plugin-claude-code",
+  "permissions": [
+    "agents.native",
+    "agents.run",
+    "agents.sessions.read",
+    "backend.launch",
+    "commands.install",
+    "workspace.metadata"
+  ],
+  "activationEvents": [
+    "onAgent:claude"
+  ],
+  "agents": [
+    {
+      "id": "claude",
+      "displayName": "Claude Code",
+      "tool": "io.github.lithe-idea.claude-code:claude",
+      "native": {
+        "function": "claude.launch"
+      },
+      "terminal": {
+        "arguments": []
+      },
+      "update": {
+        "arguments": [
+          "update"
+        ]
+      },
+      "sessionSources": [
+        {
+          "id": "projects",
+          "roots": [
+            "${env:CLAUDE_CONFIG_DIR}/projects",
+            "${userHome}/.claude/projects"
+          ],
+          "include": [
+            "**/*.jsonl"
+          ],
+          "format": "jsonLines",
+          "scan": "claude.sessions.scan",
+          "read": "claude.sessions.read"
+        }
+      ]
+    }
+  ],
+  "pluginFunctions": {
+    "exports": [
+      {
+        "id": "agentHub.describe",
+        "version": 1,
+        "context": "workspace"
+      },
+      {
+        "id": "agentHub.providers",
+        "version": 1,
+        "context": "workspace"
+      },
+      {
+        "id": "agentHub.resources",
+        "version": 1,
+        "context": "workspace"
+      }
+    ]
+  },
+  "toolDefinitions": [
+    {
+      "id": "io.github.lithe-idea.claude-code:claude",
+      "displayName": "Claude Code",
+      "executableLayouts": [
+        {
+          "path": "bin/claude",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
+          "path": "lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
+          "path": "bin/claude.exe",
+          "platforms": [
+            "windows"
+          ]
+        }
+      ],
+      "executables": [
+        {
+          "id": "shell",
+          "kind": "command",
+          "command": "claude"
+        },
+        {
+          "id": "detected",
+          "kind": "toolchain",
+          "scope": "installed"
+        }
+      ],
+      "version": {
+        "arguments": [
+          "--version"
+        ],
+        "pattern": "(\\d+(?:\\.\\d+)*) \\(Claude Code\\)"
+      },
+      "discovery": [
+        {
+          "root": {
+            "kind": "home"
+          },
+          "pattern": ".local"
+        },
+        {
+          "root": {
+            "kind": "absolute",
+            "path": "/opt"
+          },
+          "pattern": "homebrew",
+          "platforms": [
+            "macos"
+          ]
+        },
+        {
+          "root": {
+            "kind": "absolute",
+            "path": "/usr"
+          },
+          "pattern": "local",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        }
+      ],
+      "commands": [
+        "claude"
+      ],
+      "launch": [
+        "${executable}",
+        "${arguments}"
+      ]
+    },
+    {
+      "id": "io.github.lithe-idea.claude-code:npm",
+      "displayName": "npm",
+      "executableLayouts": [
+        {
+          "path": "lib/node_modules/npm/bin/npm-cli.js",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
+          "path": "bin/npm",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        }
+      ],
+      "executables": [
+        {
+          "id": "shell",
+          "kind": "command",
+          "command": "npm"
+        }
+      ],
+      "version": {
+        "arguments": [
+          "--version"
+        ],
+        "pattern": "(\\d+(?:\\.\\d+)*)"
+      },
+      "commands": [
+        "npm"
+      ],
+      "launch": [
+        "${executable}",
+        "${arguments}"
+      ]
+    }
+  ],
+  "commandInstallers": [
+    {
+      "id": "claude",
+      "commands": [
+        "claude"
+      ],
+      "tool": "io.github.lithe-idea.claude-code:npm",
+      "arguments": [
+        "install",
+        "--global",
+        "@anthropic-ai/claude-code"
+      ],
+      "mayUseNetwork": true,
+      "targets": {
+        "managed": {
+          "arguments": [
+            "install",
+            "--global",
+            "--prefix",
+            "${installDirectory}",
+            "@anthropic-ai/claude-code"
+          ],
+          "commandDirectory": "bin"
+        },
+        "toolDefault": {
+          "directory": [
+            {
+              "arguments": [
+                "prefix",
+                "--global"
+              ],
+              "append": "bin"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "backend": {
+    "launch": {
+      "kind": "packaged",
+      "path": "bin/backend"
+    }
+  }
+}
