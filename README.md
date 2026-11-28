@@ -15,7 +15,8 @@
 > [1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，固定了
 > [Lithe-core-rust#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217) 的 Core（在 #216 之后，命令安装也服务 Agent 的命令行工具），
 > 还没有桌面端版本包含它。较早的桌面端不认识 `agents` 能力和 `agents.*` 权限，会拒绝安装；只有 #216 的 Core 会拒绝只为 Agent 的命令行工具声明的安装方式。
-> 所以 0.1.0 和 0.2.0 都作为预发布版本发布，不进 Lithe Store。
+> 0.3.0 上报会话设置（模型、推理强度和权限模式），需要 [Lithe-core-rust#220](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/220) 的 Core；较早的 Core 拒收这个事件，插件照常对话，只是不能在 Lithe 里切换。
+> 所以 0.1.0、0.2.0 和 0.3.0 都作为预发布版本发布，不进 Lithe Store。
 > 按 Claude Code 2.1.332 的真实输出核对过。
 
 ## 功能
@@ -23,6 +24,7 @@
 | 功能 | 内容 |
 | --- | --- |
 | 原生会话 | 在 Agent 工具窗口里和 Claude Code 对话：回答和思考随写随显示；工具调用带标题、类别、文件位置、改动和输出末尾；`TodoWrite` 显示成计划；每轮结束给出 Token 用量和结束原因；可以中途取消，也可以从历史里继续以前的会话 |
+| 模型、推理强度和模式 | 会话开始时列出 Claude Code 提供的模型和每个模型支持的推理强度，以及权限模式（默认、自动接受编辑、计划），交给 Lithe 的模型菜单、推理强度滑块和模式菜单；用户选的值马上发给 CLI，读回生效的设置后再显示。CLI 不接受时提示用户，显示仍在生效的值 |
 | 权限 | Claude Code 要用工具时在 Lithe 里询问：允许、拒绝；Claude Code 给出建议时还有“总是允许”，按它给的建议更新它自己的权限规则。没有进行中的一轮、已有 16 个请求在等、或 Core 拒收了请求时，按拒绝回答，不让 CLI 一直等 |
 | 额度 | Claude Code 上报的 5 小时、7 天（含 Opus、Sonnet 单独的 7 天）额度窗口的已用比例和重置时间，交给 Lithe 和 Agent Hub 显示 |
 | 终端 | 在 Lithe 的终端里直接运行 `claude`；“更新”运行 `claude update` |
@@ -69,6 +71,15 @@
   --permission-prompt-tool stdio`，继续以前的会话时加 `--resume <会话 ID>`（只接受 Claude Code 的会话 ID 格式）。
   Core 启动和停止进程，后端只把 CLI 的每一行翻译成会话事件，再把用户的提示词和权限回答写回 CLI。
 - 事件每批最多 256 个发给 Core；Core 拒收一批时逐个重发，其余事件照样到达，被拒的权限请求按拒绝回答 CLI。
+- 会话设置（`configOptions`）：`initialize` 的回答列出模型（`set_model` 接受的别名或 ID、它对应的模型、支持的推理强度）和当前权限模式，
+  只读这两项，不读回答里的账号信息；随后用 `get_settings` 读当前生效的模型和推理强度，只读 `applied` 里的这两项，不读含环境变量的 `effective`。
+  上报 `model`（类别 `model`）、`effort`（类别 `thoughtLevel`，按 low、medium、high、xhigh、max 从低到高）和 `mode`（类别 `mode`）。
+  几个别名对应同一个模型时，显示用户选的那个，没选过时显示列表里第一个。
+- 用户在 Lithe 里改了设置，Core 发 `didSetConfigOption`，后端只发列出过的值：模型用 `set_model`，推理强度用 `apply_flag_settings` 的
+  `effortLevel`（Claude Code 内存里的命令行设置层，不改用户的设置文件），模式用 `set_permission_mode`。CLI 回答控制请求不按顺序，
+  所以改动被回答后才再用 `get_settings` 读回，再上报；CLI 拒绝时给出提示，并再报一次仍在生效的设置。
+  模式只提供默认、自动接受编辑（`acceptEdits`）和计划（`plan`）；CLI 已经处在跳过权限询问的模式（比如 `bypassPermissions`）时显示它，
+  用户可以切走，但不能从 Lithe 切回去。CLI 自己切换模式（比如退出计划模式）时按它的 `status` 消息更新。
 - 额度来自 CLI 的 `rate_limit_event`：Claude Code 2.1 在 `unifiedWindows` 里一次给出所有窗口，较早的版本每次给一个窗口，两种都认。
   套餐外用量（`overage`）不是有重置时间的窗口，不显示。
 - 会话记录按 Core 切好的整行解析，跨块的状态（哪些会话已经记下开始时间、已有标题、被用户命名、找到了项目目录）交还 Core 保存，
@@ -144,7 +155,7 @@ cd backend && CLAUDE_SESSIONS_DIR=~/.claude/projects cargo test real_sessions --
 1. 修改 `io.github.lithe-idea.claude-code/plugin.json` 和 `backend/Cargo.toml` 的版本：修复升修订号，加功能升次版本号。
    新功能要求还没有发布的宿主能力时照样升次版本号，作为预发布版本发布。合入 `main`。
 2. 推送同名标签 `v<版本>`。`Release` 工作流核对标签与版本一致、打包并发布 Release（说明里附 SHA-256 和 `docs/releases/v<版本>.md`）。
-   `release.yml` 里 `PRERELEASE_TAGS` 列出的版本标为预发布：目前是依赖 API-45 桌面端的 `v0.1.0` 和 `v0.2.0`。
+   `release.yml` 里 `PRERELEASE_TAGS` 列出的版本标为预发布：目前是依赖 API-45 桌面端的 `v0.1.0`、`v0.2.0` 和 `v0.3.0`。
 3. Lithe Store 的自动追踪会发现稳定版本并开合并请求；预发布版本需要时在 Store 中手工提交条目。
 
 ## 许可

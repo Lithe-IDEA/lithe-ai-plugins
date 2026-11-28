@@ -20,7 +20,7 @@
 
 | ID | 能力 | macOS | Windows | 最近验证 |
 | --- | --- | --- | --- | --- |
-| `claude-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答、工具调用、计划、权限、用量、额度、取消、继续 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用 Claude Code 2.1.332 核对了命令行、权限往返和额度格式（插件 0.1.0）；还没有在 Lithe 里运行过 |
+| `claude-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答、工具调用、计划、权限、用量、额度、取消、继续、切换模型、推理强度和模式 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用 Claude Code 2.1.332 核对了命令行、权限往返和额度格式（插件 0.1.0），以及模型、推理强度和模式的控制请求（插件 0.3.0）；还没有在 Lithe 里运行过 |
 | `claude-cli-install` | 找不到 `claude` 时从插件管理用 npm 安装，装好的 `claude` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
 | `claude-terminal` | 在 Lithe 终端里运行 `claude`、`claude update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
 | `claude-session-records` | 会话文件交给 Lithe 统计用量、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 756 个真实会话文件经 Core 会话缓存读取，0 个失败（插件 0.1.0）；Agent Hub 的宿主端到端测试装上插件 0.2.0 的包，用量页的数字和会话一致；原生窗口和 Windows 未验收 |
@@ -34,7 +34,9 @@
 - 工具调用带标题、类别（读、改、执行、搜索、取网页、思考）、文件位置、`Edit`/`Write`/`MultiEdit` 的改动和输出末尾 64 KiB；`TodoWrite` 显示为计划；
 - `can_use_tool` 请求变成 Lithe 的权限请求，选项是允许、拒绝，CLI 给出建议时还有“总是允许”；
 - 每轮结束上报 Token 用量和结束原因（完成、取消、出错、达到轮数或预算上限）；`rate_limit_event` 上报额度窗口；
-- 取消发送 `interrupt`；继续以前的会话加 `--resume <会话 ID>`；子代理的消息不显示。
+- 取消发送 `interrupt`；继续以前的会话加 `--resume <会话 ID>`；子代理的消息不显示；
+- `initialize` 的回答列出模型和推理强度、`get_settings` 读当前生效的值，上报为会话设置（`configOptions` 的 `model`、`thoughtLevel`、`mode`）；
+  用户的修改用 `set_model`、`apply_flag_settings`（`effortLevel`）、`set_permission_mode` 发给 CLI，改动被回答后再读回上报，CLI 拒绝时提示并显示仍在生效的值。
 
 **证据**：
 
@@ -42,13 +44,22 @@
 - `backend/src/launch.rs`：`launches_the_declared_tool_in_stream_json`、`resumes_only_a_session_id`。
 - `backend/src/translate.rs`：`streamed_text_is_joined_and_not_repeated_by_the_whole_message`、`tool_calls_carry_title_kind_location_diff_and_output`、
   `permissions_are_asked_answered_and_denied_when_unseen`、`the_result_reports_usage_and_how_the_turn_ended`、
-  `rate_limits_report_every_window_seen`、`unified_windows_report_all_windows_in_one_event`、`todo_write_is_the_plan`。
-- `backend/src/main.rs`：`a_native_session_translates_both_ways` 用进程内管道模拟 Core 走一次完整会话（开始、提示词、权限请求、允许、本轮结束、退出）。
+  `rate_limits_report_every_window_seen`、`unified_windows_report_all_windows_in_one_event`、`todo_write_is_the_plan`、
+  `settings_are_read_after_initialize_and_a_pick_is_read_back`、`a_pick_not_offered_or_refused_shows_the_settings_in_force`；
+  `backend/src/settings.rs`：`the_models_keep_their_efforts_from_least_to_most`、`the_event_names_the_model_effort_and_mode_in_force`、
+  `values_in_force_but_not_offered_are_shown_and_can_be_left`。
+- `backend/src/main.rs`：`a_native_session_translates_both_ways` 用进程内管道模拟 Core 走一次完整会话（开始、提示词、权限请求、允许、本轮结束、
+  列出模型并上报设置、用户改推理强度后发给 CLI 并读回、退出）。
 - 2026-11-28 用 Claude Code 2.1.332 实际运行同一套参数，核对了 `can_use_tool` 的字段、Lithe 的允许回答被 CLI 接受、
   额度改为 `unifiedWindows` 一次给出所有窗口（插件已按新格式解析），只记录了字段名，没有记录内容。
+- 2026-11-28 用 Claude Code 2.1.332 不发提示词（不调用模型）地发控制请求：`initialize` 列出 5 个模型，每个都支持 low 到 max 的推理强度，
+  当前权限模式在 `current_permission_mode`；`get_settings` 的 `applied` 给出解析后的模型 ID 和推理强度；`set_model`、`apply_flag_settings`、
+  `set_permission_mode` 都被接受。回答不按发出顺序到达；不认识的模型和模式被拒绝，不认识的推理强度却被静默接受，所以后端只发列出过的值。
+  只输出了模型 ID、推理强度和模式，没有输出账号和 `effective` 的内容。
 
 **依赖的宿主能力**：Agent 能力（API-45）的原生会话（`agents` 0、`agents.native`），
 在 [1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)（固定的 Core 包含 [Lithe-core-rust#216](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/216) 和 [#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217)）里，还没有桌面端版本包含。
+会话设置（`configOptions` 事件、`didSetConfigOption` 通知，`agents` 0 内的补充）需要 [Lithe-core-rust#220](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/220)。
 
 **最近验证**：2026-11-28，macOS（Apple Silicon），插件 0.1.0。`cargo test --locked` 通过，`cargo clippy --all-targets -- -D warnings` 无警告，
 `node scripts/package.mjs --platforms darwin` 和 `scripts/package/*.test.mjs` 通过，Lithe Store 的 `checkManifest` 通过。
@@ -61,6 +72,7 @@
    拒绝后 Claude Code 说明用户拒绝了。
 3. 让它列计划：计划显示成清单并随进度更新。中途取消一轮：本轮标为取消，可以接着发下一条。
 4. 本轮结束后用量和额度显示的数字和 CLI 的 `/cost`、`/status` 一致。
+   在模型菜单里换一个模型、拖动推理强度、切到计划模式：下一条提示词用新的设置（计划模式下只给计划、不改文件），CLI 的 `/status` 能看到同样的模型。
 5. 关闭窗口再从历史里继续这个会话：对话接得上。
 6. 中英文、浅色和深色外观下都看一遍；Lithe 的日志里只有类别代码，没有对话内容。安装目录的文件不变。
 

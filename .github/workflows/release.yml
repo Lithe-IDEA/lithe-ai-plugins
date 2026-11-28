@@ -74,8 +74,10 @@ jobs:
           # 1lck/Lithe-IDEA#2492), which no desktop release has yet; older hosts
           # reject the agents permissions, so it is published as a pre-release.
           # v0.2.0 adds an installer of the agent's CLI, which needs the Core of
-          # Lithe-core-rust#217 as well.
-          PRERELEASE_TAGS: v0.1.0 v0.2.0
+          # Lithe-core-rust#217 as well. v0.3.0 reports the session settings
+          # (model, reasoning effort and permission mode), which need
+          # Lithe-core-rust#220.
+          PRERELEASE_TAGS: v0.1.0 v0.2.0 v0.3.0
         run: |
           prerelease=false
           for tag in $PRERELEASE_TAGS; do

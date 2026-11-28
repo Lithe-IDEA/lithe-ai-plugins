@@ -10,11 +10,19 @@
 //! with `--include-partial-messages`; the whole assistant message that
 //! follows each block repeats them, so a message that streamed is not shown
 //! twice. A TodoWrite call is the plan, not a tool call.
+//!
+//! The settings the user may change (see `settings.rs`) are read once the
+//! `initialize` control request is answered. A pick is a control request:
+//! `set_model`, `apply_flag_settings` with `effortLevel` (Claude Code's
+//! in-memory flag settings, not the user's files) or `set_permission_mode`.
+//! The CLI answers control requests out of order, so `get_settings` is asked
+//! only after a change was answered, and then reported.
 
 use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
+use crate::settings::{self, Settings};
 use crate::text::{head, label, one_line, tail};
 use crate::usage;
 
@@ -32,11 +40,16 @@ const MAX_PENDING: usize = 16;
 const MAX_PLAN: usize = 256;
 /// Rate-limit windows of one report.
 const MAX_WINDOWS: usize = 8;
+/// Control requests waiting for an answer; past it the oldest is forgotten
+/// and its answer ignored.
+const MAX_CALLS: usize = 64;
 
 /// What the model is told when the user denies a tool.
 const DENIED: &str = "The user declined this tool use.";
 /// What the CLI is told about a control request Lithe does not serve.
 const UNSUPPORTED: &str = "Lithe does not handle this request.";
+/// What the user is told when a setting was not changed.
+const NOT_CHANGED: &str = "Claude Code did not change this setting.";
 
 /// The lines to write and the events to report, in order.
 #[derive(Debug, Default, PartialEq)]
@@ -53,6 +66,10 @@ impl Effects {
 
     fn event(&mut self, event: Value) {
         self.events.push(event);
+    }
+
+    fn notice(&mut self, level: &str, text: &str, code: &str) {
+        self.event(json!({ "kind": "notice", "level": level, "text": text, "code": code }));
     }
 
     /// Streamed text, joined to the previous event when it continues the
@@ -76,6 +93,20 @@ impl Effects {
         self.event(json!({ "kind": "message", "turn": turn, "role": role,
             "messageID": id, "text": head(text, MAX_TEXT), "delta": true }));
     }
+}
+
+/// A control request Lithe sent, by what its answer means.
+#[derive(Debug, Clone, PartialEq)]
+enum Call {
+    Initialize,
+    Interrupt,
+    /// `get_settings`, asked after `initialize` or a change.
+    Settings,
+    /// The user's pick of `value` for `option`.
+    Change {
+        option: &'static str,
+        value: String,
+    },
 }
 
 /// A permission request the CLI waits on.
@@ -114,6 +145,11 @@ pub struct Translator {
     requests: u64,
     messages: u64,
     windows: BTreeMap<String, Value>,
+    /// Control requests waiting for an answer, by request number.
+    calls: BTreeMap<u64, Call>,
+    settings: Settings,
+    /// The last settings reported, to report only changes.
+    reported_settings: Option<Value>,
 }
 
 fn valid_label(value: &str) -> bool {
@@ -246,15 +282,114 @@ fn deny(request_id: &Value, tool_use_id: Option<&str>) -> Value {
 
 impl Translator {
     /// The control request that opens a stream-json session, written once
-    /// before the first prompt. Its answer is ignored.
+    /// before the first prompt. Its answer lists the models.
     pub fn initialize(&mut self) -> String {
-        self.control("initialize").to_string()
+        self.control(Call::Initialize, json!({ "subtype": "initialize" }))
+            .to_string()
     }
 
-    fn control(&mut self, subtype: &str) -> Value {
+    fn control(&mut self, call: Call, request: Value) -> Value {
         self.requests += 1;
+        if self.calls.len() >= MAX_CALLS {
+            self.calls.pop_first();
+        }
+        self.calls.insert(self.requests, call);
         json!({ "type": "control_request", "request_id": format!("lithe-{}", self.requests),
-            "request": { "subtype": subtype } })
+            "request": request })
+    }
+
+    /// The user picked `value` for setting `option`. A value Lithe did not
+    /// offer is not sent; the user is told and shown the settings in force.
+    pub fn set_setting(&mut self, option: &str, value: &str) -> Effects {
+        let mut effects = Effects::default();
+        let (option, request) = match option {
+            settings::MODEL => (
+                settings::MODEL,
+                json!({ "subtype": "set_model", "model": value }),
+            ),
+            settings::EFFORT => (
+                settings::EFFORT,
+                json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": value } }),
+            ),
+            settings::MODE => (
+                settings::MODE,
+                json!({ "subtype": "set_permission_mode", "mode": value }),
+            ),
+            _ => return effects,
+        };
+        if !self.settings.offers(option, value) {
+            effects.notice("warning", NOT_CHANGED, "claude.settingNotOffered");
+            self.report_settings(&mut effects, true);
+            return effects;
+        }
+        let change = self.control(
+            Call::Change {
+                option,
+                value: value.to_string(),
+            },
+            request,
+        );
+        effects.write(change);
+        effects
+    }
+
+    /// Reports the settings when they changed, or always when `force`, so a
+    /// pick that did not go through shows the value still in force.
+    fn report_settings(&mut self, effects: &mut Effects, force: bool) {
+        let Some(event) = self.settings.event() else {
+            return;
+        };
+        if force || self.reported_settings.as_ref() != Some(&event) {
+            self.reported_settings = Some(event.clone());
+            effects.event(event);
+        }
+    }
+
+    fn read_settings(&mut self, effects: &mut Effects) {
+        let read = self.control(Call::Settings, json!({ "subtype": "get_settings" }));
+        effects.write(read);
+    }
+
+    /// The CLI answered a control request Lithe sent.
+    fn control_answer(&mut self, response: &Value, effects: &mut Effects) {
+        let Some(call) = string(response, "request_id")
+            .and_then(|id| id.strip_prefix("lithe-"))
+            .and_then(|number| number.parse::<u64>().ok())
+            .and_then(|number| self.calls.remove(&number))
+        else {
+            return;
+        };
+        let answer = (response["subtype"] == "success").then(|| &response["response"]);
+        match (call, answer) {
+            (Call::Initialize, Some(answer)) => {
+                self.settings.initialized(answer);
+                self.report_settings(effects, false);
+                self.read_settings(effects);
+            }
+            (Call::Settings, Some(answer)) => {
+                self.settings.applied(answer);
+                self.report_settings(effects, false);
+            }
+            (Call::Change { option, value }, Some(answer)) => {
+                if option == settings::MODE {
+                    let mode = string(answer, "mode").unwrap_or(&value);
+                    self.settings.moved_to(mode);
+                    self.report_settings(effects, false);
+                } else {
+                    if option == settings::MODEL {
+                        self.settings.chose_model(&value);
+                    }
+                    self.read_settings(effects);
+                }
+            }
+            (Call::Change { .. }, None) => {
+                effects.notice("warning", NOT_CHANGED, "claude.settingRefused");
+                self.report_settings(effects, true);
+            }
+            // Without the models or the settings in force there is less to
+            // pick from; the session runs on as configured.
+            (Call::Initialize | Call::Settings | Call::Interrupt, _) => {}
+        }
     }
 
     /// The user's prompt starts `turn`.
@@ -273,7 +408,7 @@ impl Translator {
         let mut effects = Effects::default();
         if self.turn == Some(turn) && !self.cancelling {
             self.cancelling = true;
-            let interrupt = self.control("interrupt");
+            let interrupt = self.control(Call::Interrupt, json!({ "subtype": "interrupt" }));
             effects.write(interrupt);
         }
         effects
@@ -366,6 +501,13 @@ impl Translator {
     fn message(&mut self, message: &Value, effects: &mut Effects) {
         match string(message, "type") {
             Some("system") if message["subtype"] == "init" => self.init(message, effects),
+            Some("system") if message["subtype"] == "status" => {
+                if let Some(mode) = string(message, "permissionMode") {
+                    self.settings.moved_to(mode);
+                    self.report_settings(effects, false);
+                }
+            }
+            Some("control_response") => self.control_answer(&message["response"], effects),
             Some("stream_event") if !is_subagent(message) => {
                 self.stream(&message["event"], effects)
             }
@@ -389,6 +531,10 @@ impl Translator {
         let mut event = json!({ "kind": "session", "agentSessionID": id });
         if let Some(model) = string(message, "model").filter(|model| valid_label(model)) {
             event["model"] = model.into();
+            self.settings.started_with(model);
+        }
+        if let Some(mode) = string(message, "permissionMode") {
+            self.settings.moved_to(mode);
         }
         if let Some(version) =
             string(message, "claude_code_version").filter(|version| valid_label(version))
@@ -399,6 +545,7 @@ impl Translator {
             self.reported = Some(event.clone());
             effects.event(event);
         }
+        self.report_settings(effects, false);
     }
 
     /// Notes the model and context of a main-conversation request.
@@ -792,6 +939,37 @@ mod tests {
         json!({ "type": "stream_event", "event": event, "parent_tool_use_id": null })
     }
 
+    fn answer(id: &str, response: Value) -> Value {
+        json!({ "type": "control_response", "response": {
+            "subtype": "success", "request_id": id, "response": response } })
+    }
+
+    /// `initialize`'s answer, with the account it also carries.
+    fn initialized() -> Value {
+        json!({ "account": { "email": "someone@example.com" },
+            "current_permission_mode": "default",
+            "models": [
+                { "value": "default", "displayName": "Default (recommended)",
+                  "resolvedModel": "claude-opus-5-5", "supportsEffort": true,
+                  "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"] },
+                { "value": "sonnet", "displayName": "Sonnet", "resolvedModel": "claude-sonnet-5-5",
+                  "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high"] }
+            ] })
+    }
+
+    /// A translator whose `initialize` and `get_settings` were answered:
+    /// Opus by default at high effort, in the default mode.
+    fn with_settings() -> Translator {
+        let mut translator = Translator::default();
+        translator.initialize();
+        translator.output(&lines(&[answer("lithe-1", initialized())]));
+        translator.output(&lines(&[answer(
+            "lithe-2",
+            json!({ "applied": { "model": "claude-opus-5-5", "effort": "high" } }),
+        )]));
+        translator
+    }
+
     #[test]
     fn a_prompt_is_one_user_line_and_init_reports_the_session_once() {
         let mut translator = Translator::default();
@@ -812,6 +990,115 @@ mod tests {
                 "model": "claude-opus-5-5", "agentVersion": "2.9.0" })]
         );
         assert!(translator.output(&lines(&[line])).events.is_empty());
+    }
+
+    #[test]
+    fn settings_are_read_after_initialize_and_a_pick_is_read_back() {
+        let mut translator = Translator::default();
+        translator.initialize();
+        let effects = translator.output(&lines(&[answer("lithe-1", initialized())]));
+        // The mode is known at once, the model and effort once get_settings
+        // answers.
+        assert_eq!(effects.events.len(), 1);
+        assert_eq!(effects.events[0]["configOptions"][0]["id"], "mode");
+        let read = &written(&effects)[0];
+        assert_eq!(read["request_id"], "lithe-2");
+        assert_eq!(read["request"], json!({ "subtype": "get_settings" }));
+
+        let effects = translator.output(&lines(&[answer(
+            "lithe-2",
+            json!({ "applied": { "model": "claude-opus-5-5", "effort": "xhigh" },
+                "effective": { "env": { "TOKEN": "secret" } } }),
+        )]));
+        let event = &effects.events[0];
+        assert_eq!(event["configOptions"][0]["currentValue"], "default");
+        assert_eq!(event["configOptions"][1]["currentValue"], "xhigh");
+        let text = event.to_string();
+        assert!(
+            !text.contains("secret") && !text.contains("example.com"),
+            "{text}"
+        );
+
+        // The user picks Sonnet: set_model, then get_settings once answered.
+        let effects = translator.set_setting("model", "sonnet");
+        assert_eq!(
+            written(&effects)[0]["request"],
+            json!({ "subtype": "set_model", "model": "sonnet" })
+        );
+        assert!(effects.events.is_empty());
+        let effects = translator.output(&lines(&[answer(
+            "lithe-3",
+            json!({ "model": "claude-sonnet-5-5" }),
+        )]));
+        assert_eq!(written(&effects)[0]["request"]["subtype"], "get_settings");
+        let effects = translator.output(&lines(&[answer(
+            "lithe-4",
+            json!({ "applied": { "model": "claude-sonnet-5-5", "effort": "high" } }),
+        )]));
+        let settings = &effects.events[0]["configOptions"];
+        assert_eq!(settings[0]["currentValue"], "sonnet");
+        assert_eq!(settings[1]["options"].as_array().map(Vec::len), Some(3));
+
+        // An effort goes as flag settings, a mode as its own request.
+        let effects = translator.set_setting("effort", "low");
+        assert_eq!(
+            written(&effects)[0]["request"],
+            json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": "low" } })
+        );
+        let effects = translator.set_setting("mode", "plan");
+        assert_eq!(
+            written(&effects)[0]["request"],
+            json!({ "subtype": "set_permission_mode", "mode": "plan" })
+        );
+        // Answered out of order: the mode first, reported at once.
+        let effects = translator.output(&lines(&[answer("lithe-6", json!({ "mode": "plan" }))]));
+        assert_eq!(
+            effects.events[0]["configOptions"][2]["currentValue"],
+            "plan"
+        );
+        assert!(effects.writes.is_empty());
+        let effects = translator.output(&lines(&[answer("lithe-5", json!({}))]));
+        assert_eq!(written(&effects)[0]["request"]["subtype"], "get_settings");
+    }
+
+    #[test]
+    fn a_pick_not_offered_or_refused_shows_the_settings_in_force() {
+        let mut translator = with_settings();
+
+        // A value Lithe did not offer is not sent.
+        let effects = translator.set_setting("effort", "bogus");
+        assert!(effects.writes.is_empty());
+        assert_eq!(effects.events[0]["kind"], "notice");
+        assert_eq!(effects.events[0]["code"], "claude.settingNotOffered");
+        assert_eq!(
+            effects.events[1]["configOptions"][1]["currentValue"],
+            "high"
+        );
+        assert_eq!(translator.set_setting("other", "x"), Effects::default());
+
+        // The CLI refuses a pick: the same, with the settings unchanged.
+        let effects = translator.set_setting("model", "sonnet");
+        let id = written(&effects)[0]["request_id"].clone();
+        let effects = translator.output(&lines(&[json!({ "type": "control_response",
+            "response": { "subtype": "error", "request_id": id, "error": "Model not found" } })]));
+        assert!(effects.writes.is_empty());
+        assert_eq!(effects.events[0]["code"], "claude.settingRefused");
+        assert_eq!(
+            effects.events[1]["configOptions"][0]["currentValue"],
+            "default"
+        );
+
+        // The CLI leaving plan mode by itself is reported.
+        let effects = translator.output(&lines(&[json!({ "type": "system",
+            "subtype": "status", "permissionMode": "acceptEdits", "session_id": "s-1" })]));
+        assert_eq!(
+            effects.events[0]["configOptions"][2]["currentValue"],
+            "acceptEdits"
+        );
+        // An answer to no request of Lithe's changes nothing.
+        for stray in [answer("lithe-99", json!({})), answer("other-1", json!({}))] {
+            assert_eq!(translator.output(&lines(&[stray])), Effects::default());
+        }
     }
 
     #[test]

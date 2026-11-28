@@ -18,6 +18,7 @@ mod hub;
 mod launch;
 mod records;
 mod session;
+mod settings;
 mod text;
 mod translate;
 mod usage;
@@ -275,6 +276,24 @@ mod tests {
         fn event(&self, kind: &str) -> Option<&Value> {
             self.events.iter().find(|event| event["kind"] == kind)
         }
+
+        fn last_event(&self, kind: &str) -> Option<&Value> {
+            self.events.iter().rev().find(|event| event["kind"] == kind)
+        }
+
+        /// The CLI writes `lines`.
+        fn output(&mut self, lines: &[Value]) {
+            self.notify(
+                "lithe/host/agents/didOutput",
+                json!({ "session": "agent-1",
+                    "lines": lines.iter().map(Value::to_string).collect::<Vec<_>>() }),
+            );
+        }
+
+        /// The `index`th line written to the CLI.
+        fn line(&self, index: usize) -> Value {
+            serde_json::from_str(&self.written[index]).expect("JSON")
+        }
     }
 
     #[test]
@@ -302,7 +321,8 @@ mod tests {
 
     /// One native session end to end: Core starts it, the backend opens the
     /// CLI's control channel, a prompt becomes a user line, the CLI's
-    /// answer becomes events, and a permission round-trips.
+    /// answer becomes events, a permission round-trips, and the effort the
+    /// user picks is sent and read back.
     #[test]
     fn a_native_session_translates_both_ways() {
         let mut core = Core::start();
@@ -368,6 +388,44 @@ mod tests {
             "completed"
         );
         assert_eq!(core.event("usage").expect("usage")["tokens"]["output"], 4);
+
+        // initialize's answer lists the models; get_settings the ones in force.
+        core.output(&[json!({ "type": "control_response", "response": {
+            "subtype": "success", "request_id": "lithe-1", "response": {
+                "current_permission_mode": "default",
+                "models": [{ "value": "default", "displayName": "Default",
+                    "resolvedModel": "claude-opus-5-5", "supportsEffort": true,
+                    "supportedEffortLevels": ["low", "medium", "high"] }] } } })]);
+        core.until(|_, core| core.written.len() >= 4);
+        let read = core.line(3);
+        assert_eq!(read["request"]["subtype"], "get_settings");
+        core.output(&[json!({ "type": "control_response", "response": {
+            "subtype": "success", "request_id": read["request_id"], "response": {
+                "applied": { "model": "claude-opus-5-5", "effort": "medium" } } } })]);
+        core.until(|_, core| {
+            core.last_event("configOptions")
+                .is_some_and(|event| event["configOptions"][1]["currentValue"] == "medium")
+        });
+
+        core.notify(
+            "lithe/host/agents/didSetConfigOption",
+            json!({ "session": "agent-1", "option": "effort", "value": "high" }),
+        );
+        core.until(|_, core| core.written.len() >= 5);
+        let set = core.line(4);
+        assert_eq!(set["request"]["settings"]["effortLevel"], "high");
+        core.output(&[json!({ "type": "control_response", "response": {
+            "subtype": "success", "request_id": set["request_id"], "response": {} } })]);
+        core.until(|_, core| core.written.len() >= 6);
+        let read = core.line(5);
+        assert_eq!(read["request"]["subtype"], "get_settings");
+        core.output(&[json!({ "type": "control_response", "response": {
+            "subtype": "success", "request_id": read["request_id"], "response": {
+                "applied": { "model": "claude-opus-5-5", "effort": "high" } } } })]);
+        core.until(|_, core| {
+            core.last_event("configOptions")
+                .is_some_and(|event| event["configOptions"][1]["currentValue"] == "high")
+        });
 
         core.notify(
             "lithe/host/agents/didExit",
