@@ -23,8 +23,8 @@
 | `codex-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答和思考摘要、工具调用、计划、审批、用量、额度、取消、继续 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用 Codex CLI 0.172.0 在空的 `CODEX_HOME` 下跑通了握手和打开线程（插件 0.1.0）；还没有在 Lithe 里运行过 |
 | `codex-cli-install` | 找不到 `codex` 时从插件管理用 npm 安装，装好的 `codex` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
 | `codex-terminal` | 在 Lithe 终端里运行 `codex`、`codex update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
-| `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；还没有在 Lithe 里运行过 |
-| `codex-agent-hub` | 为 Agent Hub 提供资源、模型和供应商 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值（插件 0.1.0）；还没有和 Agent Hub 一起在 Lithe 里运行过 |
+| `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；Agent Hub 的宿主端到端测试装上插件 0.3.0 的包，用量、输出速度和额度和会话一致；原生窗口和 Windows 未验收 |
+| `codex-agent-hub` | 为 Agent Hub 提供资源、模型和供应商 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值（插件 0.1.0）；Agent Hub 的宿主端到端测试装了本插件但只检查用量和额度，资源页和模型与供应商页还没有在 Lithe 里运行过 |
 
 ## codex-native-session
 
@@ -55,7 +55,7 @@
   按后端的顺序发 `initialize`、`initialized`、`thread/start`：都得到结果，线程 ID 和模型都在，进程正常退出。只记录了字段名，没有记录内容。
 
 **依赖的宿主能力**：Agent 能力（API-45）的原生会话（`agents` 0、`agents.native`），
-在 [1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)（固定 Core [Lithe-core-rust#216](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/216)）里，还没有桌面端版本包含。
+在 [1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)（固定的 Core 包含 [Lithe-core-rust#216](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/216) 和 [#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217)）里，还没有桌面端版本包含。
 
 **最近验证**：2026-11-28，macOS（Apple Silicon），插件 0.1.0。`cargo test --locked` 通过，`cargo clippy --all-targets -- -D warnings` 无警告，
 `node scripts/package.mjs --platforms darwin` 和 `scripts/package/*.test.mjs` 通过，Lithe Store 的 `checkManifest` 通过。
@@ -150,7 +150,7 @@ Agent 工具窗口找不到 `codex` 时提示并打开插件管理里的本插�
 
 **依赖的宿主能力**：Agent 能力（API-45）的会话记录（`sessionSources`、`agents.sessions.read`），同上。
 
-**最近验证**：同 `codex-native-session`，另加上面的真实会话同步。
+**最近验证**：同 `codex-native-session`，另加上面的真实会话同步。宿主端到端测试：Agent Hub 仓库的 `node scripts/e2e-host.mjs` 按它的 `lithe-host.json` 取桌面端 f26ae47c3（[1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，Core b801e8f），把 Agent Hub 0.1.0、Claude Code 0.2.0、Codex 0.3.0 的 macOS 包装进 Lithe 的无头窗口和真实 Core，在隔离的 `CODEX_HOME` 里写一份会话，由本插件的 `codex.sessions.scan` 解析；Agent Hub 用量页上 `gpt-5.5` 的调用、Token 和缓存命中率，输出速度 240.0 t/s（一轮只调用一次模型，带时长和首个令牌时间），额度页 Codex 的 5 小时窗口已用 42%、套餐和重置时间，都与会话里的数字一致，结束时插件包逐字节不变。这是无头窗口里的自动化测试，不算验收。
 
 **验证方法**（macOS 和 Windows 各一遍）：
 
@@ -180,7 +180,7 @@ Agent 工具窗口找不到 `codex` 时提示并打开插件管理里的本插�
 
 **依赖的宿主能力**：跨插件调用（`pluginFunctions` 0）和工作区服务，在 #2492 里；调用方是 Agent Hub 插件。
 
-**最近验证**：同 `codex-native-session`。还没有和 Agent Hub 一起在 Lithe 里运行过。
+**最近验证**：同 `codex-native-session`。`codex-session-records` 里的宿主端到端测试装了本插件，但只检查用量和额度；资源页和模型与供应商页还没有在 Lithe 里运行过。
 
 **验证方法**（macOS 和 Windows 各一遍）：
 
