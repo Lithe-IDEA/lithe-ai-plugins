@@ -1,0 +1,260 @@
+{
+  "schemaVersion": 0,
+  "id": "io.github.lithe-idea.codex",
+  "displayName": "Codex",
+  "version": "0.5.0",
+  "pluginAPIVersion": 0,
+  "requires": {
+    "agents": 0,
+    "backend": 0,
+    "commandInstallers": 0,
+    "pluginFunctions": 0,
+    "toolDefinitions": 0
+  },
+  "requiresTools": [
+    "io.github.lithe-idea.codex:codex",
+    "io.github.lithe-idea.codex:npm"
+  ],
+  "vendor": {
+    "id": "io.github.lithe-idea",
+    "displayName": "Lithe Community",
+    "signatureRequirement": "none"
+  },
+  "repository": "https://github.com/Lithe-IDEA/lithe-plugin-codex",
+  "permissions": [
+    "agents.native",
+    "agents.run",
+    "agents.sessions.read",
+    "backend.launch",
+    "commands.install",
+    "workspace.metadata"
+  ],
+  "activationEvents": [
+    "onAgent:codex"
+  ],
+  "agents": [
+    {
+      "id": "codex",
+      "displayName": "Codex",
+      "tool": "io.github.lithe-idea.codex:codex",
+      "native": {
+        "function": "codex.launch"
+      },
+      "terminal": {
+        "arguments": []
+      },
+      "update": {
+        "arguments": [
+          "update"
+        ]
+      },
+      "sessionSources": [
+        {
+          "id": "sessions",
+          "roots": [
+            "${env:CODEX_HOME}/sessions",
+            "${userHome}/.codex/sessions"
+          ],
+          "include": [
+            "**/*.jsonl"
+          ],
+          "format": "jsonLines",
+          "scan": "codex.sessions.scan",
+          "read": "codex.sessions.read"
+        },
+        {
+          "id": "archived",
+          "roots": [
+            "${env:CODEX_HOME}/archived_sessions",
+            "${userHome}/.codex/archived_sessions"
+          ],
+          "include": [
+            "**/*.jsonl"
+          ],
+          "format": "jsonLines",
+          "scan": "codex.sessions.scan",
+          "read": "codex.sessions.read"
+        }
+      ]
+    }
+  ],
+  "pluginFunctions": {
+    "exports": [
+      {
+        "id": "agentHub.describe",
+        "version": 1,
+        "context": "workspace"
+      },
+      {
+        "id": "agentHub.providers",
+        "version": 1,
+        "context": "workspace"
+      },
+      {
+        "id": "agentHub.resources",
+        "version": 1,
+        "context": "workspace"
+      }
+    ]
+  },
+  "toolDefinitions": [
+    {
+      "id": "io.github.lithe-idea.codex:codex",
+      "displayName": "Codex",
+      "executableLayouts": [
+        {
+          "path": "bin/codex",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
+          "path": "lib/node_modules/@openai/codex/bin/codex.js",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
+          "path": "bin/codex.exe",
+          "platforms": [
+            "windows"
+          ]
+        }
+      ],
+      "executables": [
+        {
+          "id": "shell",
+          "kind": "command",
+          "command": "codex"
+        },
+        {
+          "id": "detected",
+          "kind": "toolchain",
+          "scope": "installed"
+        }
+      ],
+      "version": {
+        "arguments": [
+          "--version"
+        ],
+        "pattern": "codex-cli (\\d+(?:\\.\\d+)*)"
+      },
+      "discovery": [
+        {
+          "root": {
+            "kind": "absolute",
+            "path": "/opt"
+          },
+          "pattern": "homebrew",
+          "platforms": [
+            "macos"
+          ]
+        },
+        {
+          "root": {
+            "kind": "absolute",
+            "path": "/usr"
+          },
+          "pattern": "local",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        }
+      ],
+      "commands": [
+        "codex"
+      ],
+      "launch": [
+        "${executable}",
+        "${arguments}"
+      ]
+    },
+    {
+      "id": "io.github.lithe-idea.codex:npm",
+      "displayName": "npm",
+      "executableLayouts": [
+        {
+          "path": "lib/node_modules/npm/bin/npm-cli.js",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
+          "path": "bin/npm",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        }
+      ],
+      "executables": [
+        {
+          "id": "shell",
+          "kind": "command",
+          "command": "npm"
+        }
+      ],
+      "version": {
+        "arguments": [
+          "--version"
+        ],
+        "pattern": "(\\d+(?:\\.\\d+)*)"
+      },
+      "commands": [
+        "npm"
+      ],
+      "launch": [
+        "${executable}",
+        "${arguments}"
+      ]
+    }
+  ],
+  "commandInstallers": [
+    {
+      "id": "codex",
+      "commands": [
+        "codex"
+      ],
+      "tool": "io.github.lithe-idea.codex:npm",
+      "arguments": [
+        "install",
+        "--global",
+        "@openai/codex"
+      ],
+      "mayUseNetwork": true,
+      "targets": {
+        "managed": {
+          "arguments": [
+            "install",
+            "--global",
+            "--prefix",
+            "${installDirectory}",
+            "@openai/codex"
+          ],
+          "commandDirectory": "bin"
+        },
+        "toolDefault": {
+          "directory": [
+            {
+              "arguments": [
+                "prefix",
+                "--global"
+              ],
+              "append": "bin"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "backend": {
+    "launch": {
+      "kind": "packaged",
+      "path": "bin/backend"
+    }
+  }
+}

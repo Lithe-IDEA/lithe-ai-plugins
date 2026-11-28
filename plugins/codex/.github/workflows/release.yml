@@ -1,0 +1,108 @@
+name: Release
+
+# Push a tag v<version> matching plugin.json to publish a GitHub Release.
+# Lithe Store's tracker picks up stable releases and opens index pull requests.
+# Tags listed in PRERELEASE_TAGS below are published as pre-releases, which the
+# tracker skips; they need a manually submitted Store entry. Keep the plain
+# v<version> tag. docs/releases/<tag>.md, when present, lists the changes.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  # The backend for each archive, built as CI builds it.
+  backend:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin
+            os: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+          - platform: windows-x64
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
+          - platform: windows-arm64
+            os: windows-latest
+            targets: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the Rust targets
+        shell: bash
+        run: rustup target add ${{ matrix.targets }}
+      - name: Build the backend
+        run: node scripts/build-backend.mjs ${{ matrix.platform }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-${{ matrix.platform }}
+          path: .artifacts/backend-${{ matrix.platform }}
+          if-no-files-found: error
+
+  release:
+    needs: backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: backend-*
+          path: .artifacts
+      - name: Build archives
+        run: |
+          set -o pipefail
+          node scripts/package.mjs --expect-tag "$GITHUB_REF_NAME" | tee "$RUNNER_TEMP/checksums.txt"
+      - name: Verify release archives
+        run: node --test --test-timeout=60000 scripts/package/*.test.mjs
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # v0.1.0 contributes an agent (API-45, Lithe-core-rust#216,
+          # 1lck/Lithe-IDEA#2492), which no desktop release has yet; older hosts
+          # reject the agents permissions, so it is published as a pre-release.
+          # v0.2.0 adds an installer of the agent's CLI, which needs the Core of
+          # Lithe-core-rust#217 as well. v0.4.0 reports the session settings
+          # (model and reasoning effort), which need Lithe-core-rust#220;
+          # v0.5.0 adds the permissions profile and approvals reviewer to them.
+          PRERELEASE_TAGS: v0.1.0 v0.2.0 v0.3.0 v0.4.0 v0.5.0
+        run: |
+          prerelease=false
+          for tag in $PRERELEASE_TAGS; do
+            if [[ "$tag" == "$GITHUB_REF_NAME" ]]; then prerelease=true; fi
+          done
+          {
+            echo "兼容性：按插件契约 v0（schemaVersion 0、pluginAPIVersion 0）编写，需要新版 Lithe 桌面端（desktop-v* 预发布）。旧版 macOS Lithe 无法安装。"
+            echo
+            if [[ -s "docs/releases/$GITHUB_REF_NAME.md" ]]; then
+              cat "docs/releases/$GITHUB_REF_NAME.md"
+              echo
+            fi
+            if [[ "$prerelease" == true ]]; then
+              echo "安装：预发布版本，Lithe Store 自动追踪会跳过，暂不收录 Store。下载下面的 ZIP，在 设置 → 插件 中点击页面标题栏右侧的 从文件安装…，选中 ZIP 后核对 SHA-256 并确认。"
+            else
+              echo "安装：Lithe Store（https://github.com/Lithe-IDEA/Lithe-store）中的 Codex 条目合并后，可在 设置 → 插件 → 插件市场 中搜索 Codex 并安装。"
+            fi
+            echo
+            echo "SHA-256："
+            echo '```'
+            sed 's#^dist/##' "$RUNNER_TEMP/checksums.txt"
+            echo '```'
+          } > "$RUNNER_TEMP/notes.md"
+          release_flags=()
+          if [[ "$prerelease" == true ]]; then
+            release_flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/*.zip --title "Codex $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" "${release_flags[@]}"
