@@ -1032,14 +1032,18 @@ mod tests {
 
     #[test]
     fn reads_only_local_folders_and_counts_broken_files() {
+        // Absolute on the platform the test runs on: `/w/app` has no drive
+        // letter and is not absolute on Windows.
+        let app = std::env::temp_dir().join("w").join("app");
         let answer = json!({ "folders": [
-            { "rootID": "a", "name": "app", "path": "/w/app" },
+            { "rootID": "a", "name": "app", "path": app.to_str().expect("UTF-8 temp dir") },
             { "rootID": "b", "name": "remote" },
             { "rootID": "c", "name": "rel", "path": "w/rel" }
         ] });
         let found = folders(&answer);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].index, 0);
+        assert_eq!(found[0].path, app);
 
         let scratch = Scratch::new();
         scratch.write("home/.claude/settings.json", "{ not json");
