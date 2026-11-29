@@ -49,10 +49,19 @@ node --test --test-timeout=60000 scripts/package/*.test.mjs  # 核对 dist/ 里�
 再打包、核对包内容，并按 Lithe Store 的规则检查清单。`codex.yml`、`claude-code.yml` 只在对应插件目录
 或工作流本身改动时调用它。新增插件时照现有目录的结构放进 `plugins/<目录>/`，再照这两个文件加一个调用工作流。
 
+[`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送发版标签时运行：按标签找到插件，
+用 `plugin.yml` 测试、构建和打包，核对标签和 `plugin.json` 的版本一致，再把各平台 ZIP 和 SHA-256 发布成 GitHub Release。
+新增插件时在它的 `on.push.tags` 和 `resolve` 里各加一项。
+
 ## 版本
 
 版本写在每个插件的 `plugin.json` 和 `backend/Cargo.toml`，两处必须一致（`scripts/package.mjs` 会检查）。
-修复升修订号，加功能升次版本号。仓库里没有发版工作流，发布由维护者处理。
+修复升修订号，加功能升次版本号。
+
+发版标签是 `<目录>-v<版本>`，例如 `codex-v0.0.1`、`claude-code-v0.0.1`。一个仓库发布多个插件，
+Lithe Store 和 Lithe 靠这个前缀分辨每个插件自己的 Release，所以同一个插件的标签必须一直用同一个前缀。
+`plugins/<目录>/docs/releases/v<版本>.md` 写这一版的改动，发版时放进 Release 说明。
+`release.yml` 里 `PRERELEASE_TAGS` 列出的标签发成预发布，Lithe Store 的自动追踪会跳过它们。
 
 ## 许可
 

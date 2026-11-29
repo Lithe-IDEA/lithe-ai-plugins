@@ -1,0 +1,108 @@
+name: Release
+
+# Push <plugin>-v<version> to publish a GitHub Release of that plugin, for
+# example codex-v0.0.1 or claude-code-v0.0.1; the version must match the
+# plugin's plugin.json. The prefix is how Lithe Store and Lithe tell one
+# plugin's releases from the other plugins of this repository, so every tag of
+# a plugin keeps it. Lithe Store's tracker picks up stable releases; tags listed
+# in PRERELEASE_TAGS below are published as pre-releases, which it skips.
+# plugins/<directory>/docs/releases/v<version>.md, when present, lists the
+# changes.
+on:
+  push:
+    tags: ["codex-v*", "claude-code-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  # The plugin the tag names.
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      directory: ${{ steps.plugin.outputs.directory }}
+      package: ${{ steps.plugin.outputs.package }}
+      name: ${{ steps.plugin.outputs.name }}
+      version: ${{ steps.plugin.outputs.version }}
+    steps:
+      - id: plugin
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          case "$TAG" in
+            codex-v*) directory=codex package=io.github.lithe-idea.codex name=Codex ;;
+            claude-code-v*) directory=claude-code package=io.github.lithe-idea.claude-code name="Claude Code" ;;
+            *) echo "::error::$TAG names no plugin of this repository"; exit 1 ;;
+          esac
+          {
+            echo "directory=$directory"
+            echo "package=$package"
+            echo "name=$name"
+            echo "version=${TAG#"$directory"-v}"
+          } >> "$GITHUB_OUTPUT"
+
+  # Tested, built and packaged as CI does, with the tag checked against plugin.json.
+  build:
+    needs: resolve
+    uses: ./.github/workflows/plugin.yml
+    with:
+      directory: ${{ needs.resolve.outputs.directory }}
+      package: ${{ needs.resolve.outputs.package }}
+      tag: ${{ github.ref_name }}
+
+  publish:
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          DIRECTORY: ${{ needs.resolve.outputs.directory }}
+          NAME: ${{ needs.resolve.outputs.name }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          # The first releases contribute agents with a configuration declaration
+          # (agents[].configuration, Lithe-core-rust#223), which only a desktop
+          # from desktop-v0.8.21 on accepts. They are pre-releases until that
+          # desktop release is out; drop a tag from this list before pushing it
+          # once it is.
+          PRERELEASE_TAGS: codex-v0.0.1 claude-code-v0.0.1
+        run: |
+          prerelease=false
+          for tag in $PRERELEASE_TAGS; do
+            if [[ "$tag" == "$TAG" ]]; then prerelease=true; fi
+          done
+          notes="plugins/$DIRECTORY/docs/releases/v$VERSION.md"
+          {
+            echo "兼容性：按插件契约 v0（schemaVersion 0、pluginAPIVersion 0）编写，需要 Lithe 桌面端 desktop-v0.8.21 或更新版本；更早的桌面端会拒绝这个插件的清单。"
+            echo
+            if [[ -s "$notes" ]]; then
+              cat "$notes"
+              echo
+            fi
+            if [[ "$prerelease" == true ]]; then
+              echo "安装：预发布版本，Lithe Store 自动追踪会跳过，暂不收录 Store。下载下面对应系统的 ZIP，在 设置 → 插件 中点击页面标题栏右侧的 从文件安装…，选中 ZIP 后核对 SHA-256 并确认。"
+            else
+              echo "安装：Lithe Store（https://github.com/Lithe-IDEA/Lithe-store）中的 $NAME 条目合并后，可在 设置 → 插件 → 插件市场 中搜索 $NAME 并安装。"
+            fi
+            echo
+            echo "SHA-256："
+            echo '```'
+            sed 's#^dist/##' "$RUNNER_TEMP/release/checksums.txt"
+            echo '```'
+          } > "$RUNNER_TEMP/notes.md"
+          release_flags=()
+          if [[ "$prerelease" == true ]]; then
+            release_flags+=(--prerelease)
+          fi
+          gh release create "$TAG" "$RUNNER_TEMP"/release/*.zip --verify-tag --title "$NAME $VERSION" --notes-file "$RUNNER_TEMP/notes.md" "${release_flags[@]}"

@@ -1,7 +1,9 @@
 name: Plugin
 
 # Tests, builds and packages one plugin under plugins/. Each plugin has its own
-# caller workflow that runs this only when that plugin's directory changes.
+# caller workflow that runs this only when that plugin's directory changes;
+# release.yml runs it for a release tag, and then it also uploads the archives
+# and their SHA-256 as the release artifact.
 on:
   workflow_call:
     inputs:
@@ -13,6 +15,11 @@ on:
         description: The package directory inside it, equal to the plugin ID
         required: true
         type: string
+      tag:
+        description: The release tag, for example codex-v0.0.1, which plugin.json must match
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -77,7 +84,16 @@ jobs:
           pattern: backend-*
           path: plugins/${{ inputs.directory }}/.artifacts
       - name: Check manifest and build the archives
-        run: node scripts/package.mjs
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -o pipefail
+          if [[ -n "$TAG" ]]; then
+            mkdir -p "$RUNNER_TEMP/release"
+            node scripts/package.mjs --expect-tag "$TAG" | tee "$RUNNER_TEMP/release/checksums.txt"
+          else
+            node scripts/package.mjs
+          fi
       - name: Verify the archives
         run: node --test --test-timeout=60000 scripts/package/*.test.mjs
       - name: Validate against Lithe Store rules
@@ -98,3 +114,12 @@ jobs:
             }
             process.exit(failed ? 1 : 0);
           "
+      - name: Stage the release archives
+        if: inputs.tag != ''
+        run: cp dist/*.zip "$RUNNER_TEMP/release/"
+      - uses: actions/upload-artifact@v4
+        if: inputs.tag != ''
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
