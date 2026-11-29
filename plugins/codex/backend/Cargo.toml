@@ -2,7 +2,7 @@
 name = "codex-backend"
 description = "The Codex plugin's backend: translates the CLI's app-server sessions for Lithe, parses its session files, and reads and edits its configuration for Lithe's agent library."
 # Kept equal to the plugin's version; scripts/package.mjs refuses a mismatch.
-version = "0.7.0"
+version = "0.0.1"
 edition = "2021"
 license = "MIT"
 rust-version = "1.87"

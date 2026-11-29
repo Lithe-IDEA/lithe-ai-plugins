@@ -12,15 +12,16 @@
 > library. Servers show their command, arguments and URL; environment variables and headers show their names only,
 > never their values, and no credential file is read.
 
-> **兼容性**：按插件契约 v0（`schemaVersion: 0`、`pluginAPIVersion: 0`）编写。需要支持 Agent 能力（API-45）的桌面端：
-> [1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，固定了
-> [Lithe-core-rust#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217) 的 Core（在 #216 之后，命令安装也服务 Agent 的命令行工具），
-> 还没有桌面端版本包含它。较早的桌面端不认识 `agents` 能力和 `agents.*` 权限，会拒绝安装；只有 #216 的 Core 会拒绝只为 Agent 的命令行工具声明的安装方式。
-> 0.3.0 上报会话设置（模型、推理强度和权限模式），需要 [Lithe-core-rust#220](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/220) 的 Core；较早的 Core 拒收这个事件，插件照常对话，只是不能在 Lithe 里切换。
-> 0.4.0 在权限模式里加上“自动”和“不询问”，要求同样的 Core。
-> 0.5.0 的提示可以带文件、文件夹和图片，不限大小。图片（PNG、JPEG、GIF、WebP）读出后以 base64 图片块放在正文前面交给 Claude Code，超出 Messages API 的限制（每张 base64 后 5 MB、边长 8000 像素，一次超过 20 张时边长 2000 像素）时先缩小到长边 1568 像素再发，不拒绝；文件和文件夹以 `[@名称](file:///…)` 写进正文，由 Claude Code 自己去读。需要 [Lithe-core-rust#224](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/224) 的 Core；较早的 Core 不认识清单里的 `native.imageTypes`，会拒绝安装。
-> 0.6.0 声明 Agent 资源库用的 `configuration` 和 `agents.configuration` 权限，带上 Claude Code 的图标，不再导出给 Agent Hub 的函数，也不再要 `workspace.metadata` 权限（Agent Hub 已退役，资源库和用量改由 Lithe 自己显示）。
-> 需要 [Lithe-core-rust#223](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/223) 的 Core（后端按 Core main b881135 编译，含 #223 和 #224）；较早的 Core 不认识 `configuration`，会拒绝安装。
+> **兼容性**：按插件契约 v0（`schemaVersion: 0`、`pluginAPIVersion: 0`）编写。第一个发布版本是 0.0.1，需要 Lithe 桌面端 0.8.21 或更新版本：
+> 它固定的 Core main `b881135` 支持 Agent 能力（API-45，`agents` 0），包含插件用到的
+> [Lithe-core-rust#216](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/216)（`agents` 0）、
+> [#217](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/217)（命令安装也服务 Agent 的命令行工具）、
+> [#220](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/220)（会话设置）、
+> [#223](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/223)（Agent 资源库的 `configuration`）和
+> [#224](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/224)（提示附件的 `native.imageTypes`）。
+> 较早的桌面端不认识 `agents` 能力、`agents.*` 权限和这些清单字段，会拒绝安装。
+> 0.0.1 在 Lithe 里切换模型、推理强度和权限模式（含“自动”和“不询问”）；提示可以带文件、文件夹和图片，不限大小，图片（PNG、JPEG、GIF、WebP）读出后以 base64 图片块放在正文前面交给 Claude Code，超出 Messages API 的限制（每张 base64 后 5 MB、边长 8000 像素，一次超过 20 张时边长 2000 像素）时先缩小到长边 1568 像素再发，不拒绝，文件和文件夹以 `[@名称](file:///…)` 写进正文，由 Claude Code 自己去读；
+> 声明 Agent 资源库用的 `configuration` 和 `agents.configuration` 权限，资源库和用量由 Lithe 自己显示；带上 Claude Code 的图标。
 > 按 Claude Code 2.1.332 的真实输出核对过。
 
 ## 功能
