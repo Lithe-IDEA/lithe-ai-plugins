@@ -71,12 +71,13 @@ jobs:
           DIRECTORY: ${{ needs.resolve.outputs.directory }}
           NAME: ${{ needs.resolve.outputs.name }}
           VERSION: ${{ needs.resolve.outputs.version }}
-          # The first releases contribute agents with a configuration declaration
-          # (agents[].configuration, Lithe-core-rust#223), which only a desktop
-          # from desktop-v0.8.21 on accepts. They are pre-releases until that
-          # desktop release is out; drop a tag from this list before pushing it
-          # once it is.
-          PRERELEASE_TAGS: codex-v0.0.1 claude-code-v0.0.1
+          # List a tag here before pushing it to publish it as a pre-release, for
+          # a version that needs host changes no desktop release has yet. The
+          # first releases, codex-v0.0.1 and claude-code-v0.0.1, contribute agents
+          # with a configuration declaration (agents[].configuration,
+          # Lithe-core-rust#223); they were pre-releases until desktop-v0.8.21
+          # shipped it and are stable since.
+          PRERELEASE_TAGS: ""
         run: |
           prerelease=false
           for tag in $PRERELEASE_TAGS; do
