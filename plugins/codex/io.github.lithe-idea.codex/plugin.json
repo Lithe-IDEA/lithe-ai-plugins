@@ -2,13 +2,12 @@
   "schemaVersion": 0,
   "id": "io.github.lithe-idea.codex",
   "displayName": "Codex",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "pluginAPIVersion": 0,
   "requires": {
     "agents": 0,
     "backend": 0,
     "commandInstallers": 0,
-    "pluginFunctions": 0,
     "toolDefinitions": 0
   },
   "requiresTools": [
@@ -22,12 +21,12 @@
   },
   "repository": "https://github.com/Lithe-IDEA/lithe-ai-plugins",
   "permissions": [
+    "agents.configuration",
     "agents.native",
     "agents.run",
     "agents.sessions.read",
     "backend.launch",
-    "commands.install",
-    "workspace.metadata"
+    "commands.install"
   ],
   "activationEvents": [
     "onAgent:codex"
@@ -36,6 +35,11 @@
     {
       "id": "codex",
       "displayName": "Codex",
+      "icon": {
+        "path": "icons/codex.svg",
+        "darkPath": "icons/codex-dark.svg",
+        "mode": "original"
+      },
       "tool": "io.github.lithe-idea.codex:codex",
       "native": {
         "function": "codex.launch",
@@ -81,28 +85,40 @@
           "scan": "codex.sessions.scan",
           "read": "codex.sessions.read"
         }
-      ]
+      ],
+      "configuration": {
+        "instructions": {
+          "roots": [
+            "${env:CODEX_HOME}/AGENTS.md",
+            "${userHome}/.codex/AGENTS.md"
+          ]
+        },
+        "skills": {
+          "roots": [
+            "${userHome}/.agents/skills"
+          ]
+        },
+        "files": [
+          {
+            "id": "config",
+            "roots": [
+              "${env:CODEX_HOME}/config.toml",
+              "${userHome}/.codex/config.toml"
+            ]
+          },
+          {
+            "id": "hooks",
+            "roots": [
+              "${env:CODEX_HOME}/hooks.json",
+              "${userHome}/.codex/hooks.json"
+            ]
+          }
+        ],
+        "read": "codex.configuration.read",
+        "edit": "codex.configuration.edit"
+      }
     }
   ],
-  "pluginFunctions": {
-    "exports": [
-      {
-        "id": "agentHub.describe",
-        "version": 1,
-        "context": "workspace"
-      },
-      {
-        "id": "agentHub.providers",
-        "version": 1,
-        "context": "workspace"
-      },
-      {
-        "id": "agentHub.resources",
-        "version": 1,
-        "context": "workspace"
-      }
-    ]
-  },
   "toolDefinitions": [
     {
       "id": "io.github.lithe-idea.codex:codex",

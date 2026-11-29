@@ -2,15 +2,15 @@
 
 让 [Lithe](https://github.com/1lck/Lithe-IDEA) 的 Agent 工具窗口直接使用 Codex：在 Lithe 里对话、批准命令和改动、查看计划和用量；
 在终端里打开 Codex；把本机的 Codex 会话记录交给 Lithe 统计用量、列出历史和全文搜索；
-再把 Codex 的指令、MCP 服务器、技能、子代理、自定义提示词、Hooks、规则和当前模型、供应商告诉 [Agent Hub](../hub)。
+让 Lithe 的 Agent 资源库读到 Codex 配置的 MCP 服务器、Hooks 和 Codex 自己装的技能，并在用户要求时把资源库里的 MCP 服务器和 Hook 写进 Codex 的配置。
 按插件契约 v0 编写，由一份 `plugin.json` 和一个 Rust 编写的小后端组成。插件不带 Codex 本身，用的是用户自己安装的 `codex`。
 
 > English: runs the Codex CLI you installed inside Lithe's Agent tool window over its app-server protocol —
 > streamed replies and reasoning summaries, commands and file changes with diffs, the plan, approvals answered in
 > Lithe, per-turn usage and rate-limit windows — and in Lithe's terminal. It parses Codex's session files for Lithe's
-> usage statistics, history and search, and tells Agent Hub which instructions, MCP servers, skills, subagents,
-> prompts, hooks, rules, model and provider Codex is configured with. Names and places only: no credentials,
-> environment values or file contents.
+> usage statistics, history and search, and reads and edits the MCP servers and hooks in Codex's own configuration
+> files for Lithe's agent library. Servers show their command, arguments and URL; environment variables and headers
+> show their names only, never their values, and no credential file is read.
 
 > **兼容性**：按插件契约 v0（`schemaVersion: 0`、`pluginAPIVersion: 0`）编写。需要支持 Agent 能力（API-45）的桌面端：
 > [1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，固定了
@@ -18,7 +18,9 @@
 > 还没有桌面端版本包含它。较早的桌面端不认识 `agents` 能力和 `agents.*` 权限，会拒绝安装；只有 #216 的 Core 会拒绝只为 Agent 的命令行工具声明的安装方式。
 > 0.4.0 上报会话设置（模型和推理强度），0.5.0 再加上权限档案和审批人，都需要 [Lithe-core-rust#220](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/220) 的 Core；较早的 Core 拒收这个事件，插件照常对话，只是不能在 Lithe 里切换。
 > 0.6.0 的提示可以带文件、文件夹和图片，不限大小。图片（PNG、JPEG、GIF、WebP）按路径交给 Codex（`localImage`），由 Codex 自己读；文件和文件夹以 `[@名称](file:///…)` 写进正文，由 Codex 用自己的工具去读。需要 [Lithe-core-rust#224](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/224) 的 Core；较早的 Core 不认识清单里的 `native.imageTypes`，会拒绝安装。
-> 按 Codex CLI 0.172.0 的真实输出核对过。
+> 0.7.0 声明 Agent 资源库用的 `configuration` 和 `agents.configuration` 权限，带上 Codex 的图标，不再导出给 Agent Hub 的函数（Agent Hub 已退役，资源库和用量改由 Lithe 自己显示）。
+> 需要 [Lithe-core-rust#223](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/223) 的 Core（后端按 Core main b881135 编译，含 #223 和 #224）；较早的 Core 不认识 `configuration`，会拒绝安装。
+> 按 Codex CLI 0.172.0 的真实输出和源码核对过。
 
 ## 功能
 
@@ -28,12 +30,11 @@
 | 模型和推理强度 | 会话开始时用 `model/list` 列出 Codex 提供的模型（不含隐藏的）和每个模型支持的推理强度，交给 Lithe 的模型菜单和推理强度滑块；用户选的模型和强度随下一次 `turn/start` 发给 Codex，之后的轮次都用它。换成不支持当前强度的模型时，改用这个模型的默认强度 |
 | 权限档案和审批人 | 权限档案就是 Codex 用 `permissionProfile/list` 列出的那些：内置的只读、默认（工作区）和用户在配置里定义的，插件不另维护一份名单；内置档案的名称和说明用 Codex 自己 `/permissions` 菜单的叫法（Read Only、Default、Full Access），用户定义的档案显示它的 ID 和说明。当前档案来自线程的 `activePermissionProfile`，没有档案对应时显示“Custom permissions”。审批人是 `approvalsReviewer` 的取值：你自己，或 Codex 的自动审核（Auto-review）。选好的档案和审批人随下一次 `turn/start` 的 `permissions`、`approvalsReviewer` 发出。完全访问（Full Access）和用户要求不允许的档案不提供，正在使用时照样显示，方便切走。按档案选权限属于 Codex 的实验接口，`initialize` 声明了 `experimentalApi`；Codex 列不出档案时不显示这一项 |
 | 权限 | Codex 要运行命令、改文件或要更多权限时在 Lithe 里询问：允许、本会话内都允许、拒绝。没有进行中的一轮或已有 16 个请求在等时，按拒绝回答，不让 CLI 一直等 |
-| 额度 | Codex 上报的账号额度窗口（主窗口和次窗口）的已用比例、窗口长度和重置时间，以及套餐类型，交给 Lithe 和 Agent Hub 显示 |
+| 额度 | Codex 上报的账号额度窗口（主窗口和次窗口）的已用比例、窗口长度和重置时间，以及套餐类型，交给 Lithe 显示 |
 | 终端 | 在 Lithe 的终端里直接运行 `codex`；“更新”运行 `codex update` |
 | 安装 CLI | 找不到 `codex` 时，Lithe 提示并打开插件管理，在 Codex 的 Agent 卡片上用 npm 安装 `@openai/codex`：装进 Lithe 为插件管理的目录，或装到 npm 的全局目录；运行前显示完整命令行、会联网和安装位置，用户确认后才运行 |
-| 会话记录 | 读 `~/.codex/sessions` 和 `~/.codex/archived_sessions` 下的 `**/*.jsonl`（设置了 `CODEX_HOME` 时读它下面的同名目录），给 Lithe 的用量统计、历史列表和全文搜索：每次模型调用的模型、输入、输出和缓存读取；会话标题（第一句提示词）、工作目录、CLI 版本、从哪个会话分叉；子代理线程的调用归到启动它的会话；只调用一次模型的轮次带上首个令牌时间和时长，给 Agent Hub 的输出速度排行 |
-| Agent Hub 资源 | 指令（`AGENTS.override.md`、`AGENTS.md` 和 `project_doc_fallback_filenames`）、MCP 服务器（按 `enabled` 标出停用）、技能（按 `skills.config` 标出停用）、子代理（`[agents.*]` 和 `agents/*.toml`）、自定义提示词（`/prompts:<名字>`）、Hooks（`hooks.json` 和 `notify`）、规则（`rules/*.rules`、审批和沙盒策略）、`shell_environment_policy.set` 的变量名 |
-| Agent Hub 模型与供应商 | 当前模型和它来自哪个配置文件或配置档（`profile`）；当前供应商、内置的 OpenAI 和 `model_providers` 里自定义的供应商，地址和存放密钥的环境变量名；配置档列表 |
+| 会话记录 | 读 `~/.codex/sessions` 和 `~/.codex/archived_sessions` 下的 `**/*.jsonl`（设置了 `CODEX_HOME` 时读它下面的同名目录），给 Lithe 的用量统计、历史列表和全文搜索：每次模型调用的模型、输入、输出和缓存读取；会话标题（第一句提示词）、工作目录、CLI 版本、从哪个会话分叉；子代理线程的调用归到启动它的会话；只调用一次模型的轮次带上首个令牌时间和时长，给 Lithe 的输出速度排行 |
+| 资源库 | Lithe 的 Agent 资源库（指令、技能、MCP 服务器、Hooks）读到 Codex 现在的配置：`config.toml` 的 MCP 服务器（`enabled = false` 的不列），`hooks.json` 和 `config.toml` 的 `[hooks]` 里的 Hook，Codex 自带的技能和旧技能目录里的技能（按 `skills.config` 去掉停用的），以及启用的 Codex 插件带来的 MCP 服务器、Hook 和技能（标出来自哪个插件，只显示，不修改）。用户在资源库里给 Codex 打开或关掉一个 MCP 服务器或 Hook 时，插件改 Codex 自己的配置文件，其余内容、注释和格式原样保留。指令写进 `AGENTS.md`、技能链接进 `~/.agents/skills` 由 Core 完成，不经后端 |
 
 只显示会话自己的线程：子代理在自己的线程里运行，它们的消息不进窗口，启动子代理的调用显示成一次工具调用。
 
@@ -42,14 +43,15 @@
 - **Lithe 的日志里没有对话。** 后端只记录下面的类别代码；不记提示词、回答、命令和输出、CLI 的输出、账号或邮箱。
   `initialize` 的回答带 Codex 的目录和 User-Agent，后端不记录也不转发。
 - **不读凭据。** 不打开 `auth.json`，不碰钥匙串。Codex 要求刷新 ChatGPT 登录令牌（`account/chatgptAuthTokens/refresh`）时按不支持拒绝。
-  供应商的 `experimental_bearer_token`、`http_headers`、`env_http_headers`、`query_params`，MCP 服务器的 `env`、请求头、参数和令牌，
-  以及 `shell_environment_policy.set` 的值都不输出，环境变量只显示名字。
-- **只给名称和位置。** Agent Hub 拿到的资源只有名称、说明（文件开头 frontmatter 里的 `description`）和位置，不含文件内容；
-  用户目录显示成 `~`，不写出用户名。`projects` 里的受信任目录只用来判断项目配置是否生效，不输出。供应商地址只保留 `http`、`https`，
-  去掉用户名、密码、查询参数和片段。
-- **只读当前项目。** 资源和供应商只读 Codex 的目录（`$CODEX_HOME` 或 `~/.codex`）、管理员的 `/etc/codex`、用户的 `~/.agents/skills`
-  和当前工作区上下文里的本地文件夹；调用方传来的参数不决定读哪个文件。项目的 `.codex/config.toml` 只在该文件夹受信任时参与模型和供应商的判断。
-- **不写任何文件。** 会话记录的读取进度由 Core 保存，后端不在磁盘上保存数据，插件目录在运行时保持只读。
+- **资源库只拿到名字，不拿到值。** MCP 服务器给出名称、传输方式、命令、参数和地址；`env`、`env_vars`、`bearer_token_env_var`、
+  `env_http_headers` 只给环境变量名，`http_headers`、`env_http_headers` 只给请求头名，有 `bearer_token` 时只记一个 `Authorization`；
+  令牌、请求头和环境变量的值都不输出。Hook 给出事件、匹配条件、命令和超时。技能给出名称和 `SKILL.md` 开头 frontmatter 里的 `description`，
+  不含其余内容。`projects` 里的受信任目录不输出。命令和参数只在本机的资源库里显示，不写进日志。
+- **只读声明的位置。** 资源库读取只打开 Core 传来的 `config.toml` 和 `hooks.json`（清单声明在 `$CODEX_HOME` 或 `~/.codex` 下），
+  以及 Codex 目录下的 `skills/.system`、旧的用户技能目录 `skills` 和 `plugins/cache` 里启用的插件；插件里的相对路径不能指到插件目录外面。
+  不读项目里的 `.codex/`，也不读管理员的 `/etc/codex`。
+- **只写 Core 给的副本。** 修改时后端只改 Core 放在暂存目录里的副本，不知道真实文件的路径；Core 重新读一遍副本、确认改动生效，
+  再在原文件没被别人改过时替换它。会话记录的读取进度也由 Core 保存。后端不在磁盘上保存别的数据，插件目录在运行时保持只读。
 
 ## 权限
 
@@ -58,12 +60,9 @@
 | `agents.native` | 在 Agent 工具窗口里运行原生会话（`codex.launch` 给出命令行，后端翻译 app-server 协议） |
 | `agents.run` | 在终端里运行 `codex` 和 `codex update` |
 | `agents.sessions.read` | 用户在 **设置 → AI → Agent** 里打开“读取会话文件”后，Core 读取会话文件，交给 `codex.sessions.scan` 和 `codex.sessions.read` 解析 |
+| `agents.configuration` | 用户允许后，Core 读写 Codex 的 `AGENTS.md`、把资源库的技能链接进 `~/.agents/skills`；后端经 `codex.configuration.read` 读 `config.toml` 和 `hooks.json`，经 `codex.configuration.edit` 改它们的暂存副本 |
 | `backend.launch` | 启动后端 |
 | `commands.install` | 用户在插件管理里确认后，用 npm 安装 `codex`（`commandInstallers`），不做别的 |
-| `workspace.metadata` | 列出打开的项目文件夹（`lithe/host/workspace/getFolders`），读取项目里的 Codex 配置 |
-
-`pluginFunctions.exports` 导出 `agentHub.describe`、`agentHub.resources`、`agentHub.providers`（版本 1，`workspace` 上下文），
-格式见 [Agent Hub 的说明](../hub/docs/agent-hub-functions.md)。
 
 ## 工作方式
 
@@ -96,19 +95,33 @@
   调用多次的轮次里夹着工具执行的时间，被中断（`turn_aborted`）的轮次没有完整计时，都不记。
   调用在之前的块里时，按同一个调用键再上报一次，带上计时，Core 用它替换先前的记录。
 - 会话记录里的供应商只在它是内置的 `openai`、`ollama`、`lmstudio` 时记下；自定义供应商的 ID 是用户自己起的，不记，这些调用不按价格表估算费用。
-- Agent Hub 的资源按 Codex 的规则汇总：配置按管理员的 `managed_config.toml`、项目的 `.codex/config.toml`、用户的 `config.toml`、
-  系统的 `/etc/codex/config.toml` 的顺序取值；当前模型和供应商另外先看 `profile` 选中的配置档。最多 2000 条资源、回答最多 200 KiB，超出的截断并标出。
+- 资源库读取（`codex.configuration.read`）按 Codex 0.172 的格式：`[mcp_servers]` 里有 `command` 的是 stdio 服务器，有 `url` 的是
+  HTTP 服务器（Codex 只支持这两种）；Hook 按 Codex 的 14 个事件读（`hookEvents`），只列 `type = "command"` 的处理器，
+  Windows 上取 `commandWindows`。`hooks.json` 顶层只能有 `description` 和 `hooks`，和 Codex 一样，多了别的键就当整个文件不能用、计一次读不了。
+  Codex 插件按 `[plugins."名字@市场"]` 找到 `plugins/cache/<市场>/<名字>/` 下生效的版本（有 `local` 用 `local`，否则取版本号最大的），
+  读它的清单、`.mcp.json`、`hooks/hooks.json` 和 `skills/`；`enabled = false` 的插件不读。Core 不接受的条目（名称过长、参数超过 64 个等）跳过并计数。
+- 资源库修改（`codex.configuration.edit`）每次改一项。MCP 服务器只写进 `config.toml`；新的服务器加在 `[mcp_servers]` 末尾，
+  同名的服务器就地改写，只留 `command`、`args` 或 `url`。新的 Hook 放进用户已经放 Hook 的文件：只有 `config.toml` 里有 Hook 时写进
+  `[hooks]`，否则写进 `hooks.json`；`config.toml` 里 `[features] hooks = false` 时 Hook 只显示，不修改。
+- Codex 按文件路径、事件、组序号和处理器序号记 Hook 的信任和开关（`config.toml` 的 `[hooks.state]`）。后端从不写这一节，
+  所以从 Lithe 加的 Hook 要在 Codex 的 `/hooks` 里信任后才运行；为了不让别的 Hook 的信任失效，新的 Hook 总是作为新的一组加在末尾，
+  删掉一个 Hook 后留下的空组只在它后面没有别的组时才去掉。在 Codex 里关掉的 Hook 资源库照样列出：`[hooks.state]` 的键带着真实路径，
+  后端读的可能是 Core 的副本，对不上这个键。
+- 删除只对目标文件里的条目有效：Hook 同时放在两个文件里时，另一个文件里的 Hook 只显示，删除时回答 `codex.configuration.notFound`。
+  Codex 插件带来的服务器、Hook 和技能都只显示。
+- 指令写进 Codex 目录下的 `AGENTS.md`。Codex 优先读同一目录的 `AGENTS.override.md`，有这个文件时 Lithe 写的指令不生效。
 
 ## 诊断日志
 
 后端经 `litheLogging` 发送诊断，Lithe 的日志窗口按插件显示。会话记录的解析不记成功日志；会话里的降级每个会话、每种代码只记一次，
-读不了配置文件的降级每次汇总记一次。诊断只带下表的类别代码和次数，不带路径、文件内容、变量名或对话信息。
+资源库读取的降级每次读取汇总记一次。诊断只带下表的类别代码和次数，不带路径、文件内容、名称、命令、变量名或对话信息。
 
 | 代码 | 含义 |
 | --- | --- |
 | `session.writeFailed` | 写给 CLI 的一行没有送达（CLI 已退出时除外） |
 | `session.eventRefused` | Core 拒收了一个会话事件 |
-| `hub.unreadableFiles` | 汇总资源或供应商时有配置文件读不了或不是合法 TOML、JSON，次数为这类文件的个数 |
+| `configuration.unreadableFiles` | 资源库读取时有 Codex 插件的文件读不了或不是合法 TOML、JSON，或 `hooks.json` 不能用，次数为这类文件的个数 |
+| `configuration.skippedItems` | 资源库读取时跳过了 Core 不接受或超出上限的条目，次数为条目个数 |
 
 会话里显示的提示带下面的代码，提示文字来自 Codex 或插件，不写进 Lithe 的日志：
 
@@ -127,6 +140,16 @@
 | `codex.launch.invalidResume`、`codex.session.invalidResume` | 要继续的线程 ID 不是 Codex 的格式 |
 | `codex.sessions.unknownSource` | 会话来源既不是 `sessions` 也不是 `archived` |
 | `codex.sessions.unknownMode` | 读取方式既不是 `titles` 也不是 `messages` |
+| `codex.configuration.unknownAgent` | 资源库请求的 Agent 不是 `codex` |
+| `codex.configuration.invalidParams` | 资源库请求的参数不是契约的格式 |
+| `codex.configuration.unknownFile` | 请求里的文件 ID 既不是 `config` 也不是 `hooks` |
+| `codex.configuration.wrongFile` | 要改的类别不能写进这个文件（MCP 服务器只能写进 `config`） |
+| `codex.configuration.unreadableFile` | `config.toml` 或 `hooks.json` 读不了或超过 16 MiB |
+| `codex.configuration.invalidFile` | `config.toml` 不是合法 TOML，或要改的 `hooks.json` 不是 JSON 对象、它的 `hooks` 或某个事件的值类型不对 |
+| `codex.configuration.unsupportedTransport` | 要加的 MCP 服务器是 Codex 不支持的 SSE |
+| `codex.configuration.unsupportedEvent` | 要加的 Hook 的事件 Codex 不运行 |
+| `codex.configuration.notFound` | 要删的 MCP 服务器或 Hook 不在这个文件里 |
+| `codex.configuration.writeFailed` | 写暂存副本失败 |
 
 ## 安装
 
@@ -150,10 +173,11 @@ node --test scripts/package/*.test.mjs         # 核对 dist/ 里的每个包
 
 后端测试包括：
 
-- `plugin.json` 交给 Core 安装时用的清单校验（`lithe-plugin-manifest`），并核对 Agent ID、工具、会话来源和函数名与代码一致；
+- `plugin.json` 交给 Core 安装时用的清单校验（`lithe-plugin-manifest`），并核对 Agent ID、工具、会话来源、资源库文件和函数名与代码一致；
 - 一次完整的原生会话：用进程内管道模拟 Core，开始会话、握手并打开线程、发送提示词、收到审批请求、在 Lithe 里允许、本轮结束；
 - 会话文件经 Core 自己的会话缓存（`lithe-agent-sessions`）读取：Core 对插件回答做的检查原样运行，任何一条记录被拒都算失败；
-- Agent Hub 的回答里没有密钥、请求头、令牌、受信任目录和文件内容。
+- 资源库读取：示例配置里放了令牌、请求头、环境变量值和受信任目录，回答里只有名字；停用的服务器、技能和插件不列，Codex 插件带来的条目标出来源；
+- 资源库修改：改 MCP 服务器和 Hook 后，`config.toml` 的注释、`[hooks.state]` 和其余内容不变，别的 Hook 的组序号不变，没有文件时新建；Core 不会发的请求被拒。
 
 Codex 改了会话文件或配置格式时，用本机的真实数据再跑一次（只输出计数，不输出路径、名称或内容）：
 
@@ -161,8 +185,12 @@ Codex 改了会话文件或配置格式时，用本机的真实数据再跑一�
 cd backend && CODEX_DIR=~/.codex cargo test real_ -- --ignored --nocapture
 ```
 
+`CODEX_DIR` 只给会话文件的测试用；配置的测试和 Codex 一样读 `CODEX_HOME`，没设时读 `~/.codex`。它另外核对：令牌和请求头的值不出现在回答里，
+环境变量的值没有被当成变量名，受信任目录只可能出现在命令、参数和地址里。
+
 输出 `dist/codex-<版本>-<平台>.zip` 和它们的 SHA-256。每个包带 `bin/backend`（Windows 是 `bin/backend.exe`）和列出后端所用 crate
-许可证的 `THIRD_PARTY_LICENSES.txt`；只在测试里用到的 crate 不列入。
+许可证的 `THIRD_PARTY_LICENSES.txt`；只在测试里用到的 crate 不列入。没带许可证文件的 Apache-2.0 crate（插件 SDK）
+附 `scripts/licenses/Apache-2.0.txt` 的全文。
 
 ## 功能矩阵
 
@@ -170,4 +198,7 @@ cd backend && CODEX_DIR=~/.codex cargo test real_ -- --ignored --nocapture
 
 ## 许可
 
-[Apache-2.0](LICENSE)。Codex 是 OpenAI 的产品，本插件与 OpenAI 无关，只调用用户自己安装的 CLI。
+[MIT](LICENSE)。Codex 是 OpenAI 的产品，本插件与 OpenAI 无关，只调用用户自己安装的 CLI。
+
+Codex 图标（`icons/codex.svg` 和深色主题用的 `icons/codex-dark.svg`）取自 [lobe-icons](https://github.com/lobehub/lobe-icons)
+（MIT，`@lobehub/icons-static-svg` 1.106.0），只把颜色写成属性，分黑白两版；许可证随包放在 `icons/LICENSE.txt`。

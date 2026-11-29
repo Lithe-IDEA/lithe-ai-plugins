@@ -23,8 +23,8 @@
 | `codex-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答和思考摘要、工具调用、计划、审批、用量、额度、取消、继续、切换模型、推理强度、权限档案和审批人，提示带文件、文件夹和图片 | implemented / pending | implemented / pending | 2026-11-29 提示带附件的后端测试通过：图片按 `turn/start` 的 `localImage` 输入传，对照过 Codex 0.172.0 的协议 schema，文件和文件夹以链接写进正文（插件 0.6.0）；2026-11-28 macOS 本地后端测试通过，并用 Codex CLI 0.172.0 在空的 `CODEX_HOME` 下跑通了握手和打开线程（插件 0.1.0）；模型和推理强度的端到端测试通过（插件 0.4.0）；权限档案和审批人的端到端测试通过，按档案开一轮只对照过 Codex 0.172.0 的协议 schema（插件 0.5.0）；还没有在 Lithe 里运行过 |
 | `codex-cli-install` | 找不到 `codex` 时从插件管理用 npm 安装，装好的 `codex` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
 | `codex-terminal` | 在 Lithe 终端里运行 `codex`、`codex update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
-| `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；Agent Hub 的宿主端到端测试装上插件 0.3.0 的包，用量、输出速度和额度和会话一致；原生窗口和 Windows 未验收 |
-| `codex-agent-hub` | 为 Agent Hub 提供资源、模型和供应商 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值（插件 0.1.0）；Agent Hub 的宿主端到端测试装了本插件 0.5.0，资源页和模型与供应商页的检查通过（桌面端 6066c6a5d）；原生窗口和 Windows 未验收 |
+| `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；当时 Agent Hub（已退役）的宿主端到端测试装上插件 0.3.0 的包，用量、输出速度和额度和会话一致；原生窗口和 Windows 未验收 |
+| `codex-agent-library` | Lithe 的 Agent 资源库读到 Codex 的 MCP 服务器、Hooks 和 Codex 自己装的技能，用户要求时把资源库的 MCP 服务器和 Hook 写进 Codex 的配置 | implemented / pending | implemented / pending | 2026-11-29 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值（插件 0.7.0）；宿主的资源库界面还没合入，没有在 Lithe 里运行过 |
 
 ## codex-native-session
 
@@ -143,7 +143,7 @@ Agent 工具窗口找不到 `codex` 时提示并打开插件管理里的本插�
   供应商只在它是内置的 `openai`、`ollama`、`lmstudio` 时记下；
 - 会话：标题（第一句提示词）、工作目录、CLI 版本、开始和最后活动时间、从哪个会话分叉；
 - 子代理线程的文件里的调用归到启动它的会话，带线程 ID；
-- 一轮结束（`task_complete`）时，这一轮恰好调用一次模型且没有出错，就把这一轮的时长和首个令牌时间记成这次调用的计时，给 Agent Hub 的输出速度排行；调用在之前的块里时用同一个调用键再上报一次，Core 替换先前的记录；
+- 一轮结束（`task_complete`）时，这一轮恰好调用一次模型且没有出错，就把这一轮的时长和首个令牌时间记成这次调用的计时，给 Lithe 的输出速度排行；调用在之前的块里时用同一个调用键再上报一次，Core 替换先前的记录；
 - 搜索用的文本片段；没有 `item_completed` 的较早文件按旧格式的事件读出对话，但不计用量。
 
 `codex.sessions.read` 按 Core 记下的位置读回标题或消息，给历史列表和继续对话用。
@@ -164,42 +164,66 @@ Agent 工具窗口找不到 `codex` 时提示并打开插件管理里的本插�
 
 **依赖的宿主能力**：Agent 能力（API-45）的会话记录（`sessionSources`、`agents.sessions.read`），同上。
 
-**最近验证**：同 `codex-native-session`，另加上面的真实会话同步。宿主端到端测试：Agent Hub 仓库的 `node scripts/e2e-host.mjs` 按它的 `lithe-host.json` 取桌面端 f26ae47c3（[1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，Core b801e8f），把 Agent Hub 0.1.0、Claude Code 0.2.0、Codex 0.3.0 的 macOS 包装进 Lithe 的无头窗口和真实 Core，在隔离的 `CODEX_HOME` 里写一份会话，由本插件的 `codex.sessions.scan` 解析；Agent Hub 用量页上 `gpt-5.5` 的调用、Token 和缓存命中率，输出速度 240.0 t/s（一轮只调用一次模型，带时长和首个令牌时间），额度页 Codex 的 5 小时窗口已用 42%、套餐和重置时间，都与会话里的数字一致，结束时插件包逐字节不变。这是无头窗口里的自动化测试，不算验收。
+**最近验证**：同 `codex-native-session`，另加上面的真实会话同步。宿主端到端测试（Agent Hub 已退役，这个测试随它删除，下面是当时的记录）：Agent Hub 仓库的 `node scripts/e2e-host.mjs` 按它的 `lithe-host.json` 取桌面端 f26ae47c3（[1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，Core b801e8f），把 Agent Hub 0.1.0、Claude Code 0.2.0、Codex 0.3.0 的 macOS 包装进 Lithe 的无头窗口和真实 Core，在隔离的 `CODEX_HOME` 里写一份会话，由本插件的 `codex.sessions.scan` 解析；Agent Hub 用量页上 `gpt-5.5` 的调用、Token 和缓存命中率，输出速度 240.0 t/s（一轮只调用一次模型，带时长和首个令牌时间），额度页 Codex 的 5 小时窗口已用 42%、套餐和重置时间，都与会话里的数字一致，结束时插件包逐字节不变。这是无头窗口里的自动化测试，不算验收。
 
 **验证方法**（macOS 和 Windows 各一遍）：
 
 1. 打开“读取会话文件”，等 Lithe 读完。
 2. Agent 工具窗口的历史列出最近的 Codex 会话，标题和 `codex resume` 里看到的一致；搜索一句说过的话能找到对应会话；归档的会话也在。
-3. Agent Hub 的用量页按日、按模型的调用次数和 Token 与 Codex 的统计对得上；有子代理的会话，子代理的调用也算在内；
+3. Lithe 的 AI 管理窗口里，用量页按日、按模型的调用次数和 Token 与 Codex 的统计对得上；有子代理的会话，子代理的调用也算在内；
    输出速度排行列出用过的模型，只调用一次模型就回答的提问计入其中。
 4. 关掉“读取会话文件”后，历史和用量里不再有 Codex 的记录。
 
-## codex-agent-hub
+## codex-agent-library
 
-**能力**：导出 `agentHub.describe`、`agentHub.resources`、`agentHub.providers`（版本 1），
-格式见 [Agent Hub 的说明](../../hub/docs/agent-hub-functions.md)：
+**能力**：清单的 `agents[].configuration` 声明 Codex 的指令文件（`AGENTS.md`）、用户技能目录（`~/.agents/skills`）和两个配置文件：
+`config`（`config.toml`）和 `hooks`（`hooks.json`），都在 `$CODEX_HOME` 下，没设时在 `~/.codex` 下。指令和技能由 Core 读写；
+两个配置文件由后端按 Codex 的格式解析和修改：
 
-- 资源：管理员、用户和每个项目文件夹的指令、MCP 服务器、技能、子代理、自定义提示词、Hooks、规则、环境变量名，标出范围、位置和是否停用；
-- 模型与供应商：当前模型和来源（哪个配置文件或配置档），当前供应商、内置的 OpenAI 和自定义供应商的地址（去掉凭据部分）和存放密钥的环境变量名，配置档列表；
-- 只给名称、说明和位置；不打开 `auth.json`，受信任目录不输出，用户目录显示为 `~`。
+- `codex.configuration.read`：`[mcp_servers]` 的 stdio 和 HTTP 服务器（`enabled = false` 的不列），环境变量和请求头只给名字；
+  `hooks.json` 和 `config.toml` 的 `[hooks]` 里的命令 Hook，按 Codex 的 14 个事件（`hookEvents`）；Codex 自带的技能（`skills/.system`）
+  和旧的用户技能目录（`skills`）里的技能，按 `skills.config` 去掉停用的；`[plugins."名字@市场"]` 启用的 Codex 插件带来的服务器、Hook 和技能，
+  标为 `origin: agent`，`provider` 是插件的显示名；`targets` 说明 MCP 服务器写进 `config`，Hook 写进用户已经放 Hook 的那个文件，
+  `[features] hooks = false` 时 Hook 只显示；
+- `codex.configuration.edit`：在 Core 的暂存副本上加入或删除一个 MCP 服务器或 Hook，保留文件的其余内容、注释和格式；
+  不写 `[hooks.state]`，新的 Hook 作为新的一组加在末尾，别的 Hook 的组序号不变，它们在 Codex 里的信任和开关不受影响；
+- 令牌、请求头、环境变量的值和 `projects` 的受信任目录都不输出；不打开 `auth.json`。
 
 **证据**：
 
-- `plugin.json` 的 `pluginFunctions.exports`，权限 `workspace.metadata`。
-- `backend/src/hub.rs`：`lists_names_and_places_but_no_values`（示例配置里放了令牌、请求头、查询参数、环境变量值、`auth.json` 和受信任目录，
-  回答里一个都没有）、`names_the_model_and_the_provider_in_the_clis_order`（按 Codex 的优先级取模型和供应商）、
-  `reads_only_local_folders_and_counts_broken_files`；`real_configuration_leaks_no_value`（默认忽略）对本机真实配置收集所有不能输出的值，
-  核对回答里一个都没有，只输出计数。
-- 2026-11-28 在 macOS 上对本机配置运行 `real_configuration_leaks_no_value`：核对了 33 个值，0 个出现在回答里，0 个配置文件读不了。
+- `plugin.json` 的 `agents[].configuration`，权限 `agents.configuration`；`the_manifest_passes_cores_validation` 交给 Core 的清单校验，
+  并核对文件 ID 和函数名与代码一致。
+- `backend/src/configuration.rs`：`read_reports_what_codex_runs_and_no_value`（示例配置里放了令牌、请求头、环境变量值和受信任目录，
+  回答里只有名字；停用的服务器、技能和插件不列；Codex 插件读版本号最大的那份，带来的条目标出来源）、`hooks_go_where_the_user_keeps_them`、
+  `a_server_edit_keeps_the_rest_of_config_toml`、`a_server_put_creates_config_toml`、`hooks_json_edits_keep_the_index_of_other_hooks`、
+  `a_hook_put_creates_hooks_json`、`config_toml_hook_edits_keep_its_state_and_layout`、`inline_hook_arrays_are_edited_as_inline_tables`、
+  `requests_core_would_not_send_are_refused`、`front_matter_reads_plain_quoted_and_block_scalars`、`versions_compare_by_number`；
+  `real_configuration_leaks_no_value`（默认忽略）读本机真实配置，核对令牌和请求头的值不出现在回答里、环境变量的值没被当成变量名、
+  受信任目录只出现在命令、参数和地址里，只输出计数。
+- 2026-11-29 在 macOS 上对本机配置运行 `real_configuration_leaks_no_value`：7 个 MCP 服务器、14 个 Hook、20 个技能，
+  `targets` 为 MCP 服务器写进 `config`、Hook 写进 `hooks`，0 个文件读不了，0 个条目跳过，没有值出现在回答里。
 
-**依赖的宿主能力**：跨插件调用（`pluginFunctions` 0）和工作区服务，在 #2492 里；调用方是 Agent Hub 插件。
+**依赖的宿主能力**：Agent 资源库（`agents` 0 内的补充 `configuration`、`agents.configuration`、`agentLibrary.*`，
+[Lithe-core-rust#223](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/223)）和画资源库的桌面端界面；桌面端界面还没合入。
 
-**最近验证**：同 `codex-native-session`。2026-11-28 Agent Hub 的宿主端到端测试（`TestAgentHubShowsUsageQuotaResourcesAndProvidersOfTheAgents`，桌面端 6066c6a5d）装了本插件 0.5.0，从隔离 HOME 里编的用户配置和项目文件读到的指令、MCP 服务器、当前模型和模型来源都对得上，用户目录下的位置写成 `~/…`。这是无头窗口里的自动化测试，不算验收；原生窗口和 Windows 还没走验证方法。
+**已知限制**：
+
+- 从 Lithe 加的 Hook 要在 Codex 的 `/hooks` 里信任后才运行。
+- 在 Codex 里关掉的 Hook 资源库照样列出：`[hooks.state]` 按真实路径记开关，后端读的可能是 Core 的副本，对不上这个键。
+- Hook 同时放在 `config.toml` 和 `hooks.json` 里时，只能删除目标文件里的；另一个文件里的只显示。
+- Codex 优先读 `AGENTS.override.md`，有这个文件时 Lithe 写进 `AGENTS.md` 的指令不生效。
+- Codex 不支持 SSE 的 MCP 服务器，资源库里的 SSE 服务器写不进 Codex（`codex.configuration.unsupportedTransport`）。
+
+**最近验证**：2026-11-29，macOS（Apple Silicon），插件 0.7.0。`cargo test --locked` 通过，`cargo clippy --all-targets -- -D warnings` 无警告，
+另加上面的真实配置核对。还没有装进 Lithe 运行，也没有在 Windows 上运行。
 
 **验证方法**（macOS 和 Windows 各一遍）：
 
-1. 装好 Agent Hub 和本插件，打开一个有 `AGENTS.md`、`.codex/config.toml`（项目已受信任）、`.agents/skills/` 的项目。
-2. Agent Hub 的资源页列出的指令、MCP 服务器和技能与配置文件、技能目录一致，MCP 服务器和 Codex 里 `/mcp` 看到的一致；
-   `enabled = false` 的 MCP 服务器标为停用。
-3. 模型与供应商页的模型与 `/model` 一致；在 `config.toml` 里换 `profile` 后刷新，当前模型和供应商跟着变。
-4. 资源和供应商里只有名称和位置，没有任何密钥、请求头、环境变量值或受信任目录；用户目录显示为 `~`。
+1. 用含资源库界面的桌面端安装插件包，允许 `agents.configuration`。`config.toml` 里有几个 MCP 服务器（其中一个 `enabled = false`、一个带 `env`），
+   `hooks.json` 里有几个 Hook，装一个带技能或 MCP 服务器的 Codex 插件。
+2. 资源库里 Codex 的 MCP 服务器和 Codex 里 `/mcp` 看到的一致，停用的不列；带 `env` 的服务器只显示变量名。Hook 与 `/hooks` 一致；
+   Codex 插件带来的条目标出插件名，不能修改。
+3. 从资源库给 Codex 打开一个 MCP 服务器和一个 Hook：`config.toml` 和 `hooks.json` 里出现它们，其余内容和注释不变；
+   在 Codex 的 `/hooks` 里信任新的 Hook 后它会运行，原来已信任的 Hook 不用重新信任。再关掉它们：文件回到原样（末尾的空组被去掉）。
+4. 在资源库里改指令、给 Codex 链接一个技能：`AGENTS.md` 和 `~/.agents/skills` 跟着变，Codex 新会话里能用。
+5. Lithe 的日志里只有类别代码和次数，没有名称、命令、路径或值。安装目录的文件不变。

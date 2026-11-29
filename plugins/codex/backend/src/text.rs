@@ -1,4 +1,4 @@
-//! Bounds on the text the backend hands Core and Agent Hub.
+//! Bounds on the text the backend hands Core and the agent library.
 
 /// The longest prefix of `text` of at most `max` bytes that ends on a
 /// character boundary.

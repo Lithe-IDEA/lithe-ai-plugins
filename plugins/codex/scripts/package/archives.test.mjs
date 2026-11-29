@@ -51,8 +51,18 @@ for (const archive of archives) {
       assert.equal(program.toString("latin1", header, header + 4), "PE\0\0");
       assert.equal(program.readUInt16LE(header + 4), archive.machine, "the PE machine of the platform");
     }
-    assert.match(read(archive, "THIRD_PARTY_LICENSES.txt").toString("utf8"), /^lithe-plugin-sdk .* \(Apache-2\.0\)/m);
+    const notices = read(archive, "THIRD_PARTY_LICENSES.txt").toString("utf8");
+    assert.match(notices, /^lithe-plugin-sdk .* \(Apache-2\.0\)/m);
+    assert.match(notices, /==== Apache License 2\.0 ====\n\n\s+Apache License\n\s+Version 2\.0/, "the Apache text, not the plugin's MIT license");
     assert.ok(!entries(archive).some((entry) => entry.includes("backend/") || entry.endsWith(".rs")), "no backend sources");
+  });
+
+  test(`${archive.platform}: the agent's icons are in the archive, with their license`, () => {
+    const names = new Set(entries(archive));
+    const icon = source.agents[0].icon;
+    for (const file of [icon.path, icon.darkPath, "icons/LICENSE.txt"]) {
+      assert.ok(names.has(`${id}/${file}`), file);
+    }
   });
 }
 
