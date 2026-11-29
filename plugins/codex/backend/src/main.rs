@@ -1,6 +1,6 @@
 //! Codex backend: native sessions over the CLI's app-server protocol,
 //! Codex's session files as Lithe usage records, and what Codex is
-//! configured with, for Agent Hub.
+//! configured with, for Lithe's agent library.
 //!
 //! Core starts and stops `codex app-server`; this backend gives its command
 //! line, translates each line it writes into session events, and turns the
@@ -12,9 +12,9 @@
 // and `SdkError` by value; their size is the SDK's to choose.
 #![allow(clippy::result_large_err)]
 
+mod configuration;
 #[cfg(test)]
 mod core_cache;
-mod hub;
 mod launch;
 mod records;
 mod session;
@@ -23,32 +23,20 @@ mod text;
 mod translate;
 mod usage;
 
-use lithe_plugin_sdk::{Backend, Context, FunctionError, SdkError};
-use serde_json::Value;
+use lithe_plugin_sdk::{Backend, Context, SdkError};
 
 use crate::session::CodexSession;
 
 const SCAN: &str = "codex.sessions.scan";
 const READ: &str = "codex.sessions.read";
-const RESOURCES: &str = "agentHub.resources";
-const PROVIDERS: &str = "agentHub.providers";
 
-/// The local folders of the calling context; none without one.
-fn folders(context: &Context) -> Result<Vec<hub::Folder>, FunctionError> {
-    let Some(workspace) = context.workspace_context() else {
-        return Ok(Vec::new());
-    };
-    let answer = context.host().workspace().get_folders(workspace)?;
-    Ok(hub::folders(&answer))
-}
-
-/// Logs how many files could not be read, never which.
-fn note_unreadable(context: &Context, operation: &str, unreadable: u64) {
-    if unreadable > 0 {
+/// Logs how many items the library cannot show, never which.
+fn note(context: &Context, code: &str, count: u64) {
+    if count > 0 {
         // A diagnostic that cannot be sent has nowhere else to go.
         let _ = context
             .diagnostics()
-            .degraded(operation, "hub.unreadableFiles", Some(unreadable));
+            .degraded(configuration::READ, code, Some(count));
     }
 }
 
@@ -63,18 +51,18 @@ fn backend() -> Result<Backend, SdkError> {
         // list it shows; failures and degradations are still logged.
         .suppress_success_diagnostics(SCAN)?
         .suppress_success_diagnostics(READ)?
-        .function("agentHub.describe", |_, _| Ok(hub::describe()))?
-        .function(RESOURCES, |_: Value, context| {
-            let (answer, unreadable) =
-                hub::resources(&hub::Places::of_this_user(), &folders(context)?);
-            note_unreadable(context, RESOURCES, unreadable);
-            Ok(answer)
+        .function(configuration::READ, |params, context| {
+            let snapshot = configuration::read(&params, &configuration::Places::of_this_user())?;
+            note(
+                context,
+                "configuration.unreadableFiles",
+                snapshot.unreadable,
+            );
+            note(context, "configuration.skippedItems", snapshot.skipped);
+            Ok(snapshot.answer)
         })?
-        .function(PROVIDERS, |_: Value, context| {
-            let (answer, unreadable) =
-                hub::providers(&hub::Places::of_this_user(), &folders(context)?);
-            note_unreadable(context, PROVIDERS, unreadable);
-            Ok(answer)
+        .function(configuration::EDIT, |params, _| {
+            configuration::edit(&params)
         })?
         .on_agent_sessions(move |start, handle| {
             CodexSession::start(start, handle, diagnostics.clone())
@@ -92,7 +80,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::io::{self, BufRead, BufReader, Write};
     use std::sync::mpsc;
     use std::thread;
@@ -124,6 +112,24 @@ mod tests {
             assert_eq!(source["id"], *id);
             assert_eq!(source["scan"], SCAN);
             assert_eq!(source["read"], READ);
+        }
+        // The library's files are the ones the backend parses, under the IDs
+        // it answers for, and its functions are the ones it serves.
+        let library = &agent["configuration"];
+        let files: Vec<&str> = library["files"]
+            .as_array()
+            .expect("files")
+            .iter()
+            .map(|file| file["id"].as_str().expect("file ID"))
+            .collect();
+        assert_eq!(files, [configuration::CONFIG, configuration::HOOKS]);
+        assert_eq!(library["read"], configuration::READ);
+        assert_eq!(library["edit"], configuration::EDIT);
+        // The icon's files are in the package.
+        let package = concat!(env!("CARGO_MANIFEST_DIR"), "/../io.github.lithe-idea.codex");
+        for key in ["path", "darkPath"] {
+            let file = agent["icon"][key].as_str().expect("icon file");
+            assert!(std::path::Path::new(package).join(file).is_file(), "{file}");
         }
         // The installer provides the command of the agent's tool, and the
         // npm package's entry, where an installed `codex` links, is a layout
@@ -251,7 +257,6 @@ mod tests {
                         .extend(params["events"].as_array().expect("events").iter().cloned());
                     json!({})
                 }
-                "lithe/host/workspace/getFolders" => json!({ "folders": [] }),
                 other => panic!("unexpected host request {other}"),
             }
         }
@@ -317,11 +322,15 @@ mod tests {
             "codex.launch.unknownAgent"
         );
 
-        // Without open folders the hub still learns the agent and its provider.
-        let described = core.call("agentHub.describe", json!({}));
-        assert_eq!(described["result"]["agents"][0]["agentID"], "codex");
-        let providers = core.call(PROVIDERS, json!({}));
-        assert_eq!(providers["result"]["agents"][0]["agentID"], "codex");
+        // The configuration functions refuse another agent as well.
+        let refused = core.call(
+            configuration::READ,
+            json!({ "agentID": "claude", "files": [] }),
+        );
+        assert_eq!(
+            refused["error"]["data"]["code"],
+            "codex.configuration.unknownAgent"
+        );
     }
 
     /// One native session end to end: Core starts it, the backend

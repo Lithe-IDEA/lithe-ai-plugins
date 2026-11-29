@@ -4,6 +4,8 @@
 只记录宿主能力，不收录插件能力（[1lck/Lithe-IDEA#1915](https://github.com/1lck/Lithe-IDEA/pull/1915)）。
 插件能力的状态、证据和验证方法在这里维护，改动插件行为的 PR 同时更新本页。
 
+第一个发布版本是 0.0.1。发布前的开发构建依次编号为 0.1.0–0.6.0，都没有发布；下面的验证记录保留当时的编号，0.6.0 与 0.0.1 只差版本号。
+
 ## 状态取值
 
 沿用主仓库功能矩阵的取值：
@@ -23,8 +25,8 @@
 | `claude-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答、工具调用、计划、权限、用量、额度、取消、继续、切换模型、推理强度和模式，提示带文件、文件夹和图片 | implemented / pending | implemented / pending | 2026-11-29 提示带附件的后端测试通过：图片块按 Messages API 的 base64 格式写，超出限制的图片缩小后再发，文件和文件夹以链接写进正文；还没有用真实 CLI 发过附件（插件 0.5.0）；2026-11-28 macOS 本地后端测试通过，并用 Claude Code 2.1.332 核对了命令行、权限往返和额度格式（插件 0.1.0），以及模型、推理强度和模式的控制请求（插件 0.3.0），`set_permission_mode` 接受 `auto` 和 `dontAsk`（插件 0.4.0）；还没有在 Lithe 里运行过 |
 | `claude-cli-install` | 找不到 `claude` 时从插件管理用 npm 安装，装好的 `claude` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
 | `claude-terminal` | 在 Lithe 终端里运行 `claude`、`claude update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
-| `claude-session-records` | 会话文件交给 Lithe 统计用量、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 756 个真实会话文件经 Core 会话缓存读取，0 个失败（插件 0.1.0）；Agent Hub 的宿主端到端测试装上插件 0.2.0 的包，用量页的数字和会话一致；原生窗口和 Windows 未验收 |
-| `claude-agent-hub` | 为 Agent Hub 提供资源、模型和供应商 | implemented / pending | implemented / pending | 2026-11-28 macOS 本地后端测试通过（插件 0.1.0）；Agent Hub 的宿主端到端测试装了本插件 0.4.0，资源页和模型与供应商页的检查通过（桌面端 6066c6a5d）；原生窗口和 Windows 未验收 |
+| `claude-session-records` | 会话文件交给 Lithe 统计用量、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 756 个真实会话文件经 Core 会话缓存读取，0 个失败（插件 0.1.0）；当时 Agent Hub（已退役）的宿主端到端测试装上插件 0.2.0 的包，用量页的数字和会话一致；原生窗口和 Windows 未验收 |
+| `claude-agent-library` | Lithe 的 Agent 资源库读到 Claude Code 的 MCP 服务器、Hooks 和 Claude Code 插件带来的技能，用户要求时把资源库的 MCP 服务器和 Hook 写进 Claude Code 的配置 | implemented / pending | implemented / pending | 2026-11-29 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值、原样改写逐字节不变（插件 0.6.0）；宿主的资源库界面还没合入，没有在 Lithe 里运行过 |
 
 ## claude-native-session
 
@@ -152,37 +154,66 @@ nvm 或任意 npm 前缀下装的 `claude` 都能认出安装位置；原生安�
 
 **依赖的宿主能力**：Agent 能力（API-45）的会话记录（`sessionSources`、`agents.sessions.read`），同上。
 
-**最近验证**：同 `claude-native-session`，另加上面的真实会话同步。宿主端到端测试：Agent Hub 仓库的 `node scripts/e2e-host.mjs` 按它的 `lithe-host.json` 取桌面端 f26ae47c3（[1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，Core b801e8f），把 Agent Hub 0.1.0、Claude Code 0.2.0、Codex 0.3.0 的 macOS 包装进 Lithe 的无头窗口和真实 Core，在隔离的 `CLAUDE_CONFIG_DIR` 里写一份会话，由本插件的 `claude.sessions.scan` 解析；Agent Hub 用量页上 `claude-opus-5-5` 的调用、输入、输出、缓存读写和缓存命中率与会话里的数字一致，Claude Code 不出现在额度页（会话里没有额度），结束时插件包逐字节不变。这是无头窗口里的自动化测试，不算验收。
+**最近验证**：同 `claude-native-session`，另加上面的真实会话同步。宿主端到端测试（Agent Hub 已退役，这个测试随它删除，下面是当时的记录）：Agent Hub 仓库的 `node scripts/e2e-host.mjs` 按它的 `lithe-host.json` 取桌面端 f26ae47c3（[1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，Core b801e8f），把 Agent Hub 0.1.0、Claude Code 0.2.0、Codex 0.3.0 的 macOS 包装进 Lithe 的无头窗口和真实 Core，在隔离的 `CLAUDE_CONFIG_DIR` 里写一份会话，由本插件的 `claude.sessions.scan` 解析；Agent Hub 用量页上 `claude-opus-5-5` 的调用、输入、输出、缓存读写和缓存命中率与会话里的数字一致，Claude Code 不出现在额度页（会话里没有额度），结束时插件包逐字节不变。这是无头窗口里的自动化测试，不算验收。
 
 **验证方法**（macOS 和 Windows 各一遍）：
 
 1. 打开“读取会话文件”，等 Lithe 读完。
 2. Agent 工具窗口的历史列出最近的 Claude Code 会话，标题和 CLI 里 `/resume` 看到的一致；搜索一句说过的话能找到对应会话。
-3. Agent Hub 的用量页按日、按模型的调用次数和 Token 与 Claude Code 的统计对得上；有子代理的会话，子代理的调用也算在内。
+3. Lithe 的 AI 管理窗口里，用量页按日、按模型的调用次数和 Token 与 Claude Code 的统计对得上；有子代理的会话，子代理的调用也算在内。
 4. 关掉“读取会话文件”后，历史和用量里不再有 Claude Code 的记录。
 
-## claude-agent-hub
+## claude-agent-library
 
-**能力**：导出 `agentHub.describe`、`agentHub.resources`、`agentHub.providers`（版本 1），
-格式见 [Agent Hub 的说明](../../hub/docs/agent-hub-functions.md)：
+**能力**：清单的 `agents[].configuration` 声明 Claude Code 的指令文件（`CLAUDE.md`）、用户技能目录（`skills`）和两个配置文件：
+`state`（`.claude.json`）和 `settings`（`settings.json`）。设置了 `CLAUDE_CONFIG_DIR` 时都在它下面；没设时 `CLAUDE.md`、`skills`
+和 `settings.json` 在 `~/.claude` 下，`.claude.json` 在用户目录下。指令和技能由 Core 读写；两个配置文件由后端按 Claude Code 2.1.332 的格式解析和修改：
 
-- 资源：管理员、用户和每个项目文件夹的指令、记忆、MCP 服务器、子代理、斜杠命令、技能、规则、Hooks、环境变量名、权限规则，标出范围、位置和是否停用；
-- 模型与供应商：当前模型和来源，Anthropic、Bedrock、Vertex、Foundry 中哪个在用，地址（去掉凭据部分）和存放密钥的环境变量名；
-- 只给名称、说明和位置；不读凭据文件，`~/.claude.json` 只取 MCP 服务器名称和传输方式，用户目录显示为 `~`。
+- `claude.configuration.read`：`.claude.json` 顶层 `mcpServers` 里的 stdio、HTTP 和 SSE 服务器（WebSocket、IDE 和 SDK 的服务器不列），
+  环境变量和请求头只给名字；`settings.json` 的 `hooks` 里的命令 Hook，按 Claude Code 的 34 个事件（`hookEvents`）；
+  `enabledPlugins` 打开、在 `plugins/installed_plugins.json` 里装在用户范围的 Claude Code 插件带来的服务器、Hook 和技能，
+  标为 `origin: agent`，`provider` 是插件的显示名；`targets` 说明 MCP 服务器写进 `state`、Hook 写进 `settings`，
+  `disableAllHooks: true` 或 `settings.json` 解析不了时 Hook 只显示（后者连同插件都不列）；
+- `claude.configuration.edit`：在 Core 的暂存副本上加入或删除一个 MCP 服务器或 Hook，同名服务器就地改写成 `claude mcp add` 写的样子，
+  新的 Hook 作为新的一组加在这个事件已有的组后面；其余内容、键的顺序、缩进、文件末尾有没有换行和每个数字的写法都不变；
+- 账号、邮箱、`projects` 的项目历史、环境变量和请求头的值都不输出；不打开 `.credentials.json`，不读钥匙串。
 
 **证据**：
 
-- `plugin.json` 的 `pluginFunctions.exports`，权限 `workspace.metadata`。
-- `backend/src/hub.rs`：`lists_names_and_places_but_no_values`（回答里没有密钥、邮箱和文件内容）、
-  `names_the_model_and_the_provider_in_the_clis_order`（按 Claude Code 的优先级取模型和供应商）、`reads_only_local_folders_and_counts_broken_files`。
+- `plugin.json` 的 `agents[].configuration`，权限 `agents.configuration`；`the_manifest_passes_cores_validation` 交给 Core 的清单校验，
+  并核对文件 ID 和函数名与代码一致。
+- `backend/src/configuration.rs`：`read_reports_what_claude_code_runs_and_no_value`（示例 `.claude.json` 里放了账号、邮箱、项目历史、
+  环境变量和请求头的值，回答里只有名字；停用的插件和只为项目装的插件不列，插件带来的条目标出来源；WebSocket 服务器和非命令的 Hook 不列）、
+  `hooks_are_edited_only_where_claude_code_runs_them`、`a_server_edit_keeps_the_rest_of_the_state_file`（17 位有效数字的数原样写回）、
+  `puts_create_the_files_as_the_cli_writes_them`、`hook_edits_keep_the_rest_of_the_settings_and_their_indent`、
+  `requests_core_would_not_send_are_refused`、`front_matter_reads_plain_quoted_and_block_scalars`；
+  `real_configuration_leaks_no_value`（默认忽略）读本机真实配置，核对账号、密钥、环境变量和请求头的值不出现在回答里、
+  值没被当成变量名、项目目录只出现在命令、参数和地址里，再把两个文件原样改写一遍，和原文件逐字节比较；只输出计数，有差异时只说明位置和字符类别。
+- 2026-11-29 在 macOS 上对本机配置运行 `real_configuration_leaks_no_value`：3 个 MCP 服务器、23 个 Hook、0 个技能（本机没有装 Claude Code 插件），
+  0 个文件读不了，0 个条目跳过，没有值出现在回答里，`.claude.json` 和 `settings.json` 的原样改写和原文件逐字节相同。
 
-**依赖的宿主能力**：跨插件调用（`pluginFunctions` 0）和工作区服务，在 #2492 里；调用方是 Agent Hub 插件。
+**依赖的宿主能力**：Agent 资源库（`agents` 0 内的补充 `configuration`、`agents.configuration`、`agentLibrary.*`，
+[Lithe-core-rust#223](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/223)）和画资源库的桌面端界面；桌面端界面还没合入。
 
-**最近验证**：同 `claude-native-session`。2026-11-28 Agent Hub 的宿主端到端测试（`TestAgentHubShowsUsageQuotaResourcesAndProvidersOfTheAgents`，桌面端 6066c6a5d）装了本插件 0.4.0，从隔离 HOME 里编的用户配置和项目文件读到的指令、MCP 服务器、当前模型和模型来源都对得上，用户目录下的位置写成 `~/…`。这是无头窗口里的自动化测试，不算验收；原生窗口和 Windows 还没走验证方法。
+**已知限制**：
+
+- 本机没有装过 Claude Code 插件，`installed_plugins.json` 的格式还没有用真实数据核对过。
+- 只读写用户范围的配置：项目的 `.mcp.json`、`.claude/settings.json`、`settings.local.json` 和 `.claude.json` 里按项目记的服务器不读，
+  管理员下发的设置也不读。
+- 改写同名的 MCP 服务器时，原来的环境变量和请求头随之去掉（资源库只有它们的名字，没有值）。
+- `disableAllHooks: true` 或 `settings.json` 解析不了时，Hook 只显示，不能修改。
+- 指令写进 Claude Code 目录下的 `CLAUDE.md`；项目里的 `CLAUDE.md` 和 `CLAUDE.local.md` 不受资源库管理。
+
+**最近验证**：2026-11-29，macOS（Apple Silicon），插件 0.6.0。`cargo test --locked` 通过，`cargo clippy --all-targets -- -D warnings` 无警告，
+另加上面的真实配置核对。还没有装进 Lithe 运行，也没有在 Windows 上运行。
 
 **验证方法**（macOS 和 Windows 各一遍）：
 
-1. 装好 Agent Hub 和本插件，打开一个有 `CLAUDE.md`、`.mcp.json`、`.claude/commands/` 的项目。
-2. Agent Hub 的资源页列出的指令、MCP 服务器、命令、技能和 Claude Code 里 `/memory`、`/mcp`、`/help` 看到的一致；停用的 MCP 服务器标为停用。
-3. 模型与供应商页的模型与 `/model` 一致；改用 Bedrock（`CLAUDE_CODE_USE_BEDROCK=1`）后刷新，当前供应商变成 Bedrock。
-4. 资源和供应商里只有名称和位置，没有任何密钥、环境变量值或邮箱；用户目录显示为 `~`。
+1. 用含资源库界面的桌面端安装插件包，允许 `agents.configuration`。用 `claude mcp add --scope user` 加几个 MCP 服务器（其中一个带 `--env`、
+   一个 HTTP），`settings.json` 里有几个 Hook，装一个带技能或 MCP 服务器的 Claude Code 插件。
+2. 资源库里 Claude Code 的 MCP 服务器和 `claude mcp list` 看到的用户范围服务器一致；带 `env` 的服务器只显示变量名。Hook 与 `/hooks` 一致；
+   Claude Code 插件带来的条目标出插件名，不能修改。
+3. 从资源库给 Claude Code 打开一个 MCP 服务器和一个 Hook：`.claude.json` 和 `settings.json` 里出现它们，其余内容不变，`claude mcp list` 和
+   `/hooks` 能看到，新会话里 Hook 会运行。再关掉它们：文件回到原样（空的组和事件被去掉）。
+4. 在资源库里改指令、给 Claude Code 链接一个技能：`CLAUDE.md` 和 `skills` 跟着变，Claude Code 新会话里能用。
+5. Lithe 的日志里只有类别代码和次数，没有名称、命令、路径或值。安装目录的文件不变。

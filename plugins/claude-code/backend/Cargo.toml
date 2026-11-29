@@ -1,10 +1,10 @@
 [package]
 name = "claude-code-backend"
-description = "The Claude Code plugin's backend: translates the CLI's stream-json sessions for Lithe, parses its session files, and tells Agent Hub about its configuration."
+description = "The Claude Code plugin's backend: translates the CLI's stream-json sessions for Lithe, parses its session files, and reads and edits its configuration for Lithe's agent library."
 # Kept equal to the plugin's version; scripts/package.mjs refuses a mismatch.
-version = "0.5.0"
+version = "0.0.1"
 edition = "2021"
-license = "Apache-2.0"
+license = "MIT"
 rust-version = "1.87"
 publish = false
 
@@ -15,25 +15,29 @@ path = "src/main.rs"
 [dependencies]
 # Session files time every line in RFC 3339.
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-# The Rust plugin SDK has no release tag yet. This is the head of
-# Lithe-core-rust#224, whose Core passes a prompt's files and images by path
-# (AgentAttachment); it follows #220 (session settings) and #223 on main.
-# Replace it with #224's commit on main once that merges.
-lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "ca60f3e1ef85631e370d41c083649e8bf1724bd2" }
+# The Rust plugin SDK has no release tag yet. This is Lithe-core-rust main
+# after #224, whose Core passes a prompt's files and images by path
+# (AgentAttachment) and reads and edits an agent's configuration through its
+# plugin (#223).
+lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b8811351cc6e6427aeda878e1aacc186b9a72ef8" }
 # The images of a prompt go to the CLI in base64, scaled down when the
 # Messages API takes them smaller.
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-serde_json = "1"
+# .claude.json and settings.json are rewritten with their keys where they
+# were, in the indent they had, and every number as it was: without
+# float_roundtrip a number of 17 digits can come back one digit shorter.
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 
 [dev-dependencies]
 # Core's own check of the manifest, the one every host runs before installing
 # the plugin; a test passes plugin.json through it. Same commit as the SDK.
-lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "ca60f3e1ef85631e370d41c083649e8bf1724bd2" }
+lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b8811351cc6e6427aeda878e1aacc186b9a72ef8" }
 # Core's session cache, which checks and stores what the scan function
 # answers; a test reads session files through it the way Lithe does.
-lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "ca60f3e1ef85631e370d41c083649e8bf1724bd2" }
-lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "ca60f3e1ef85631e370d41c083649e8bf1724bd2" }
+lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b8811351cc6e6427aeda878e1aacc186b9a72ef8" }
+lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b8811351cc6e6427aeda878e1aacc186b9a72ef8" }
 
 [profile.release]
 strip = true

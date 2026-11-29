@@ -69,7 +69,8 @@ console.log(`.artifacts/backend-${platform}/${spec.program} ${sha256}`);
  * The license notices of every crate a build for `targets` links, the backend
  * itself left out. A crate that ships no license file, such as the plugin SDK,
  * whose repository keeps none, is covered by the Apache License 2.0 text at
- * the end, which is this repository's LICENSE.
+ * the end, kept in scripts/licenses/Apache-2.0.txt: the plugin's own LICENSE
+ * is MIT and covers none of them.
  */
 function notices(targets) {
   const crates = new Map();
@@ -132,8 +133,8 @@ function notices(targets) {
     }
   }
   if (needsApache) {
-    const license = resolve("LICENSE");
-    if (!existsSync(license)) throw new Error("LICENSE, the Apache License 2.0 text, is missing");
+    const license = resolve("scripts/licenses/Apache-2.0.txt");
+    if (!existsSync(license)) throw new Error("scripts/licenses/Apache-2.0.txt, the Apache License 2.0 text, is missing");
     lines.push("", "==== Apache License 2.0 ====", "", lf(readFileSync(license, "utf8")).trimEnd());
   }
   return `${lines.join("\n")}\n`;
