@@ -1,0 +1,323 @@
+{
+  "schemaVersion": 0,
+  "id": "io.github.lithe-idea.pig",
+  "displayName": "PiG",
+  "version": "0.0.1",
+  "pluginAPIVersion": 0,
+  "requires": {
+    "agents": 0,
+    "backend": 0,
+    "commandInstallers": 0,
+    "toolDefinitions": 1
+  },
+  "requiresTools": [
+    "io.github.lithe-idea.pig:pig",
+    "npm"
+  ],
+  "vendor": {
+    "id": "io.github.lithe-idea",
+    "displayName": "Lithe Community",
+    "signatureRequirement": "none"
+  },
+  "repository": "https://github.com/Lithe-IDEA/lithe-ai-plugins",
+  "permissions": [
+    "agents.configuration",
+    "agents.native",
+    "agents.run",
+    "agents.sessions.read",
+    "backend.launch",
+    "commands.install"
+  ],
+  "activationEvents": [
+    "onAgent:pig"
+  ],
+  "agents": [
+    {
+      "id": "pig",
+      "displayName": "PiG",
+      "icon": {
+        "path": "icons/pig.svg",
+        "darkPath": "icons/pig-dark.svg",
+        "mode": "original"
+      },
+      "tool": "io.github.lithe-idea.pig:pig",
+      "native": {
+        "function": "pig.launch",
+        "imageTypes": [
+          "image/png",
+          "image/jpeg",
+          "image/gif",
+          "image/webp"
+        ]
+      },
+      "terminal": {
+        "arguments": []
+      },
+      "update": {
+        "arguments": [
+          "update"
+        ]
+      },
+      "sessionSources": [
+        {
+          "id": "sessions",
+          "roots": [
+            "${env:PIG_CODING_AGENT_SESSION_DIR}",
+            "${env:PIG_CODING_AGENT_DIR}/sessions",
+            "${userHome}/.pig/agent/sessions"
+          ],
+          "include": [
+            "**/*.jsonl"
+          ],
+          "format": "jsonLines",
+          "scan": "pig.sessions.scan",
+          "read": "pig.sessions.read"
+        }
+      ],
+      "configuration": {
+        "instructions": {
+          "roots": [
+            "${env:PIG_CODING_AGENT_DIR}/AGENTS.md",
+            "${userHome}/.pig/agent/AGENTS.md"
+          ]
+        },
+        "skills": {
+          "roots": [
+            "${env:PIG_CODING_AGENT_DIR}/skills",
+            "${userHome}/.pig/agent/skills"
+          ]
+        },
+        "files": [
+          {
+            "id": "mcp",
+            "roots": [
+              "${env:PIG_CODING_AGENT_DIR}/mcp.json",
+              "${userHome}/.pig/agent/mcp.json"
+            ]
+          }
+        ],
+        "read": "pig.configuration.read",
+        "edit": "pig.configuration.edit"
+      }
+    }
+  ],
+  "toolDefinitions": [
+    {
+      "id": "io.github.lithe-idea.pig:pig",
+      "displayName": "PiG",
+      "executableLayouts": [
+        {
+          "path": "bin/pig",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
+          "path": "pig.cmd",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "pig.exe",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "bin/pig.cmd",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "bin/pig.exe",
+          "platforms": [
+            "windows"
+          ]
+        }
+      ],
+      "executables": [
+        {
+          "id": "shell",
+          "kind": "command",
+          "command": "pig"
+        },
+        {
+          "id": "detected",
+          "kind": "toolchain",
+          "scope": "installed"
+        }
+      ],
+      "version": {
+        "arguments": [
+          "--version"
+        ],
+        "pattern": "(\\d+(?:\\.\\d+)*)"
+      },
+      "discovery": [
+        {
+          "root": {
+            "kind": "home"
+          },
+          "pattern": ".local"
+        },
+        {
+          "root": {
+            "kind": "absolute",
+            "path": "/opt"
+          },
+          "pattern": "homebrew",
+          "platforms": [
+            "macos"
+          ]
+        },
+        {
+          "root": {
+            "kind": "absolute",
+            "path": "/usr"
+          },
+          "pattern": "local",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        }
+      ],
+      "commands": [
+        "pig"
+      ],
+      "launch": [
+        "${executable}",
+        "${arguments}"
+      ]
+    },
+    {
+      "id": "npm",
+      "displayName": "npm",
+      "category": "package",
+      "executableLayouts": [
+        {
+          "path": "lib/node_modules/npm/bin/npm-cli.js",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
+          "path": "bin/npm",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
+          "path": "npm.cmd",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "bin/npm.cmd",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "npm.exe",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "bin/npm.exe",
+          "platforms": [
+            "windows"
+          ]
+        }
+      ],
+      "executables": [
+        {
+          "id": "shell",
+          "kind": "command",
+          "command": "npm"
+        },
+        {
+          "id": "detected",
+          "kind": "toolchain",
+          "scope": "installed"
+        }
+      ],
+      "version": {
+        "arguments": [
+          "--version"
+        ],
+        "pattern": "(\\d+(?:\\.\\d+)*)"
+      },
+      "discovery": [
+        {
+          "root": {
+            "kind": "absolute",
+            "path": "C:/Program Files"
+          },
+          "pattern": "nodejs",
+          "platforms": [
+            "windows"
+          ]
+        }
+      ],
+      "commands": [
+        "npm"
+      ],
+      "launch": [
+        "${executable}",
+        "${arguments}"
+      ]
+    }
+  ],
+  "commandInstallers": [
+    {
+      "id": "pig",
+      "commands": [
+        "pig"
+      ],
+      "tool": "npm",
+      "arguments": [
+        "install",
+        "--global",
+        "@pi-in-go/pig"
+      ],
+      "mayUseNetwork": true,
+      "targets": {
+        "managed": {
+          "arguments": [
+            "install",
+            "--global",
+            "--prefix",
+            "${installDirectory}",
+            "@pi-in-go/pig"
+          ],
+          "commandDirectory": "bin"
+        },
+        "toolDefault": {
+          "directory": [
+            {
+              "arguments": [
+                "prefix",
+                "--global"
+              ],
+              "append": "bin"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "backend": {
+    "launch": {
+      "kind": "packaged",
+      "path": "bin/backend"
+    }
+  }
+}
