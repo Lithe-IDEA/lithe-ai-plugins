@@ -1,0 +1,24 @@
+name: OMP
+
+on:
+  pull_request:
+    paths:
+      - plugins/omp/**
+      - .github/workflows/omp.yml
+      - .github/workflows/plugin.yml
+  push:
+    branches: [main]
+    paths:
+      - plugins/omp/**
+      - .github/workflows/omp.yml
+      - .github/workflows/plugin.yml
+
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    uses: ./.github/workflows/plugin.yml
+    with:
+      directory: omp
+      package: io.github.lithe-idea.omp

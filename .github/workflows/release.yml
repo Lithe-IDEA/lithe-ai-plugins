@@ -1,17 +1,17 @@
 name: Release
 
 # Push <plugin>-v<version> to publish a GitHub Release of that plugin, for
-# example codex-v0.0.1, claude-code-v0.0.1, pig-v0.0.1 or pi-v0.0.1; the
-# version must match the plugin's plugin.json. The prefix is how Lithe Store and Lithe
-# tell one
-# plugin's releases from the other plugins of this repository, so every tag of
-# a plugin keeps it. Lithe Store's tracker picks up stable releases; tags listed
-# in PRERELEASE_TAGS below are published as pre-releases, which it skips.
+# example codex-v0.0.1, claude-code-v0.0.1, pig-v0.0.1, pi-v0.0.1 or
+# omp-v0.0.1; the version must match the plugin's plugin.json. The prefix is
+# how Lithe Store and Lithe tell one plugin's releases from the other plugins
+# of this repository, so every tag of a plugin keeps it. Lithe Store's tracker
+# picks up stable releases; tags listed in PRERELEASE_TAGS below are published
+# as pre-releases, which it skips.
 # plugins/<directory>/docs/releases/v<version>.md, when present, lists the
 # changes.
 on:
   push:
-    tags: ["codex-v*", "claude-code-v*", "pig-v*", "pi-v*"]
+    tags: ["codex-v*", "claude-code-v*", "pig-v*", "pi-v*", "omp-v*"]
 
 permissions:
   contents: read
@@ -36,6 +36,7 @@ jobs:
             claude-code-v*) directory=claude-code package=io.github.lithe-idea.claude-code name="Claude Code" ;;
             pig-v*) directory=pig package=io.github.lithe-idea.pig name=PiG ;;
             pi-v*) directory=pi package=io.github.lithe-idea.pi name=Pi ;;
+            omp-v*) directory=omp package=io.github.lithe-idea.omp name=OMP ;;
             *) echo "::error::$TAG names no plugin of this repository"; exit 1 ;;
           esac
           {

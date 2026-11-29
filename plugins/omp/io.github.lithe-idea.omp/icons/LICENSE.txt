@@ -1,0 +1,4 @@
+OMP plugin icons (omp.svg, omp-dark.svg)
+
+These are original Lithe Community drawings. They are not copied from the
+OMP project's logo. They are released under the MIT license; see ../LICENSE.
