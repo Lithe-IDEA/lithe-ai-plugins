@@ -1,0 +1,338 @@
+{
+  "schemaVersion": 0,
+  "id": "io.github.lithe-idea.pi",
+  "displayName": "Pi",
+  "version": "0.0.1",
+  "pluginAPIVersion": 0,
+  "requires": {
+    "agents": 0,
+    "backend": 0,
+    "commandInstallers": 0,
+    "toolDefinitions": 1
+  },
+  "requiresTools": [
+    "io.github.lithe-idea.pi:pi",
+    "npm"
+  ],
+  "vendor": {
+    "id": "io.github.lithe-idea",
+    "displayName": "Lithe Community",
+    "signatureRequirement": "none"
+  },
+  "repository": "https://github.com/Lithe-IDEA/lithe-ai-plugins",
+  "permissions": [
+    "agents.configuration",
+    "agents.native",
+    "agents.run",
+    "agents.sessions.read",
+    "backend.launch",
+    "commands.install"
+  ],
+  "activationEvents": [
+    "onAgent:pi"
+  ],
+  "agents": [
+    {
+      "id": "pi",
+      "displayName": "Pi",
+      "icon": {
+        "path": "icons/pi.svg",
+        "darkPath": "icons/pi-dark.svg",
+        "mode": "original"
+      },
+      "tool": "io.github.lithe-idea.pi:pi",
+      "native": {
+        "function": "pi.launch",
+        "imageTypes": [
+          "image/png",
+          "image/jpeg",
+          "image/gif",
+          "image/webp"
+        ]
+      },
+      "terminal": {
+        "arguments": []
+      },
+      "update": {
+        "arguments": [
+          "update"
+        ]
+      },
+      "sessionSources": [
+        {
+          "id": "sessions",
+          "roots": [
+            "${env:PI_CODING_AGENT_SESSION_DIR}",
+            "${env:PI_CODING_AGENT_DIR}/sessions",
+            "${userHome}/.pi/agent/sessions"
+          ],
+          "include": [
+            "**/*.jsonl"
+          ],
+          "format": "jsonLines",
+          "scan": "pi.sessions.scan",
+          "read": "pi.sessions.read"
+        }
+      ],
+      "configuration": {
+        "instructions": {
+          "roots": [
+            "${env:PI_CODING_AGENT_DIR}/AGENTS.md",
+            "${userHome}/.pi/agent/AGENTS.md"
+          ]
+        },
+        "skills": {
+          "roots": [
+            "${env:PI_CODING_AGENT_DIR}/skills",
+            "${userHome}/.pi/agent/skills"
+          ]
+        },
+        "files": [
+          {
+            "id": "mcp",
+            "roots": [
+              "${env:PI_CODING_AGENT_DIR}/mcp.json",
+              "${userHome}/.pi/agent/mcp.json"
+            ]
+          }
+        ],
+        "read": "pi.configuration.read",
+        "edit": "pi.configuration.edit"
+      }
+    }
+  ],
+  "toolDefinitions": [
+    {
+      "id": "io.github.lithe-idea.pi:pi",
+      "displayName": "Pi",
+      "executableLayouts": [
+        {
+          "path": "bin/pi",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
+          "path": "lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
+          "path": "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "pi.cmd",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "pi.exe",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "bin/pi.cmd",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "bin/pi.exe",
+          "platforms": [
+            "windows"
+          ]
+        }
+      ],
+      "executables": [
+        {
+          "id": "shell",
+          "kind": "command",
+          "command": "pi"
+        },
+        {
+          "id": "detected",
+          "kind": "toolchain",
+          "scope": "installed"
+        }
+      ],
+      "version": {
+        "arguments": [
+          "--version"
+        ],
+        "pattern": "(\\d+(?:\\.\\d+)*)"
+      },
+      "discovery": [
+        {
+          "root": {
+            "kind": "home"
+          },
+          "pattern": ".local"
+        },
+        {
+          "root": {
+            "kind": "absolute",
+            "path": "/opt"
+          },
+          "pattern": "homebrew",
+          "platforms": [
+            "macos"
+          ]
+        },
+        {
+          "root": {
+            "kind": "absolute",
+            "path": "/usr"
+          },
+          "pattern": "local",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        }
+      ],
+      "commands": [
+        "pi"
+      ],
+      "launch": [
+        "${executable}",
+        "${arguments}"
+      ]
+    },
+    {
+      "id": "npm",
+      "displayName": "npm",
+      "category": "package",
+      "executableLayouts": [
+        {
+          "path": "lib/node_modules/npm/bin/npm-cli.js",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
+          "path": "bin/npm",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
+          "path": "npm.cmd",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "bin/npm.cmd",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "npm.exe",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "bin/npm.exe",
+          "platforms": [
+            "windows"
+          ]
+        }
+      ],
+      "executables": [
+        {
+          "id": "shell",
+          "kind": "command",
+          "command": "npm"
+        },
+        {
+          "id": "detected",
+          "kind": "toolchain",
+          "scope": "installed"
+        }
+      ],
+      "version": {
+        "arguments": [
+          "--version"
+        ],
+        "pattern": "(\\d+(?:\\.\\d+)*)"
+      },
+      "discovery": [
+        {
+          "root": {
+            "kind": "absolute",
+            "path": "C:/Program Files"
+          },
+          "pattern": "nodejs",
+          "platforms": [
+            "windows"
+          ]
+        }
+      ],
+      "commands": [
+        "npm"
+      ],
+      "launch": [
+        "${executable}",
+        "${arguments}"
+      ]
+    }
+  ],
+  "commandInstallers": [
+    {
+      "id": "pi",
+      "commands": [
+        "pi"
+      ],
+      "tool": "npm",
+      "arguments": [
+        "install",
+        "--global",
+        "--ignore-scripts",
+        "@earendil-works/pi-coding-agent"
+      ],
+      "mayUseNetwork": true,
+      "targets": {
+        "managed": {
+          "arguments": [
+            "install",
+            "--global",
+            "--ignore-scripts",
+            "--prefix",
+            "${installDirectory}",
+            "@earendil-works/pi-coding-agent"
+          ],
+          "commandDirectory": "bin"
+        },
+        "toolDefault": {
+          "directory": [
+            {
+              "arguments": [
+                "prefix",
+                "--global"
+              ],
+              "append": "bin"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "backend": {
+    "launch": {
+      "kind": "packaged",
+      "path": "bin/backend"
+    }
+  }
+}
