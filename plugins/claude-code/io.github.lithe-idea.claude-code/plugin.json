@@ -8,11 +8,11 @@
     "agents": 0,
     "backend": 0,
     "commandInstallers": 0,
-    "toolDefinitions": 0
+    "toolDefinitions": 1
   },
   "requiresTools": [
     "io.github.lithe-idea.claude-code:claude",
-    "io.github.lithe-idea.claude-code:npm"
+    "npm"
   ],
   "vendor": {
     "id": "io.github.lithe-idea",
@@ -130,6 +130,30 @@
           "platforms": [
             "windows"
           ]
+        },
+        {
+          "path": "claude.cmd",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "claude.exe",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "bin/claude.cmd",
+          "platforms": [
+            "windows"
+          ]
         }
       ],
       "executables": [
@@ -188,8 +212,9 @@
       ]
     },
     {
-      "id": "io.github.lithe-idea.claude-code:npm",
+      "id": "npm",
       "displayName": "npm",
+      "category": "package",
       "executableLayouts": [
         {
           "path": "lib/node_modules/npm/bin/npm-cli.js",
@@ -204,6 +229,30 @@
             "macos",
             "linux"
           ]
+        },
+        {
+          "path": "npm.cmd",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "bin/npm.cmd",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "npm.exe",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "bin/npm.exe",
+          "platforms": [
+            "windows"
+          ]
         }
       ],
       "executables": [
@@ -211,6 +260,11 @@
           "id": "shell",
           "kind": "command",
           "command": "npm"
+        },
+        {
+          "id": "detected",
+          "kind": "toolchain",
+          "scope": "installed"
         }
       ],
       "version": {
@@ -219,6 +273,18 @@
         ],
         "pattern": "(\\d+(?:\\.\\d+)*)"
       },
+      "discovery": [
+        {
+          "root": {
+            "kind": "absolute",
+            "path": "C:/Program Files"
+          },
+          "pattern": "nodejs",
+          "platforms": [
+            "windows"
+          ]
+        }
+      ],
       "commands": [
         "npm"
       ],
@@ -234,7 +300,7 @@
       "commands": [
         "claude"
       ],
-      "tool": "io.github.lithe-idea.claude-code:npm",
+      "tool": "npm",
       "arguments": [
         "install",
         "--global",
