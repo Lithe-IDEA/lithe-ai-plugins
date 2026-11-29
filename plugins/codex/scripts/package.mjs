@@ -15,7 +15,7 @@
 // downloaded at build or install time. Packaging needs POSIX zip, so it runs on
 // macOS or Linux.
 //
-// Usage: node scripts/package.mjs [--platforms darwin,windows-x64,windows-arm64]
+// Usage: node scripts/package.mjs [--expect-tag <tag>] [--platforms darwin,windows-x64,windows-arm64]
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -25,6 +25,9 @@ import { parseArgs } from "node:util";
 
 const PACKAGE_DIR = "io.github.lithe-idea.codex";
 const ASSET_PREFIX = "codex";
+// Release tags are <ASSET_PREFIX>-v<version>: the repository publishes several plugins, and
+// Lithe Store and Lithe tell this plugin's releases from the others by the prefix.
+const TAG_PREFIX = `${ASSET_PREFIX}-v`;
 const BACKEND_PATH = "bin/backend";
 const PLATFORMS = {
   darwin: { program: "backend", builtOn: "macOS" },
@@ -34,6 +37,7 @@ const PLATFORMS = {
 
 const { values } = parseArgs({
   options: {
+    "expect-tag": { type: "string" },
     platforms: { type: "string", default: Object.keys(PLATFORMS).join(",") },
   },
 });
@@ -51,6 +55,9 @@ if (manifest.backend?.launch?.kind !== "packaged" || manifest.backend.launch.pat
 }
 const cargoVersion = /^\[package\][^[]*?^version = "([^"]+)"/ms.exec(readFileSync("backend/Cargo.toml", "utf8"))?.[1];
 if (cargoVersion !== manifest.version) problems.push(`backend/Cargo.toml version ${cargoVersion} must equal plugin.json version ${manifest.version}`);
+if (values["expect-tag"] !== undefined && values["expect-tag"] !== `${TAG_PREFIX}${manifest.version}`) {
+  problems.push(`tag ${values["expect-tag"]} does not match plugin.json version ${manifest.version} (expected ${TAG_PREFIX}${manifest.version})`);
+}
 for (const platform of platforms) {
   const spec = PLATFORMS[platform];
   if (!spec) {
