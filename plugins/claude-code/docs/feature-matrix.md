@@ -22,6 +22,7 @@
 
 | ID | 能力 | macOS | Windows | 最近验证 |
 | --- | --- | --- | --- | --- |
+| `claude-turn-interaction` | Core 下一轮队列、停止暂停和 AskUserQuestion 结构化问答；不支持立即补充 | implemented / pending | implemented / pending | 2026-11-30 本地 Core / SDK 工作区：协议翻译定向 13 项通过，含问题选项原始标签、toolUseID 与取消；SDK 已固定到 Core a38b3fc（#239）；Lithe 原生流程尚未验收 |
 | `claude-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答、工具调用、计划、权限、用量、额度、取消、继续、切换模型、推理强度和模式，提示带文件、文件夹和图片 | implemented / pending | implemented / pending | 2026-11-29 提示带附件的后端测试通过：图片块按 Messages API 的 base64 格式写，超出限制的图片缩小后再发，文件和文件夹以链接写进正文；还没有用真实 CLI 发过附件（插件 0.5.0）；2026-11-28 macOS 本地后端测试通过，并用 Claude Code 2.1.332 核对了命令行、权限往返和额度格式（插件 0.1.0），以及模型、推理强度和模式的控制请求（插件 0.3.0），`set_permission_mode` 接受 `auto` 和 `dontAsk`（插件 0.4.0）；还没有在 Lithe 里运行过 |
 | `claude-cli-install` | 找不到 `claude` 时从插件管理用 npm 安装，装好的 `claude` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
 | `claude-terminal` | 在 Lithe 终端里运行 `claude`、`claude update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
@@ -34,7 +35,7 @@
 
 - 回答和思考按 `--include-partial-messages` 的流式事件显示，随后整条消息不重复显示；
 - 工具调用带标题、类别（读、改、执行、搜索、取网页、思考）、文件位置、`Edit`/`Write`/`MultiEdit` 的改动和输出末尾 64 KiB；`TodoWrite` 显示为计划；
-- `can_use_tool` 请求变成 Lithe 的权限请求，选项是允许、拒绝，CLI 给出建议时还有“总是允许”；
+- `can_use_tool` 请求变成 Lithe 的权限请求，选项是允许、拒绝，CLI 给出建议时还有“总是允许”；其中 `AskUserQuestion` 转成结构化问题，支持选项、多选、补充文字与取消，回答保留原始问题、选项标签和 `toolUseID`；
 - 每轮结束上报 Token 用量和结束原因（完成、取消、出错、达到轮数或预算上限）；`rate_limit_event` 上报额度窗口；
 - 取消发送 `interrupt`；继续以前的会话加 `--resume <会话 ID>`；子代理的消息不显示；
 - `initialize` 的回答列出模型和推理强度、`get_settings` 读当前生效的值，上报为会话设置（`configOptions` 的 `model`、`thoughtLevel`、`mode`）；
@@ -77,6 +78,26 @@
    在模型菜单里换一个模型、拖动推理强度、切到计划模式：下一条提示词用新的设置（计划模式下只给计划、不改文件），CLI 的 `/status` 能看到同样的模型。
 5. 关闭窗口再从历史里继续这个会话：对话接得上。
 6. 中英文、浅色和深色外观下都看一遍；Lithe 的日志里只有类别代码，没有对话内容。安装目录的文件不变。
+
+## claude-turn-interaction
+
+**能力**：会话声明 `steering: false`、`questions: true`。现有公开 stream-json 接口没有本次可使用的当前轮次补充能力，因此宿主不提供立即补充；用户可以使用 Core 的下一轮队列。停止仍发送 `interrupt`，Core 等待真实结束并暂停剩余队列。
+
+`AskUserQuestion` 的题目和选项转成不透明 ID，回答映射成以原始问题为键的 `updatedInput.answers`；多选保留原始标签并按 CLI 格式连接，附带 `toolUseID`，取消返回 deny。写入成功才移除待回答请求，失败可以重试。
+
+**证据**：`backend/src/session.rs` 接收 SDK 的问答；`backend/src/translate.rs` 的
+`structured_questions_return_labels_in_updated_input_and_can_be_cancelled` 覆盖题目、多选、文字、原始标签、`toolUseID` 和取消。
+
+**依赖与最近验证**：2026-11-30，macOS，当前未发布工作区。本地 Core / SDK 的协议翻译定向测试 13 项通过；2026-12-01 使用固定的远端 SDK 再次运行同一范围，13 项通过。依赖 API-45 的 `agents` 0 内交互扩展；SDK 与测试依赖已固定到 [`a38b3fc3867a85cb9aa27fb53bcd0541708db497`](https://github.com/Lithe-IDEA/Lithe-core-rust/commit/a38b3fc3867a85cb9aa27fb53bcd0541708db497)（[Core PR #239](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/239)，尚未合入）。需要配套的宿主交互改动与该 Core 修订；现有稳定宿主不能交付此扩展，本次不发布插件。没有在 Lithe 原生窗口或 Windows 上验收，状态保持 `pending`。
+
+**日志接线**：回答写入成功由 SDK 报告交付，处理失败由 SDK 记录一次，Core 保留问题；主动取消不记错误。高频输出继续不记录成功，日志不带问题、答案或 CLI 消息正文。
+
+**验证方法**（macOS 和 Windows 各一遍）：
+
+1. 运行任务时只显示下一轮排队；排入两项，正常完成后按顺序执行，停止后保留暂停，删除或显式继续生效。
+2. 触发 `AskUserQuestion`，分别回答单选、多选、补充文字并取消一批问题；CLI 收到原始题目与标签，成功后表单消失。
+3. 制造回答写入失败，原表单与答案保留且可以重试；轮次结束后旧答案不能作用于下一轮。
+4. 检查中英文与明暗主题、插件日志的唯一终态和隐私边界，完整流程前后插件安装目录的哈希一致。
 
 ## claude-terminal
 

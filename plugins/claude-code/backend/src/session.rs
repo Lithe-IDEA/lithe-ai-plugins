@@ -170,6 +170,21 @@ impl AgentSession for ClaudeSession {
         self.send_prompt(effects)
     }
 
+    fn answer_question(
+        &mut self,
+        turn: u64,
+        request: String,
+        answers: Vec<lithe_plugin_sdk::AgentQuestionAnswer>,
+        cancelled: bool,
+    ) -> Result<(), FunctionError> {
+        let effects = self
+            .translator
+            .answer_question(turn, &request, &answers, cancelled);
+        self.apply(effects)?;
+        self.translator.question_delivered(&request);
+        Ok(())
+    }
+
     fn cancel(&mut self, turn: u64) -> Result<(), FunctionError> {
         let effects = self.translator.cancel(turn);
         self.apply(effects)

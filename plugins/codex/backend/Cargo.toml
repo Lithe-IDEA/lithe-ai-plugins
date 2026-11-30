@@ -15,11 +15,10 @@ path = "src/main.rs"
 [dependencies]
 # Session files time every line in RFC 3339.
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-# The Rust plugin SDK has no release tag yet. This is Lithe-core-rust main
-# after #224, whose Core passes a prompt's files and images by path
-# (AgentAttachment) and reads and edits an agent's configuration through its
-# plugin (#223).
-lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b8811351cc6e6427aeda878e1aacc186b9a72ef8" }
+# The SDK has no release tag yet. Pin the interaction extension from
+# Lithe-core-rust PR #239 (not merged or released yet), including attachment
+# and configuration support. Requires a host built with that Core revision.
+lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "a38b3fc3867a85cb9aa27fb53bcd0541708db497" }
 # hooks.json is rewritten with its keys where the user put them and every
 # number as it was: without float_roundtrip a number of 17 digits can come
 # back one digit shorter.
@@ -33,11 +32,11 @@ toml_edit = { version = "0.25", default-features = false, features = ["parse", "
 [dev-dependencies]
 # Core's own check of the manifest, the one every host runs before installing
 # the plugin; a test passes plugin.json through it. Same commit as the SDK.
-lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b8811351cc6e6427aeda878e1aacc186b9a72ef8" }
+lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "a38b3fc3867a85cb9aa27fb53bcd0541708db497" }
 # Core's session cache, which checks and stores what the scan function
 # answers; a test reads session files through it the way Lithe does.
-lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b8811351cc6e6427aeda878e1aacc186b9a72ef8" }
-lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b8811351cc6e6427aeda878e1aacc186b9a72ef8" }
+lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "a38b3fc3867a85cb9aa27fb53bcd0541708db497" }
+lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "a38b3fc3867a85cb9aa27fb53bcd0541708db497" }
 
 [profile.release]
 strip = true
