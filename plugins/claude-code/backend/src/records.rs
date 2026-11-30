@@ -478,6 +478,22 @@ fn messages(lines: &[Value]) -> Vec<Value> {
                 if let Some(text) = prompt_text(line) {
                     push("user", &text, at, None);
                 }
+                for block in line["message"]["content"].as_array().into_iter().flatten() {
+                    if block["type"] != "tool_result" {
+                        continue;
+                    }
+                    let text = match &block["content"] {
+                        Value::String(text) => text.clone(),
+                        Value::Array(parts) => parts
+                            .iter()
+                            .filter(|part| part["type"] == "text")
+                            .filter_map(|part| string(part, "text"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        _ => String::new(),
+                    };
+                    push("tool", &text, at, None);
+                }
             }
             Some("assistant") if line["isApiErrorMessage"] != true => {
                 let blocks = line["message"]["content"]
@@ -833,6 +849,25 @@ mod tests {
             &json!({ "agentID": "claude", "sourceID": "projects", "mode": "x", "items": [] })
         )
         .is_err());
+    }
+
+    #[test]
+    fn reads_tool_results_as_history_without_treating_them_as_prompts() {
+        let lines = vec![
+            json!({"type": "user", "message": {"content": [{"type": "tool_result",
+                "tool_use_id": "call-1", "content": "three files found"}]}}),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result",
+                "tool_use_id": "call-2", "content": [{"type": "text", "text": "build passed"},
+                    {"type": "image", "source": {"data": "not-text"}}]}]}}),
+        ];
+        assert!(lines.iter().all(|line| prompt_text(line).is_none()));
+        assert_eq!(
+            messages(&lines),
+            vec![
+                json!({"role": "tool", "text": "three files found"}),
+                json!({"role": "tool", "text": "build passed"}),
+            ]
+        );
     }
 
     #[test]
