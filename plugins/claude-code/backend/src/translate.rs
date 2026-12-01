@@ -152,6 +152,8 @@ pub struct Translator {
     settings: Settings,
     /// The last settings reported, to report only changes.
     reported_settings: Option<Value>,
+    /// Core takes a shell call's command apart from its title.
+    tool_commands: bool,
 }
 
 fn valid_label(value: &str) -> bool {
@@ -236,13 +238,34 @@ fn diff(name: &str, input: &Value) -> Option<Value> {
     Some(diff)
 }
 
+/// The command line of a shell call, when Core takes it apart from the
+/// title: Claude Code's `description` of the command, or the command itself,
+/// becomes the title.
+fn tool_command(name: &str, input: &Value) -> Option<(String, String)> {
+    if tool_kind(name) != "execute" {
+        return None;
+    }
+    let command =
+        string(input, "command").filter(|c| !c.trim().is_empty() && c.len() <= MAX_TEXT)?;
+    let title = string(input, "description")
+        .map(one_line)
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| one_line(command));
+    Some((label(&title, MAX_TITLE)?, command.to_string()))
+}
+
 /// What a `tool_use` block shows of its call, in the `toolCall` event's
-/// fields: its kind, title and the files it works on. A live session and a
-/// recorded one show a call alike.
-pub fn tool_use_details(name: &str, input: &Value) -> Map<String, Value> {
+/// fields: its kind, title and the files it works on. With `commands` (Core
+/// said `toolCommands`), a shell call carries its command line apart and its
+/// title says what the command is for. A live session and a recorded one show
+/// a call alike.
+pub fn tool_use_details(name: &str, input: &Value, commands: bool) -> Map<String, Value> {
     let mut details = Map::new();
     details.insert("toolKind".into(), tool_kind(name).into());
-    if let Some(title) = tool_title(name, input) {
+    if let Some((title, command)) = tool_command(name, input).filter(|_| commands) {
+        details.insert("title".into(), title.into());
+        details.insert("command".into(), command.into());
+    } else if let Some(title) = tool_title(name, input) {
         details.insert("title".into(), title.into());
     }
     let locations = locations(name, input);
@@ -312,6 +335,15 @@ fn deny(request_id: &Value, tool_use_id: Option<&str>) -> Value {
 }
 
 impl Translator {
+    /// A translator for a session whose `didStart` said whether Core takes
+    /// `command` on shell calls.
+    pub fn new(tool_commands: bool) -> Self {
+        Self {
+            tool_commands,
+            ..Self::default()
+        }
+    }
+
     /// The control request that opens a stream-json session, written once
     /// before the first prompt. Its answer lists the models.
     pub fn initialize(&mut self) -> String {
@@ -890,7 +922,7 @@ impl Translator {
         event
             .as_object_mut()
             .expect("an object")
-            .extend(tool_use_details(name, input));
+            .extend(tool_use_details(name, input, self.tool_commands));
         if let Some(diff) = diff(name, input) {
             event["diff"] = diff;
         }
@@ -1448,6 +1480,37 @@ mod tests {
         assert_eq!(
             tool_title("Bash", &json!({ "command": "ls\n-la" })).as_deref(),
             Some("Bash(ls -la)")
+        );
+        // Only when Core takes it does a shell call carry its command apart,
+        // titled by Claude Code's description or else by the command.
+        let input = json!({ "command": "ls\n-la", "description": "List the files" });
+        assert_eq!(
+            Value::Object(tool_use_details("Bash", &input, true)),
+            json!({ "toolKind": "execute", "title": "List the files", "command": "ls\n-la" })
+        );
+        assert_eq!(
+            Value::Object(tool_use_details("Bash", &input, false)),
+            json!({ "toolKind": "execute", "title": "Bash(ls -la)" })
+        );
+        assert_eq!(
+            Value::Object(tool_use_details(
+                "Bash",
+                &json!({ "command": "make" }),
+                true
+            )),
+            json!({ "toolKind": "execute", "title": "make", "command": "make" })
+        );
+        assert_eq!(
+            Value::Object(tool_use_details("Bash", &json!({ "command": " " }), true)),
+            json!({ "toolKind": "execute", "title": "Bash" })
+        );
+        assert_eq!(
+            Value::Object(tool_use_details(
+                "Read",
+                &json!({ "file_path": "/w/a" }),
+                true
+            )),
+            json!({ "toolKind": "read", "title": "Read(/w/a)", "locations": [{ "path": "/w/a" }] })
         );
         assert_eq!(tool_kind("mcp__github__search"), "other");
     }

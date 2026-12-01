@@ -630,6 +630,12 @@ pub fn read(params: &Value) -> Result<Value, FunctionError> {
                         message.as_object_mut().unwrap().remove("id");
                     }
                 }
+                // A shell call's command line goes only to a Core that takes it.
+                if params["toolCommands"] != true {
+                    for message in &mut messages {
+                        message.as_object_mut().unwrap().remove("command");
+                    }
+                }
                 json!({ "messages": messages })
             }
         })
@@ -1012,8 +1018,14 @@ fn response_call(id: &str, name: &str, item: &Value) -> Map<String, Value> {
     if let Some(title) = crate::text::label(&title, MAX_CALL_LABEL) {
         call.insert("title".into(), title.into());
     }
+    if kind == "execute" && !title.trim().is_empty() && title.len() <= MAX_COMMAND {
+        call.insert("command".into(), title.into());
+    }
     call
 }
+
+/// Longest command line a record message may carry, as the live event's.
+const MAX_COMMAND: usize = 1024 * 1024;
 
 /// A function output as the live tool output: unified exec's header removed, its exit
 /// code deciding the status.
@@ -1476,6 +1488,16 @@ mod tests {
                     "locations": [{ "path": "/w/a.go" }] }),
             ]
         );
+        // With `toolCommands`, the call that runs carries its command line.
+        let answer = read(
+            &json!({ "agentID": "codex", "sourceID": "sessions", "mode": "messages",
+            "toolCalls": true, "toolCommands": true, "items": [{ "path": "/p", "lines": lines }] }),
+        )
+        .expect("messages");
+        let messages = answer["items"][0]["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["command"], "cat main.go");
+        assert!(messages[1].get("command").is_none());
+        assert!(messages[3].get("command").is_none());
     }
 
     #[test]
