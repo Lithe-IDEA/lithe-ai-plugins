@@ -204,3 +204,6 @@ cd backend && CODEX_DIR=~/.codex cargo test real_ -- --ignored --nocapture
 
 Codex 图标（`icons/codex.svg` 和深色主题用的 `icons/codex-dark.svg`）取自 [lobe-icons](https://github.com/lobehub/lobe-icons)
 （MIT，`@lobehub/icons-static-svg` 1.106.0），只把颜色写成属性，分黑白两版；许可证随包放在 `icons/LICENSE.txt`。
+
+Lithe Store 列表用的图标是 `assets/codex-store.svg`：同一个 Codex 标志，填成蓝色（`#3941FF`，取 lobe-icons 彩色版渐变的深端，宿主只画纯色填充），放在白色圆角底上
+（`>_` 是镂空的；有白底时深浅主题下都清楚）；它不在插件包里，许可证见 `assets/LICENSE.txt`。
