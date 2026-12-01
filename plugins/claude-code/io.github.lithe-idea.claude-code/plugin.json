@@ -2,7 +2,7 @@
   "schemaVersion": 0,
   "id": "io.github.lithe-idea.claude-code",
   "displayName": "Claude Code",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "pluginAPIVersion": 0,
   "requires": {
     "agents": 0,
