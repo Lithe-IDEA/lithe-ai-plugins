@@ -22,6 +22,7 @@
 
 | ID | 能力 | macOS | Windows | 最近验证 |
 | --- | --- | --- | --- | --- |
+| `codex-turn-interaction` | 运行中立即补充、Core 队列、停止暂停和结构化问答 | implemented / pending | implemented / pending | 2026-11-30 本地 Core / SDK 工作区：协议翻译定向 16 项通过，含 `turn/steer` 确认、问答原始标签及写入失败重试；SDK 已固定到 Core a38b3fc（#239）；Lithe 原生流程尚未验收 |
 | `codex-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答和思考摘要、工具调用、计划、审批、用量、额度、取消、继续、切换模型、推理强度、权限档案和审批人，提示带文件、文件夹和图片 | implemented / pending | implemented / pending | 2026-11-29 提示带附件的后端测试通过：图片按 `turn/start` 的 `localImage` 输入传，对照过 Codex 0.172.0 的协议 schema，文件和文件夹以链接写进正文（插件 0.6.0）；2026-11-28 macOS 本地后端测试通过，并用 Codex CLI 0.172.0 在空的 `CODEX_HOME` 下跑通了握手和打开线程（插件 0.1.0）；模型和推理强度的端到端测试通过（插件 0.4.0）；权限档案和审批人的端到端测试通过，按档案开一轮只对照过 Codex 0.172.0 的协议 schema（插件 0.5.0）；还没有在 Lithe 里运行过 |
 | `codex-cli-install` | 找不到 `codex` 时从插件管理用 npm 安装，装好的 `codex` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
 | `codex-terminal` | 在 Lithe 终端里运行 `codex`、`codex update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
@@ -38,7 +39,7 @@
 - 回答、计划和思考摘要按增量显示，随后完成的整项不重复显示；
 - 工具调用带标题、类别（命令按 `commandActions` 分成读、搜索、执行；改动分成编辑、删除、移动；网页搜索；查看图片；MCP 工具）、
   文件位置、改动和输出末尾 64 KiB；`turn/plan/updated` 显示为计划；
-- 审批请求变成 Lithe 的权限请求，选项是允许、本会话内都允许、拒绝；MCP 服务器的输入请求和 Codex 的提问还不能显示，按拒绝回答并提示；
+- 审批请求变成 Lithe 的权限请求，选项是允许、本会话内都允许、拒绝；`item/tool/requestUserInput` 转成结构化问题，答案把不透明选项 ID 映射回原始标签；含秘密输入的问题和 MCP 服务器的输入请求仍按拒绝回答并提示；
 - 每轮结束上报 Token 用量、上下文占用和结束原因（完成、取消、上下文超限、被拒绝、出错）；`account/rateLimits/updated` 上报额度窗口和套餐类型；
 - 取消发送 `turn/interrupt`；子代理线程的消息不显示；ChatGPT 登录令牌的刷新请求按不支持拒绝；
 - 线程打开后用 `model/list` 列出模型和每个模型支持的推理强度，上报为会话设置（`configOptions` 的 `model` 和 `thoughtLevel`）；
@@ -86,6 +87,27 @@
 4. 本轮结束后用量和额度显示的数字和 CLI 里 `/status` 一致。
 5. 关闭窗口再从历史里继续这个会话：对话接得上。
 6. 中英文、浅色和深色外观下都看一遍；Lithe 的日志里只有类别代码，没有对话内容。安装目录的文件不变。
+
+## codex-turn-interaction
+
+**能力**：会话声明 `steering: true`、`questions: true`。运行中补充通过 Codex 的 `turn/steer`，携带当前 `threadId` 和 `expectedTurnId`；CLI 回答后才上报 `inputResolved`，拒绝时由 Core 恢复原文。下一轮队列和停止后的暂停由 Core 管理，插件仍用 `turn/start` 和 `turn/interrupt` 执行实际轮次。
+
+`item/tool/requestUserInput` 的问题和选项转成不透明 ID，回答映射回 CLI 给出的原始标签；写入成功才移除待回答请求，写入失败可以重试。秘密输入不经过普通问题表单，MCP elicitation 仍拒绝。
+
+**证据**：`backend/src/session.rs` 接收 SDK 的补充和回答；`backend/src/translate.rs` 的
+`steering_targets_the_active_cli_turn_and_keeps_its_acknowledgement`、
+`structured_answers_use_original_labels_and_remain_retryable_until_delivered` 覆盖确认、拒绝、标签映射、取消及交付失败重试。
+
+**依赖与最近验证**：2026-11-30，macOS，当前未发布工作区。本地 Core / SDK 的协议翻译定向测试 16 项通过；2026-12-01 使用固定的远端 SDK 再次运行同一范围，16 项通过。依赖 API-45 的 `agents` 0 内交互扩展；SDK 与测试依赖已固定到 [`a38b3fc3867a85cb9aa27fb53bcd0541708db497`](https://github.com/Lithe-IDEA/Lithe-core-rust/commit/a38b3fc3867a85cb9aa27fb53bcd0541708db497)（[Core PR #239](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/239)，尚未合入）。需要配套的宿主交互改动与该 Core 修订；现有稳定宿主不能交付此扩展，本次不发布插件。没有在 Lithe 原生窗口或 Windows 上验收，状态保持 `pending`。
+
+**日志接线**：补充由 CLI 接受时仅通过报告更新状态；CLI 拒绝或补充处理失败由 Core 记录一次终态。回答处理失败由 SDK 记录一次，Core 保留问题；主动取消不记错误。高频输出继续不记录成功，日志不带用户输入或 CLI 消息正文。
+
+**验证方法**（macOS 和 Windows 各一遍）：
+
+1. 在包含交互扩展的宿主中运行任务，立即补充范围限制；确认仍是同一轮，接受后才显示补充。制造拒绝时原文和附件恢复，用户新草稿保留。
+2. 排队两项任务，完成后按顺序执行；停止当前任务，剩余队列保持暂停，删除一项后显式继续。
+3. 触发 `requestUserInput`，分别提交选项、文字、取消；交付失败保留答案可重试，成功后表单消失；秘密输入和 MCP elicitation 仍拒绝。
+4. 检查中英文与明暗主题、插件日志的唯一终态和隐私边界，完整流程前后插件安装目录的哈希一致。
 
 ## codex-terminal
 

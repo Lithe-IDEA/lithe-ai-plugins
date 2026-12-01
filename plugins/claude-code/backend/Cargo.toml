@@ -15,11 +15,10 @@ path = "src/main.rs"
 [dependencies]
 # Session files time every line in RFC 3339.
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-# The Rust plugin SDK has no release tag yet. This is Lithe-core-rust main
-# after #224, whose Core passes a prompt's files and images by path
-# (AgentAttachment) and reads and edits an agent's configuration through its
-# plugin (#223).
-lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b8811351cc6e6427aeda878e1aacc186b9a72ef8" }
+# The SDK has no release tag yet. Pin the interaction extension from
+# Lithe-core-rust PR #239 (not merged or released yet), including attachment
+# and configuration support. Requires a host built with that Core revision.
+lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "f8fe577e316caff5c72063083ffede8fe859f413" }
 # The images of a prompt go to the CLI in base64, scaled down when the
 # Messages API takes them smaller.
 base64 = "0.22"
@@ -33,11 +32,11 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 [dev-dependencies]
 # Core's own check of the manifest, the one every host runs before installing
 # the plugin; a test passes plugin.json through it. Same commit as the SDK.
-lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b8811351cc6e6427aeda878e1aacc186b9a72ef8" }
+lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "f8fe577e316caff5c72063083ffede8fe859f413" }
 # Core's session cache, which checks and stores what the scan function
 # answers; a test reads session files through it the way Lithe does.
-lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b8811351cc6e6427aeda878e1aacc186b9a72ef8" }
-lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b8811351cc6e6427aeda878e1aacc186b9a72ef8" }
+lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "f8fe577e316caff5c72063083ffede8fe859f413" }
+lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "f8fe577e316caff5c72063083ffede8fe859f413" }
 
 [profile.release]
 strip = true
