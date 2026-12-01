@@ -2,7 +2,7 @@
   "schemaVersion": 0,
   "id": "io.github.lithe-idea.codex",
   "displayName": "Codex",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "pluginAPIVersion": 0,
   "requires": {
     "agents": 0,
