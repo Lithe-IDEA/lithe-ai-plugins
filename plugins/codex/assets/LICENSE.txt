@@ -1,7 +1,8 @@
 codex-store.svg is the Codex mark from lobe-icons (@lobehub/icons-static-svg
-1.106.0, icons/codex.svg, https://github.com/lobehub/lobe-icons), black, set on
-a white rounded tile with a light gray edge so the transparent ">_" shows in
-both light and dark themes. The tile is original Lithe artwork. Codex is a
+1.106.0, icons/codex.svg, https://github.com/lobehub/lobe-icons), filled blue
+(#3941FF, the dark end of the gradient in lobe-icons' codex-color.svg because the
+host draws solid fills only), set on a white rounded tile with a light gray edge
+so it reads the same in light and dark themes. The tile is original Lithe artwork. Codex is a
 trademark of OpenAI; the mark only names the CLI this plugin runs.
 The file is used only by the Lithe Store listing and is not part of the plugin
 package.
