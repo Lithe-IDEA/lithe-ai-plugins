@@ -140,10 +140,16 @@ nvm 或任意 npm 前缀下装的 `claude` 都能认出安装位置；原生安�
 
 `claude.sessions.read` 按 Core 记下的位置读回标题或消息，给历史列表和继续对话用。
 
+历史里的 `tool_result` 作为工具输出展示，支持字符串和文本块，不当作用户提问或标题，也不读取图片数据。
+
+Core 传 `toolCalls: true` 时（历史分页），`tool_use` 和 `tool_result` 带上实时 `toolCall` 的字段：调用与结果共用 `toolCallID`，类别、标题、文件位置和失败状态由实时翻译的同一份代码（`tool_use_details`、`tool_result_details`）算出，`TodoWrite` 不作为工具出现，所以历史轮次和当时实时看到的一样。没传时保持原来的结果形状。
+
+2026-11-30，macOS，本地未发布源码的 `records::tests` 9 项通过，覆盖工具结果、标题与提示词的区分。双向历史分页和显示旧消息后继续原会话需要配套的 Core 与桌面端改动；尚未固定包含这些改动的发布版本，原生窗口和 Windows 验收保持 `pending`。单条历史文本仍受 256 KiB 上限限制。
+
 **证据**：
 
 - `plugin.json` 的 `sessionSources`，权限 `agents.sessions.read`。
-- `backend/src/records.rs`：`scans_sessions_calls_and_spans`、`a_subagent_file_adds_calls_to_its_session_as_a_thread`、`reads_titles_and_messages`、
+- `backend/src/records.rs`：`scans_sessions_calls_and_spans`、`a_subagent_file_adds_calls_to_its_session_as_a_thread`、`reads_titles_and_messages`、`tool_calls_carry_the_live_details_when_asked`、
   `the_users_name_outranks_the_generated_title_across_chunks`、`the_working_directory_is_the_files_project`、
   `the_state_stays_within_cores_limit`、`refuses_other_sources_and_skips_bad_lines`；`backend/src/usage.rs` 的缓存写入拆分。
 - `backend/src/core_cache.rs`：`cores_cache_accepts_every_record` 经 Core 自己的会话缓存（`lithe-agent-sessions`）同步示例文件，
@@ -160,6 +166,7 @@ nvm 或任意 npm 前缀下装的 `claude` 都能认出安装位置；原生安�
 
 1. 打开“读取会话文件”，等 Lithe 读完。
 2. Agent 工具窗口的历史列出最近的 Claude Code 会话，标题和 CLI 里 `/resume` 看到的一致；搜索一句说过的话能找到对应会话。
+   打开长会话双向滚动，工具输出与问答按记录顺序显示；从历史恢复后先显示旧消息，再沿原会话继续提问，重复恢复不新开会话。
 3. Lithe 的 AI 管理窗口里，用量页按日、按模型的调用次数和 Token 与 Claude Code 的统计对得上；有子代理的会话，子代理的调用也算在内。
 4. 关掉“读取会话文件”后，历史和用量里不再有 Claude Code 的记录。
 
