@@ -2,7 +2,7 @@
   "schemaVersion": 0,
   "id": "io.github.lithe-idea.claude-code",
   "displayName": "Claude Code",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "pluginAPIVersion": 0,
   "requires": {
     "agents": 0,
@@ -201,6 +201,22 @@
             "macos",
             "linux"
           ]
+        },
+        {
+          "root": {
+            "kind": "environment",
+            "variable": "APPDATA"
+          },
+          "pattern": "npm",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "root": {
+            "kind": "home"
+          },
+          "pattern": ".npm-global"
         }
       ],
       "commands": [

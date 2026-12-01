@@ -202,6 +202,22 @@
             "macos",
             "linux"
           ]
+        },
+        {
+          "root": {
+            "kind": "environment",
+            "variable": "APPDATA"
+          },
+          "pattern": "npm",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "root": {
+            "kind": "home"
+          },
+          "pattern": ".npm-global"
         }
       ],
       "commands": [
