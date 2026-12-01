@@ -145,6 +145,8 @@ struct Pending {
 /// One native session's translation state.
 pub struct Translator {
     cwd: String,
+    /// Core takes a shell call's command apart from its title.
+    tool_commands: bool,
     resume: Option<String>,
     /// The session's thread, once Codex started or resumed it.
     thread: Option<String>,
@@ -237,6 +239,7 @@ impl Translator {
     pub fn new(cwd: &str, resume: Option<&str>) -> Self {
         Self {
             cwd: cwd.to_string(),
+            tool_commands: false,
             resume: resume.map(str::to_string),
             thread: None,
             broken: None,
@@ -274,6 +277,13 @@ impl Translator {
             context_used: None,
             context_window: None,
         }
+    }
+
+    /// Sends a shell call's `command` apart, as `didStart`'s `toolCommands`
+    /// says Core takes it; older hosts reject the field.
+    pub fn with_tool_commands(mut self, tool_commands: bool) -> Self {
+        self.tool_commands = tool_commands;
+        self
     }
 
     fn request(&mut self, call: Call, method: &str, params: Value) -> Value {
@@ -964,7 +974,10 @@ impl Translator {
                 }
             }
             Some(kind) => {
-                if let Some(event) = tool_call(turn, id, kind, item, completed) {
+                if let Some(mut event) = tool_call(turn, id, kind, item, completed) {
+                    if !self.tool_commands {
+                        event.as_object_mut().expect("an object").remove("command");
+                    }
                     self.tools
                         .insert(id.to_string(), string(&event, "title").map(str::to_string));
                     effects.event(event);
@@ -1224,6 +1237,9 @@ impl Translator {
 }
 
 /// A tool item as a tool call event; `None` for items that are not tools.
+/// A shell call that runs carries its whole command line as `command`, which
+/// the caller drops unless Core takes it; Codex gives no description, so the
+/// title stays the command on one line.
 pub(crate) fn tool_call(
     turn: u64,
     id: &str,
@@ -1276,6 +1292,9 @@ pub(crate) fn tool_call(
     if let Some(title) = title {
         event["title"] = title.into();
     }
+    if let Some(command) = shell_command(kind, tool_kind, item) {
+        event["command"] = command.into();
+    }
     let locations = locations(kind, item);
     if !locations.is_empty() {
         event["locations"] = locations.into();
@@ -1298,6 +1317,14 @@ pub(crate) fn tool_call(
         }
     }
     Some(event)
+}
+
+/// The command line of a command item that runs, within the event's bounds.
+fn shell_command<'a>(kind: &str, tool_kind: &str, item: &'a Value) -> Option<&'a str> {
+    (kind == "commandExecution" && tool_kind == "execute")
+        .then(|| string(item, "command"))
+        .flatten()
+        .filter(|command| !command.trim().is_empty() && command.len() <= MAX_TEXT)
 }
 
 /// A command Codex parsed as only reads is a read; as only searches and
@@ -1758,6 +1785,30 @@ mod tests {
                 "text": "Done.", "delta": false })
             ]
         );
+    }
+
+    #[test]
+    fn a_running_command_carries_its_command_line_only_when_core_takes_it() {
+        let run = json!({ "type": "commandExecution", "id": "call_1", "command": "make\n  test",
+            "cwd": "/w", "status": "inProgress", "commandActions": [{ "type": "unknown" }] });
+        let read = json!({ "type": "commandExecution", "id": "call_2", "command": "cat a.rs",
+            "cwd": "/w", "status": "inProgress", "commandActions": [{ "type": "read" }] });
+        let mut translator = running().with_tool_commands(true);
+        let events = translator
+            .output(&lines(&[
+                item("item/started", "t1", run.clone()),
+                item("item/started", "t1", read.clone()),
+            ]))
+            .events;
+        assert_eq!(events[0]["toolKind"], "execute");
+        assert_eq!(events[0]["title"], "make   test");
+        assert_eq!(events[0]["command"], "make\n  test");
+        assert_eq!(events[1]["toolKind"], "read");
+        assert!(events[1].get("command").is_none());
+        let events = running()
+            .output(&lines(&[item("item/started", "t1", run)]))
+            .events;
+        assert!(events[0].get("command").is_none());
     }
 
     #[test]

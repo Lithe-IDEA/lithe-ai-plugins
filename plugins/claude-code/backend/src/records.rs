@@ -424,7 +424,11 @@ pub fn read(params: &Value) -> Result<Value, FunctionError> {
                     None => json!({}),
                 }
             } else {
-                json!({ "messages": messages(&lines, params["toolCalls"] == true) })
+                json!({ "messages": messages(
+                    &lines,
+                    params["toolCalls"] == true,
+                    params["toolCommands"] == true,
+                ) })
             }
         })
         .collect();
@@ -450,7 +454,7 @@ fn title(lines: &[Value]) -> Option<String> {
 /// The conversation of the lines: prompts, replies, thinking and tool calls.
 /// With `details`, a tool call and its result carry the live `toolCall`
 /// fields under the call's ID, so the host shows the turn as it showed live.
-fn messages(lines: &[Value], details: bool) -> Vec<Value> {
+fn messages(lines: &[Value], details: bool, commands: bool) -> Vec<Value> {
     let mut messages = Vec::new();
     let mut size = 0;
     let mut push = |role: &str,
@@ -541,7 +545,7 @@ fn messages(lines: &[Value], details: bool) -> Vec<Value> {
                             let input = &block["input"];
                             match call_id(block, "id").filter(|_| details) {
                                 Some(id) => {
-                                    let mut call = tool_use_details(name, input);
+                                    let mut call = tool_use_details(name, input, commands);
                                     call.insert("toolCallID".into(), id.into());
                                     call.insert("status".into(), "inProgress".into());
                                     bound_call(&mut call);
@@ -896,6 +900,27 @@ mod tests {
     }
 
     #[test]
+    fn shell_calls_carry_their_command_only_when_asked() {
+        let lines = vec![json!({ "type": "assistant", "message": { "content": [
+            { "type": "tool_use", "id": "toolu_1", "name": "Bash",
+              "input": { "command": "ls -la", "description": "List the files" } }] } })
+        .to_string()];
+        let request = |commands: bool| {
+            json!({ "agentID": "claude", "sourceID": "projects", "mode": "messages",
+                "toolCalls": true, "toolCommands": commands, "items": [{ "path": "/p", "lines": lines }] })
+        };
+        let answer = read(&request(true)).expect("messages");
+        assert_eq!(
+            answer["items"][0]["messages"],
+            json!([{ "role": "tool", "text": "", "toolName": "Bash", "toolCallID": "toolu_1",
+                "status": "inProgress", "toolKind": "execute", "title": "List the files", "command": "ls -la" }])
+        );
+        let answer = read(&request(false)).expect("messages");
+        assert_eq!(answer["items"][0]["messages"][0]["title"], "Bash(ls -la)");
+        assert!(answer["items"][0]["messages"][0].get("command").is_none());
+    }
+
+    #[test]
     fn reads_titles_and_messages() {
         let text =
             |values: &[Value]| -> Vec<String> { values.iter().map(Value::to_string).collect() };
@@ -948,7 +973,7 @@ mod tests {
         ];
         assert!(lines.iter().all(|line| prompt_text(line).is_none()));
         assert_eq!(
-            messages(&lines, false),
+            messages(&lines, false, false),
             vec![
                 json!({"role": "tool", "text": "three files found"}),
                 json!({"role": "tool", "text": "build passed"}),

@@ -52,7 +52,7 @@ impl ClaudeSession {
         let mut session = Self {
             handle,
             diagnostics,
-            translator: Translator::default(),
+            translator: Translator::new(start.tool_commands),
             noted: HashSet::new(),
         };
         let initialize = session.translator.initialize();

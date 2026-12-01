@@ -57,7 +57,8 @@ impl CodexSession {
         let mut session = Self {
             handle,
             diagnostics,
-            translator: Translator::new(&start.cwd, start.resume.as_deref()),
+            translator: Translator::new(&start.cwd, start.resume.as_deref())
+                .with_tool_commands(start.tool_commands),
             noted: HashSet::new(),
         };
         let initialize = session.translator.initialize();
