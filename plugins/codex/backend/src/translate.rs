@@ -1081,7 +1081,13 @@ impl Translator {
 }
 
 /// A tool item as a tool call event; `None` for items that are not tools.
-fn tool_call(turn: u64, id: &str, kind: &str, item: &Value, completed: bool) -> Option<Value> {
+pub(crate) fn tool_call(
+    turn: u64,
+    id: &str,
+    kind: &str,
+    item: &Value,
+    completed: bool,
+) -> Option<Value> {
     let (tool_kind, title) = match kind {
         "commandExecution" => (
             command_kind(&item["commandActions"]),

@@ -234,6 +234,35 @@ fn diff(name: &str, input: &Value) -> Option<Value> {
     Some(diff)
 }
 
+/// What a `tool_use` block shows of its call, in the `toolCall` event's
+/// fields: its kind, title and the files it works on. A live session and a
+/// recorded one show a call alike.
+pub fn tool_use_details(name: &str, input: &Value) -> Map<String, Value> {
+    let mut details = Map::new();
+    details.insert("toolKind".into(), tool_kind(name).into());
+    if let Some(title) = tool_title(name, input) {
+        details.insert("title".into(), title.into());
+    }
+    let locations = locations(name, input);
+    if !locations.is_empty() {
+        details.insert("locations".into(), locations.into());
+    }
+    details
+}
+
+/// A `tool_result` block's status and the tail of its output.
+pub fn tool_result_details(block: &Value) -> (&'static str, String) {
+    let status = if block["is_error"] == true {
+        "failed"
+    } else {
+        "completed"
+    };
+    (
+        status,
+        tail(&tool_output(&block["content"]), MAX_OUTPUT).to_string(),
+    )
+}
+
 /// TodoWrite's list as plan entries.
 fn plan(turn: u64, input: &Value) -> Option<Value> {
     let entries: Vec<Value> = input["todos"]
@@ -729,14 +758,11 @@ impl Translator {
         }
         self.tools.insert(id.to_string());
         let mut event = json!({ "kind": "toolCall", "turn": turn, "toolCallID": id,
-            "status": "pending", "toolKind": tool_kind(name) });
-        if let Some(title) = tool_title(name, input) {
-            event["title"] = title.into();
-        }
-        let locations = locations(name, input);
-        if !locations.is_empty() {
-            event["locations"] = locations.into();
-        }
+            "status": "pending" });
+        event
+            .as_object_mut()
+            .expect("an object")
+            .extend(tool_use_details(name, input));
         if let Some(diff) = diff(name, input) {
             event["diff"] = diff;
         }
@@ -753,16 +779,11 @@ impl Translator {
             else {
                 continue;
             };
-            let status = if block["is_error"] == true {
-                "failed"
-            } else {
-                "completed"
-            };
+            let (status, output) = tool_result_details(block);
             let mut event =
                 json!({ "kind": "toolCall", "turn": turn, "toolCallID": id, "status": status });
-            let output = tool_output(&block["content"]);
             if !output.is_empty() {
-                event["output"] = tail(&output, MAX_OUTPUT).into();
+                event["output"] = output.into();
             }
             effects.event(event);
         }

@@ -152,7 +152,9 @@ Agent 工具窗口找不到 `codex` 时提示并打开插件管理里的本插�
 
 历史读取逐行兼容旧事件、`response_item` 和 `item_completed` 混合的文件，保留思考摘要、工具参数和工具输出，排除环境与指令注入。能够关联的镜像消息使用稳定 ID；只有 Core 显式传 `messageIDs: true` 时才返回 ID，旧宿主的普通读取保持原有结构。
 
-2026-11-30，macOS，本地未发布源码的 `records::tests` 12 项通过，覆盖混合格式、跨读取镜像 ID、分块扫描去重和旧读取兼容。双向历史分页和显示旧消息后继续原会话需要配套的 Core 与桌面端改动；尚未固定包含这些改动的发布版本，原生窗口和 Windows 验收保持 `pending`。单条历史文本仍受 256 KiB 上限限制。
+Core 传 `toolCalls: true` 时（历史分页），工具消息带上实时 `toolCall` 的字段：`item_completed` 的工具条目先换成 app server 的实时条目形状，再交给实时翻译的 `tool_call` 算出类别、标题、文件位置、状态和输出；`function_call` 与它的输出按 `call_id` 共用 `toolCallID`，去掉统一执行输出的头部并按退出码判断失败；`update_plan` 不作为工具出现。所以历史轮次和当时实时看到的一样。
+
+2026-11-30，macOS，本地未发布源码的 `records::tests` 13 项通过，覆盖混合格式、跨读取镜像 ID、分块扫描去重、旧读取兼容和 `toolCalls` 的实时字段（`tool_calls_carry_the_live_details_when_asked`）。双向历史分页和显示旧消息后继续原会话需要配套的 Core 与桌面端改动；尚未固定包含这些改动的发布版本，原生窗口和 Windows 验收保持 `pending`。单条历史文本仍受 256 KiB 上限限制。
 
 **证据**：
 

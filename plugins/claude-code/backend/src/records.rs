@@ -19,7 +19,7 @@ use serde_json::{json, Map, Value};
 
 use crate::launch::AGENT;
 use crate::text::{head, project_key, timestamp_ms, token};
-use crate::translate::tool_title;
+use crate::translate::{tool_result_details, tool_title, tool_use_details};
 use crate::usage;
 
 /// `agents[].sessionSources[].id` in plugin.json.
@@ -424,7 +424,7 @@ pub fn read(params: &Value) -> Result<Value, FunctionError> {
                     None => json!({}),
                 }
             } else {
-                json!({ "messages": messages(&lines) })
+                json!({ "messages": messages(&lines, params["toolCalls"] == true) })
             }
         })
         .collect();
@@ -448,11 +448,21 @@ fn title(lines: &[Value]) -> Option<String> {
 }
 
 /// The conversation of the lines: prompts, replies, thinking and tool calls.
-fn messages(lines: &[Value]) -> Vec<Value> {
+/// With `details`, a tool call and its result carry the live `toolCall`
+/// fields under the call's ID, so the host shows the turn as it showed live.
+fn messages(lines: &[Value], details: bool) -> Vec<Value> {
     let mut messages = Vec::new();
     let mut size = 0;
-    let mut push = |role: &str, text: &str, at: Option<i64>, tool: Option<&str>| {
-        if messages.len() >= MAX_MESSAGES || size >= MAX_MESSAGES_BYTES || text.trim().is_empty() {
+    let mut push = |role: &str,
+                    text: &str,
+                    at: Option<i64>,
+                    tool: Option<&str>,
+                    call: Option<Map<String, Value>>| {
+        let call = call.filter(|_| details);
+        if messages.len() >= MAX_MESSAGES
+            || size >= MAX_MESSAGES_BYTES
+            || (text.trim().is_empty() && call.is_none())
+        {
             return;
         }
         let mut message = json!({ "role": role, "text": head(text.trim(), MAX_MESSAGE) });
@@ -461,6 +471,9 @@ fn messages(lines: &[Value]) -> Vec<Value> {
         }
         if let Some(tool) = tool {
             message["toolName"] = head(tool, 256).into();
+        }
+        if let Some(call) = call {
+            message.as_object_mut().expect("an object").extend(call);
         }
         // The first message that does not fit ends the answer, so what it
         // holds stays in order.
@@ -471,28 +484,30 @@ fn messages(lines: &[Value]) -> Vec<Value> {
             size = MAX_MESSAGES_BYTES;
         }
     };
+    let call_id = |block: &Value, key: &str| {
+        string(block, key)
+            .filter(|id| !id.is_empty() && id.len() <= MAX_CALL_LABEL)
+            .map(str::to_string)
+    };
     for line in lines {
         let at = string(line, "timestamp").and_then(timestamp_ms);
         match string(line, "type") {
             Some("user") => {
                 if let Some(text) = prompt_text(line) {
-                    push("user", &text, at, None);
+                    push("user", &text, at, None, None);
                 }
                 for block in line["message"]["content"].as_array().into_iter().flatten() {
                     if block["type"] != "tool_result" {
                         continue;
                     }
-                    let text = match &block["content"] {
-                        Value::String(text) => text.clone(),
-                        Value::Array(parts) => parts
-                            .iter()
-                            .filter(|part| part["type"] == "text")
-                            .filter_map(|part| string(part, "text"))
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        _ => String::new(),
-                    };
-                    push("tool", &text, at, None);
+                    let (status, output) = tool_result_details(block);
+                    let call = call_id(block, "tool_use_id").map(|id| {
+                        let mut call = Map::new();
+                        call.insert("toolCallID".into(), id.into());
+                        call.insert("status".into(), status.into());
+                        call
+                    });
+                    push("tool", &output, at, None, call);
                 }
             }
             Some("assistant") if line["isApiErrorMessage"] != true => {
@@ -507,18 +522,43 @@ fn messages(lines: &[Value]) -> Vec<Value> {
                             string(block, "text").unwrap_or_default(),
                             at,
                             None,
+                            None,
                         ),
                         Some("thinking") => push(
                             "thought",
                             string(block, "thinking").unwrap_or_default(),
                             at,
                             None,
+                            None,
                         ),
                         Some("tool_use") => {
                             let name = string(block, "name").filter(|name| !name.is_empty());
                             let name = name.unwrap_or("tool");
-                            let title = tool_title(name, &block["input"]);
-                            push("tool", title.as_deref().unwrap_or(name), at, Some(name));
+                            // A to-do list shows as the session's plan, not as a call.
+                            if details && name == "TodoWrite" {
+                                continue;
+                            }
+                            let input = &block["input"];
+                            match call_id(block, "id").filter(|_| details) {
+                                Some(id) => {
+                                    let mut call = tool_use_details(name, input);
+                                    call.insert("toolCallID".into(), id.into());
+                                    call.insert("status".into(), "inProgress".into());
+                                    bound_call(&mut call);
+                                    push("tool", "", at, Some(name), Some(call));
+                                }
+                                // Without details the call shows as its title.
+                                None => {
+                                    let title = tool_title(name, input);
+                                    push(
+                                        "tool",
+                                        title.as_deref().unwrap_or(name),
+                                        at,
+                                        Some(name),
+                                        None,
+                                    );
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -528,6 +568,24 @@ fn messages(lines: &[Value]) -> Vec<Value> {
         }
     }
     messages
+}
+
+/// Longest tool-call ID, title and path a record message may carry.
+const MAX_CALL_LABEL: usize = 1024;
+
+/// Keeps a call's title and locations within the record message bounds.
+fn bound_call(call: &mut Map<String, Value>) {
+    if let Some(Value::String(title)) = call.get_mut("title") {
+        *title = head(title, MAX_CALL_LABEL).to_string();
+    }
+    if let Some(Value::Array(locations)) = call.get_mut("locations") {
+        locations.retain(|location| {
+            string(location, "path").is_some_and(|path| path.len() <= MAX_CALL_LABEL)
+        });
+        if locations.is_empty() {
+            call.remove("locations");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -810,6 +868,34 @@ mod tests {
     }
 
     #[test]
+    fn tool_calls_carry_the_live_details_when_asked() {
+        let text =
+            |values: &[Value]| -> Vec<String> { values.iter().map(Value::to_string).collect() };
+        let lines = text(&[
+            json!({ "type": "assistant", "message": { "content": [
+                { "type": "tool_use", "id": "toolu_1", "name": "Read", "input": { "file_path": "/w/main.go", "offset": 3 } },
+                { "type": "tool_use", "id": "toolu_2", "name": "TodoWrite", "input": { "todos": [] } }] } }),
+            json!({ "type": "user", "message": { "content": [
+                { "type": "tool_result", "tool_use_id": "toolu_1", "content": "package main" },
+                { "type": "tool_result", "tool_use_id": "toolu_3", "is_error": true, "content": "" }] } }),
+        ]);
+        let answer = read(
+            &json!({ "agentID": "claude", "sourceID": "projects", "mode": "messages",
+            "toolCalls": true, "items": [{ "path": "/p", "lines": lines }] }),
+        )
+        .expect("messages");
+        assert_eq!(
+            answer["items"][0]["messages"],
+            json!([
+                { "role": "tool", "text": "", "toolName": "Read", "toolCallID": "toolu_1", "status": "inProgress",
+                  "toolKind": "read", "title": "Read(/w/main.go)", "locations": [{ "path": "/w/main.go", "line": 3 }] },
+                { "role": "tool", "text": "package main", "toolCallID": "toolu_1", "status": "completed" },
+                { "role": "tool", "text": "", "toolCallID": "toolu_3", "status": "failed" }
+            ])
+        );
+    }
+
+    #[test]
     fn reads_titles_and_messages() {
         let text =
             |values: &[Value]| -> Vec<String> { values.iter().map(Value::to_string).collect() };
@@ -862,7 +948,7 @@ mod tests {
         ];
         assert!(lines.iter().all(|line| prompt_text(line).is_none()));
         assert_eq!(
-            messages(&lines),
+            messages(&lines, false),
             vec![
                 json!({"role": "tool", "text": "three files found"}),
                 json!({"role": "tool", "text": "build passed"}),
