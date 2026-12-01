@@ -22,6 +22,8 @@
 > 较早的桌面端不认识 `agents` 能力、`agents.*` 权限和这些清单字段，会拒绝安装。
 > 0.0.1 在 Lithe 里切换模型、推理强度和权限模式（含“自动”和“不询问”）；提示可以带文件、文件夹和图片，不限大小，图片（PNG、JPEG、GIF、WebP）读出后以 base64 图片块放在正文前面交给 Claude Code，超出 Messages API 的限制（每张 base64 后 5 MB、边长 8000 像素，一次超过 20 张时边长 2000 像素）时先缩小到长边 1568 像素再发，不拒绝，文件和文件夹以 `[@名称](file:///…)` 写进正文，由 Claude Code 自己去读；
 > 声明 Agent 资源库用的 `configuration` 和 `agents.configuration` 权限，资源库和用量由 Lithe 自己显示；带上 Claude Code 的图标。
+> 0.0.2 需要 Lithe 桌面端 0.8.23 或更新版本：对话中排进下一轮、回答提问和按实时样式回显历史里的工具调用，用到 0.8.23 在 `agents` 0 内新增的请求和事件；
+> 清单的 `toolDefinitions` 1（`npm` 归到“包管理器”一组）需要 0.8.22。
 > 按 Claude Code 2.1.332 的真实输出核对过。
 
 ## 功能
@@ -68,7 +70,7 @@
 
 ## 工作方式
 
-- `claude` 按工具定义查找：先 `PATH`，再原生安装的 `~/.local`、Homebrew、`/usr/local` 和 Lithe 为本插件装过的目录。npm 装的 `claude` 是指向
+- `claude` 按工具定义查找：先 `PATH`，再原生安装的 `~/.local`、Homebrew、`/usr/local`、npm 的全局目录（Windows 的 `%APPDATA%\npm`，各平台的 `~/.npm-global`）和 Lithe 为本插件装过的目录。npm 装的 `claude` 是指向
   `lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe`（各平台都是原生程序）的链接，这个入口也是工具定义的布局，
   所以 nvm 或 npm 前缀下装的 `claude` 能认出安装位置。安装方式（`commandInstallers`）用插件自己定义的 `npm` 运行
   `npm install --global @anthropic-ai/claude-code`；装进 Lithe 管理的目录时加 `--prefix <目录>`，命令在它的 `bin` 下；

@@ -15,6 +15,18 @@ test("claude-code declares Windows layouts and shared npm definition identical t
   assert.ok(claudeManifest.requiresTools.includes("npm"));
   const claudeTool = claudeManifest.toolDefinitions.find((t) => t.id === "io.github.lithe-idea.claude-code:claude");
   assert.ok(claudeTool.executableLayouts.some((l) => l.path === "claude.cmd" && l.platforms?.includes("windows")));
+  // npm's global directories are scanned, so claude.cmd is found when PATH does not carry them.
+  assert.ok(
+    claudeTool.discovery.some(
+      (d) =>
+        d.root.kind === "environment" &&
+        d.root.variable === "APPDATA" &&
+        d.pattern === "npm" &&
+        d.platforms?.length === 1 &&
+        d.platforms[0] === "windows",
+    ),
+  );
+  assert.ok(claudeTool.discovery.some((d) => d.root.kind === "home" && d.pattern === ".npm-global" && !d.platforms));
 
   const npmFromClaude = claudeManifest.toolDefinitions.find((t) => t.id === "npm");
   const npmFromCodex = codexManifest.toolDefinitions.find((t) => t.id === "npm");

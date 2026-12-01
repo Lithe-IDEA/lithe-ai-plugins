@@ -22,6 +22,8 @@
 > 较早的桌面端不认识 `agents` 能力、`agents.*` 权限和这些清单字段，会拒绝安装。
 > 0.0.1 在 Lithe 里切换模型、推理强度、权限档案和审批人；提示可以带文件、文件夹和图片，不限大小，图片（PNG、JPEG、GIF、WebP）按路径交给 Codex（`localImage`），由 Codex 自己读，文件和文件夹以 `[@名称](file:///…)` 写进正文，由 Codex 用自己的工具去读；
 > 声明 Agent 资源库用的 `configuration` 和 `agents.configuration` 权限，资源库和用量由 Lithe 自己显示；带上 Codex 的图标。
+> 0.0.2 需要 Lithe 桌面端 0.8.23 或更新版本：对话中排进下一轮、立即补充、回答提问和按实时样式回显历史里的工具调用，用到 0.8.23 在 `agents` 0 内新增的请求和事件；
+> 清单的 `toolDefinitions` 1（`npm` 归到“包管理器”一组）需要 0.8.22。
 > 按 Codex CLI 0.172.0 的真实输出和源码核对过。
 
 ## 功能
@@ -85,7 +87,7 @@
   Codex 向用户提问（`item/tool/requestUserInput`）时拒绝请求，两种都在会话里给出提示；其他请求按不支持拒绝。
 - 事件每批最多 256 个发给 Core；Core 拒收一批时逐个重发，其余事件照样到达，被拒的权限请求按拒绝回答 CLI。
 - 额度来自 `account/rateLimits/updated`：每次更新只带变化的窗口，后端每次都把见过的所有窗口一起上报，最多 8 个。
-- `codex` 按工具定义查找：先 `PATH`，再 Homebrew、`/usr/local` 和 Lithe 为本插件装过的目录。npm 装的 `codex` 是指向
+- `codex` 按工具定义查找：先 `PATH`，再 Homebrew、`/usr/local`、npm 的全局目录（Windows 的 `%APPDATA%\npm`，各平台的 `~/.npm-global`）和 Lithe 为本插件装过的目录。npm 装的 `codex` 是指向
   `lib/node_modules/@openai/codex/bin/codex.js` 的链接，这个入口也是工具定义的布局，所以 nvm 或 npm 前缀下装的 `codex` 能认出安装位置。
   安装方式（`commandInstallers`）用插件自己定义的 `npm` 运行 `npm install --global @openai/codex`；装进 Lithe 管理的目录时加
   `--prefix <目录>`，命令在它的 `bin` 下；装到 npm 默认位置时，用 `npm prefix --global` 找到 `bin`。
