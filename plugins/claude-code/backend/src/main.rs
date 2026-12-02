@@ -68,7 +68,9 @@ fn backend() -> Result<Backend, SdkError> {
             configuration::edit(&params)
         })?
         .function(providers::READ, |params, _| providers::read(&params))?
-        .function(providers::EDIT, |params, _| providers::edit(&params))?
+        .function(providers::EDIT, |params, context| {
+            providers::edit(&params, &context.credentials())
+        })?
         .on_agent_sessions(move |start, handle| {
             ClaudeSession::start(start, handle, diagnostics.clone())
         });

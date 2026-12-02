@@ -29,7 +29,8 @@
 > 0.0.3 在 Lithe 桌面端 0.8.24 或更新版本上把命令类工具调用的命令行单独发给 Lithe（`agents` 0 内的 `toolCommands`）；更早的桌面端不声明它，工具调用照旧只有标题。
 > 下一版（未发布）给 Lithe 的 AI 管理窗口回答模型与供应商（`agents` 0 内的 `configuration.providers`），需要包含
 > [Lithe-core-rust#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248) 的桌面端；#248 还没合入，后端暂时固定它的提交 `60fdeb7c`。
-> 按 Codex CLI 0.172.0 的真实输出和源码核对过，模型与供应商按 0.173 的源码核对。
+> （`keySet`、`key`、`clearKey` 在这个提交之后才加进 #248，合入后要把固定的提交升到 #248 合入的提交。）
+> 按 Codex CLI 0.172.0 的真实输出和源码核对过，模型与供应商按 0.173 的源码核对，密钥字段按 openai/codex main `350d8a47` 核对。
 
 ## 功能
 
@@ -44,7 +45,7 @@
 | 安装 CLI | 找不到 `codex` 时，Lithe 提示并打开插件管理，在 Codex 的 Agent 卡片上用 npm 安装 `@openai/codex`：装进 Lithe 为插件管理的目录，或装到 npm 的全局目录；运行前显示完整命令行、会联网和安装位置，用户确认后才运行 |
 | 会话记录 | 读 `~/.codex/sessions` 和 `~/.codex/archived_sessions` 下的 `**/*.jsonl`（设置了 `CODEX_HOME` 时读它下面的同名目录），给 Lithe 的用量统计、历史列表和全文搜索：每次模型调用的模型、输入、输出和缓存读取；会话标题（第一句提示词）、工作目录、CLI 版本、从哪个会话分叉；子代理线程的调用归到启动它的会话；只调用一次模型的轮次带上首个令牌时间和时长，给 Lithe 的输出速度排行 |
 | 资源库 | Lithe 的 Agent 资源库（指令、技能、MCP 服务器、Hooks）读到 Codex 现在的配置：`config.toml` 的 MCP 服务器（`enabled = false` 的不列），`hooks.json` 和 `config.toml` 的 `[hooks]` 里的 Hook，Codex 自带的技能和旧技能目录里的技能（按 `skills.config` 去掉停用的），以及启用的 Codex 插件带来的 MCP 服务器、Hook 和技能（标出来自哪个插件，只显示，不修改）。用户在资源库里给 Codex 打开或关掉一个 MCP 服务器或 Hook 时，插件改 Codex 自己的配置文件，其余内容、注释和格式原样保留。指令写进 `AGENTS.md`、技能链接进 `~/.agents/skills` 由 Core 完成，不经后端 |
-| 模型与供应商 | Lithe 的 AI 管理窗口读到 Codex `config.toml` 里的默认模型（`model`）、当前供应商（`model_provider`，没写时是内置的 `openai`）、Codex 内置的 6 个供应商和用户在 `[model_providers.<ID>]` 里定义的供应商（名称、地址、密钥变量、协议，请求头和查询参数只给名字），以及 `$CODEX_HOME/<名字>.config.toml` 配置档里的模型和供应商（只显示）。用户在 Lithe 里加、改、删一个自定义供应商，或换默认模型、当前供应商时，插件改 `config.toml`，其余内容、注释和格式原样保留 |
+| 模型与供应商 | Lithe 的 AI 管理窗口读到 Codex `config.toml` 里的默认模型（`model`）、当前供应商（`model_provider`，没写时是内置的 `openai`）、Codex 内置的 6 个供应商和用户在 `[model_providers.<ID>]` 里定义的供应商（名称、地址、密钥变量、有没有写在配置里的密钥、协议，请求头和查询参数只给名字），以及 `$CODEX_HOME/<名字>.config.toml` 配置档里的模型和供应商（只显示）。用户在 Lithe 里加、改、删一个自定义供应商（可以填密钥，只写不读回），或换默认模型、当前供应商时，插件改 `config.toml`，其余内容、注释和格式原样保留 |
 
 只显示会话自己的线程：子代理在自己的线程里运行，它们的消息不进窗口，启动子代理的调用显示成一次工具调用。
 
@@ -60,7 +61,7 @@
 - **只读声明的位置。** 资源库读取只打开 Core 传来的 `config.toml` 和 `hooks.json`（清单声明在 `$CODEX_HOME` 或 `~/.codex` 下），
   以及 Codex 目录下的 `skills/.system`、旧的用户技能目录 `skills` 和 `plugins/cache` 里启用的插件；插件里的相对路径不能指到插件目录外面。
   不读项目里的 `.codex/`，也不读管理员的 `/etc/codex`。
-- **模型与供应商也只给名字。** 供应商的地址只在不带用户名、密码、查询串和片段时给出；`http_headers`、`env_http_headers` 只给请求头名，`query_params` 只给参数名，`env_http_headers` 引用的环境变量只给名字；请求头、查询参数和环境变量的值都不输出。配置档只读 `$CODEX_HOME`（没设时 `~/.codex`）下的 `*.config.toml`，最多 64 个。不读进程环境，也不运行 `codex`。
+- **模型与供应商也只给名字。** 供应商的地址只在不带用户名、密码、查询串和片段时给出；`http_headers`、`env_http_headers` 只给请求头名，`query_params` 只给参数名，`env_http_headers` 引用的环境变量只给名字；请求头、查询参数和环境变量的值都不输出。供应商表里的 `experimental_bearer_token` 只回答有没有（`keySet`），值不进回答、错误和日志。配置档只读 `$CODEX_HOME`（没设时 `~/.codex`）下的 `*.config.toml`，最多 64 个。不读进程环境，也不运行 `codex`。
 - **只写 Core 给的副本。** 修改时后端只改 Core 放在暂存目录里的副本，不知道真实文件的路径；Core 重新读一遍副本、确认改动生效，
   再在原文件没被别人改过时替换它。会话记录的读取进度也由 Core 保存。后端不在磁盘上保存别的数据，插件目录在运行时保持只读。
 
@@ -120,7 +121,8 @@
   后端读的可能是 Core 的副本，对不上这个键。
 - 删除只对目标文件里的条目有效：Hook 同时放在两个文件里时，另一个文件里的 Hook 只显示，删除时回答 `codex.configuration.notFound`。
   Codex 插件带来的服务器、Hook 和技能都只显示。
-- 模型与供应商（`codex.providers.read`、`codex.providers.edit`）按 Codex 0.173 的格式：内置供应商是 `openai`、`amazon-bedrock`、`gcp`、`amazon-bedrock-runtime`、`ollama`、`lmstudio`，只显示，不能改、删；`[model_providers]` 里用内置 ID 的表不当成新的供应商。Codex 只支持 `responses` 协议，供应商也没有开关，所以加、改时带别的协议或开关都被拒。正在用的供应商（`model_provider`）不能删，要先换一个。改一个供应商只写 `name`、`base_url`、`env_key`、`wire_api`，请求头、查询参数等别的键原样留着；原来的地址不能显示（带凭据）而请求里没给地址时也留着它。配置档只能用 `codex --profile <名字>` 选，`config.toml` 里没有“当前配置档”，所以只显示，不修改。
+- 模型与供应商（`codex.providers.read`、`codex.providers.edit`）按 Codex 0.173 的格式：内置供应商是 `openai`、`amazon-bedrock`、`gcp`、`amazon-bedrock-runtime`、`ollama`、`lmstudio`，只显示，不能改、删；`[model_providers]` 里用内置 ID 的表不当成新的供应商。Codex 只支持 `responses` 协议，供应商也没有开关，所以加、改时带别的协议或开关都被拒。正在用的供应商（`model_provider`）不能删，要先换一个。改一个供应商只写 `name`、`base_url`、`env_key`、`wire_api` 和密钥，请求头、查询参数等别的键原样留着；原来的地址不能显示（带凭据）而请求里没给地址时也留着它。配置档只能用 `codex --profile <名字>` 选，`config.toml` 里没有“当前配置档”，所以只显示，不修改。
+- 供应商的密钥（清单 `listKeptBy` 是默认的 `cli`：供应商列表就在 `config.toml` 里）写进它那张表的 `experimental_bearer_token`。依据 openai/codex main `350d8a47` 的 `codex-rs/model-provider-info/src/lib.rs`（字段说明：“Value to use with `Authorization: Bearer <token>` header. Use of this config is discouraged in favor of `env_key`…”）和 `codex-rs/core/config.schema.json`：加、改时给了 `key` 就写，给了 `clearKey: true` 就删，都没给就原样留着；读取只回答 `keySet`。Codex 对有 `env_key` 的供应商先用变量（变量没设时报错，不退回这个字段），所以这次修改会让两者并存时拒绝（`codex.providers.keyWithVariable`）；`auth`、`aws` 登录的供应商不能同时写这个字段，Codex 会拒绝整个配置，所以也拒绝（`codex.providers.keyNotAllowed`）。密钥写在 `config.toml` 里，文件权限保持原样，不另收紧；Core 改文件前的备份里也会有它，只留在本机的 Lithe 资源库目录。
 - 指令写进 Codex 目录下的 `AGENTS.md`。Codex 优先读同一目录的 `AGENTS.override.md`，有这个文件时 Lithe 写的指令不生效。
 
 ## 诊断日志
@@ -169,6 +171,8 @@
 | `codex.providers.providerExists` | 要加的供应商 ID 已经有了（内置或自定义） |
 | `codex.providers.notFound` | 要改或删的供应商不在 `config.toml` 里 |
 | `codex.providers.inUse` | 要删的供应商是 `model_provider` 正在用的 |
+| `codex.providers.keyWithVariable` | 改完后供应商同时有 `env_key` 和写在配置里的密钥，Codex 只会用变量 |
+| `codex.providers.keyNotAllowed` | 要给用 `auth` 或 `aws` 登录的供应商写密钥 |
 
 模型与供应商的两个函数对 Agent、参数、文件 ID 和读写失败沿用上表 `codex.configuration.*` 的错误码。
 
@@ -199,7 +203,7 @@ node --test scripts/package/*.test.mjs         # 核对 dist/ 里的每个包
 - 会话文件经 Core 自己的会话缓存（`lithe-agent-sessions`）读取：Core 对插件回答做的检查原样运行，任何一条记录被拒都算失败；
 - 资源库读取：示例配置里放了令牌、请求头、环境变量值和受信任目录，回答里只有名字；停用的服务器、技能和插件不列，Codex 插件带来的条目标出来源；
 - 资源库修改：改 MCP 服务器和 Hook 后，`config.toml` 的注释、`[hooks.state]` 和其余内容不变，别的 Hook 的组序号不变，没有文件时新建；Core 不会发的请求被拒；
-- 模型与供应商：回答先过一遍照抄 Core 的检查；示例配置里放了请求头、查询参数和带密码、查询串的地址，回答里只有名字，带凭据的地址不给；加、改、删供应商和换模型、供应商后 `config.toml` 的注释和其余内容逐字不变，改完再读一遍能看到改动；Codex 存不下的修改被拒；清单声明的每种修改都有处理。
+- 模型与供应商：回答先过一遍照抄 Core 的检查；示例配置里放了请求头、查询参数和带密码、查询串的地址，回答里只有名字，带凭据的地址不给；加、改、删供应商和换模型、供应商后 `config.toml` 的注释和其余内容逐字不变，改完再读一遍能看到改动；合成密钥 `test-key-not-real` 写进、留着、清掉后读回的 `keySet` 对得上，它不出现在任何回答和错误里；Codex 存不下的修改被拒；清单声明的每种修改都有处理。
 
 Codex 改了会话文件或配置格式时，用本机的真实数据再跑一次（只输出计数，不输出路径、名称或内容）：
 

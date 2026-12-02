@@ -17,6 +17,11 @@
 //!   `[profiles.x]` 已被忽略。所以只列出配置档，不回答当前配置档，也不声明
 //!   `setProfile`。
 //!
+//! - 用户在 Lithe 里给的密钥写进供应商表的 `experimental_bearer_token`
+//!   （`codex-rs/model-provider-info/src/lib.rs`：作为
+//!   `Authorization: Bearer` 请求头发送；`env_key` 优先于它）。密钥只写不读：
+//!   回答里只有 `keySet`，说明表里有没有非空的密钥。
+//!
 //! 密钥、请求头值和查询参数值一律不读出：`env_key` 只回答变量名，
 //! `http_headers`、`env_http_headers` 只回答请求头名，`query_params` 只回答
 //! 参数名；`env_http_headers` 指向的变量名放进 `environmentNames`。带用户名、
@@ -48,6 +53,13 @@ pub const OPERATIONS: [&str; 5] = [
     "setModel",
     "setProvider",
 ];
+
+/// 供应商表里直接写密钥的键：Codex 把它的值作为 `Authorization: Bearer`
+/// 请求头发送（`codex-rs/model-provider-info/src/lib.rs`）。`env_key` 优先于
+/// 它，`auth`、`aws` 不能和它同时写。
+const BEARER_TOKEN: &str = "experimental_bearer_token";
+/// Core 对密钥的限制：1–1024 字节，没有控制字符。
+const MAX_KEY_BYTES: usize = 1024;
 
 /// Codex 不写 `model_provider` 时用的供应商。
 const DEFAULT_PROVIDER: &str = "openai";
@@ -120,6 +132,20 @@ fn not_found() -> FunctionError {
     refusal(
         "codex.providers.notFound",
         "config.toml configures no provider of this ID.",
+    )
+}
+
+fn key_with_variable() -> FunctionError {
+    refusal(
+        "codex.providers.keyWithVariable",
+        "Codex uses env_key before a key written in config.toml; give the provider one of them.",
+    )
+}
+
+fn key_not_allowed() -> FunctionError {
+    refusal(
+        "codex.providers.keyNotAllowed",
+        "Codex does not take a key in config.toml for a provider that signs in with auth or aws.",
     )
 }
 
@@ -210,6 +236,13 @@ fn provider_answer(
     }
     if let Some(variable) = entry["env_key"].as_str().filter(|v| environment_name(v)) {
         provider.insert("keyVariable".into(), variable.into());
+    }
+    // 只回答有没有写在配置里的密钥，不取它的值。
+    let key_set = entry[BEARER_TOKEN]
+        .as_str()
+        .is_some_and(|key| !key.is_empty());
+    if key_set || !built_in {
+        provider.insert("keySet".into(), key_set.into());
     }
     let mut headers = Vec::new();
     key_names(&entry["http_headers"], &mut headers);
@@ -473,9 +506,16 @@ impl Provider {
     }
 }
 
+/// 密钥怎么变。`Set` 里的值只在内存里，不进回答、错误和日志。
+enum Key {
+    Keep,
+    Set(String),
+    Clear,
+}
+
 enum Change {
-    Add(Provider),
-    Update(Provider),
+    Add(Provider, Key),
+    Update(Provider, Key),
     Remove(String),
     Model(String),
     Use(String),
@@ -501,14 +541,26 @@ impl Change {
                 .map(str::to_string)
                 .ok_or_else(invalid_params)
         };
+        let key = || match (&change["key"], &change["clearKey"]) {
+            (Value::Null, Value::Null | Value::Bool(false)) => Ok(Key::Keep),
+            (Value::Null, Value::Bool(true)) => Ok(Key::Clear),
+            (Value::String(key), Value::Null | Value::Bool(false))
+                if !key.is_empty()
+                    && key.len() <= MAX_KEY_BYTES
+                    && !key.chars().any(char::is_control) =>
+            {
+                Ok(Key::Set(key.clone()))
+            }
+            _ => Err(invalid_params()),
+        };
         match change["op"].as_str() {
             Some("addProvider") => {
-                only(&["provider"])?;
-                Provider::of(&change["provider"]).map(Self::Add)
+                only(&["provider", "key"])?;
+                Ok(Self::Add(Provider::of(&change["provider"])?, key()?))
             }
             Some("updateProvider") => {
-                only(&["provider"])?;
-                Provider::of(&change["provider"]).map(Self::Update)
+                only(&["provider", "key", "clearKey"])?;
+                Ok(Self::Update(Provider::of(&change["provider"])?, key()?))
             }
             Some("removeProvider") => {
                 only(&["id"])?;
@@ -575,21 +627,21 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
 fn apply(text: &str, change: &Change) -> Result<String, FunctionError> {
     let mut doc = toml_doc(text)?;
     match change {
-        Change::Add(provider) => {
+        Change::Add(provider, key) => {
             let providers = providers_mut(&mut doc)?;
             if providers.contains_key(&provider.id) {
                 return Err(provider_exists());
             }
             let mut entry = Table::new();
-            fill(&mut entry, provider);
+            fill(&mut entry, provider, key)?;
             providers.insert(&provider.id, Item::Table(entry));
         }
-        Change::Update(provider) => {
+        Change::Update(provider, key) => {
             let entry = providers_mut(&mut doc)?
                 .get_mut(&provider.id)
                 .and_then(Item::as_table_like_mut)
                 .ok_or_else(not_found)?;
-            fill(entry, provider);
+            fill(entry, provider, key)?;
         }
         Change::Remove(id) => {
             if doc.get("model_provider").and_then(Item::as_str) == Some(id.as_str()) {
@@ -658,9 +710,42 @@ fn set_optional(
     }
 }
 
-/// 把供应商的名字、地址、密钥变量和协议写进 `entry`，别的键（请求头、
+/// 把供应商的名字、地址、密钥变量、密钥和协议写进 `entry`，别的键（请求头、
 /// 查询参数、重试次数等）原样留着。
-fn fill(entry: &mut dyn TableLike, provider: &Provider) {
+///
+/// 密钥写进 `experimental_bearer_token`；Codex 对有 `env_key` 的供应商只用
+/// 变量，对用 `auth`、`aws` 登录的供应商拒绝读配置，所以这两种情况不写，
+/// 免得写进去的密钥不生效或让 Codex 打不开配置。
+fn fill(entry: &mut dyn TableLike, provider: &Provider, key: &Key) -> Result<(), FunctionError> {
+    match key {
+        Key::Set(key) => {
+            if entry.contains_key("auth") || entry.contains_key("aws") {
+                return Err(key_not_allowed());
+            }
+            set(entry, BEARER_TOKEN, key);
+        }
+        Key::Clear => {
+            entry.remove(BEARER_TOKEN);
+        }
+        Key::Keep => {}
+    }
+    fill_fields(entry, provider);
+    // 只拒绝这次修改造成的两者并存；用户原本就写了两者时，改名字等
+    // 不涉及密钥的修改照常做。
+    let touches_key = matches!(key, Key::Set(_)) || provider.key_variable.is_some();
+    if touches_key
+        && entry.contains_key("env_key")
+        && entry
+            .get(BEARER_TOKEN)
+            .and_then(Item::as_str)
+            .is_some_and(|key| !key.is_empty())
+    {
+        return Err(key_with_variable());
+    }
+    Ok(())
+}
+
+fn fill_fields(entry: &mut dyn TableLike, provider: &Provider) {
     set(entry, "name", &provider.name);
     set_optional(entry, "base_url", provider.base_url.as_deref(), endpoint);
     set_optional(
@@ -822,6 +907,7 @@ mod tests {
                     "baseUrl",
                     "protocol",
                     "keyVariable",
+                    "keySet",
                     "headerNames",
                     "queryParameterNames",
                     "enabled",
@@ -838,6 +924,7 @@ mod tests {
             if let Some(variable) = provider["keyVariable"].as_str() {
                 assert!(environment_name(variable));
             }
+            assert!(provider["keySet"].is_null() || provider["keySet"].is_boolean());
             for key in ["headerNames", "queryParameterNames"] {
                 for name in provider[key].as_array().into_iter().flatten() {
                     assert!(provider_id(name.as_str().expect("name")));
@@ -880,6 +967,8 @@ mod tests {
                     ["name", "baseUrl", "protocol", "keyVariable"]
                         .iter()
                         .all(|key| found[key] == given[key])
+                        && (change["key"].is_null() || found["keySet"] == true)
+                        && (change["clearKey"] != true || found["keySet"] != true)
                 }),
             "removeProvider" => find(answer, change["id"].as_str().expect("id")).is_none(),
             "setModel" => answer["model"]["id"] == change["model"],
@@ -952,15 +1041,17 @@ base_url = "https://bedrock.example.test/v1"
             Some(&json!({
                 "id": "team", "name": "Team gateway",
                 "baseUrl": "https://gateway.example.test/v1", "protocol": "responses",
-                "keyVariable": "TEAM_KEY", "headerNames": ["X-Team", "X-Org"],
+                "keyVariable": "TEAM_KEY", "keySet": false, "headerNames": ["X-Team", "X-Org"],
                 "queryParameterNames": ["api-version"], "builtIn": false,
                 "source": { "layer": "user", "file": "config" } }))
         );
         // 带凭据或查询串的地址不回答；没有名字时用 ID。
         assert_eq!(
             find(&answer, "secret"),
-            Some(&json!({ "id": "secret", "name": "secret", "builtIn": false,
-                "source": { "layer": "user", "file": "config" } }))
+            Some(
+                &json!({ "id": "secret", "name": "secret", "keySet": false, "builtIn": false,
+                "source": { "layer": "user", "file": "config" } })
+            )
         );
         let bedrock = find(&answer, "amazon-bedrock").expect("bedrock");
         assert_eq!(bedrock["baseUrl"], "https://bedrock.example.test/v1");
@@ -1146,6 +1237,87 @@ base_url = "https://bedrock.example.test/v1"
             scratch.text(),
             "model_provider = \"team\"\n[model_providers.team]\nname = \"Team\"\n"
         );
+    }
+
+    /// 合成的密钥，绝不是真的；它只能出现在 config.toml 里。
+    const KEY: &str = "test-key-not-real";
+
+    #[test]
+    fn a_key_is_written_into_config_toml_and_never_read_back() {
+        let scratch = Scratch::new();
+        scratch.write(
+            "config.toml",
+            "[model_providers.cloud]\nname = \"Cloud\"\nauth = { command = \"token-helper\" }\n",
+        );
+        let gateway = json!({ "id": "gateway", "name": "Gateway",
+            "baseUrl": "https://gateway.example.test/v1", "protocol": "responses" });
+        assert_eq!(
+            scratch.edit(json!({ "op": "addProvider", "provider": gateway, "key": KEY })),
+            Ok(true)
+        );
+        assert!(scratch
+            .text()
+            .contains(&format!("experimental_bearer_token = \"{KEY}\"")));
+        let answer = scratch.read();
+        assert_eq!(find(&answer, "gateway").expect("gateway")["keySet"], true);
+        assert!(!answer.to_string().contains(KEY), "the key leaked");
+
+        // 不给密钥的更新留着原来的密钥。
+        let renamed = json!({ "id": "gateway", "name": "Team gateway",
+            "baseUrl": "https://gateway.example.test/v1", "protocol": "responses" });
+        assert_eq!(
+            scratch.edit(json!({ "op": "updateProvider", "provider": renamed })),
+            Ok(true)
+        );
+        assert!(scratch.text().contains(KEY));
+        assert_eq!(
+            scratch.edit(json!({ "op": "updateProvider", "provider": renamed, "clearKey": true })),
+            Ok(true)
+        );
+        assert!(!scratch.text().contains(BEARER_TOKEN));
+        assert_eq!(
+            find(&scratch.read(), "gateway").expect("gateway")["keySet"],
+            false
+        );
+
+        let before = scratch.text();
+        let refused = |change: Value| {
+            edit(&json!({ "agentID": "codex",
+                "file": { "id": CONFIG, "staging": scratch.config(), "exists": true },
+                "change": change }))
+            .map(|answer| assert!(!answer.to_string().contains(KEY)))
+            .map_err(|error| {
+                assert!(!format!("{error:?}").contains(KEY), "the key leaked");
+                code(&error)
+            })
+        };
+        let with_variable = json!({ "id": "gateway", "name": "Gateway",
+            "keyVariable": "GATEWAY_KEY" });
+        assert_eq!(
+            refused(json!({ "op": "updateProvider", "provider": with_variable, "key": KEY })),
+            Err("codex.providers.keyWithVariable".into())
+        );
+        assert_eq!(
+            refused(json!({ "op": "updateProvider",
+                "provider": { "id": "cloud", "name": "Cloud" }, "key": KEY })),
+            Err("codex.providers.keyNotAllowed".into())
+        );
+        assert_eq!(
+            refused(json!({ "op": "updateProvider", "provider": renamed,
+                "key": KEY, "clearKey": true })),
+            Err("codex.configuration.invalidParams".into())
+        );
+        assert_eq!(
+            refused(json!({ "op": "addProvider", "provider":
+                { "id": "x", "name": "X" }, "key": "bad\nkey" })),
+            Err("codex.configuration.invalidParams".into())
+        );
+        assert_eq!(
+            refused(json!({ "op": "addProvider", "provider":
+                { "id": "x", "name": "X" }, "clearKey": true })),
+            Err("codex.configuration.invalidParams".into())
+        );
+        assert_eq!(scratch.text(), before);
     }
 
     #[test]
