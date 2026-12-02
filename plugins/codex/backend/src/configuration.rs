@@ -56,7 +56,7 @@ pub const EVENTS: [&str; 14] = [
 ];
 
 /// The largest configuration file Core copies.
-const MAX_FILE: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_FILE: u64 = 16 * 1024 * 1024;
 const MAX_PLUGIN_FILE: u64 = 4 * 1024 * 1024;
 /// A larger `SKILL.md` is a skill without a description, as Core reads it.
 const MAX_SKILL_FILE: u64 = 64 * 1024;
@@ -73,25 +73,25 @@ const MAX_TEXT_BYTES: usize = 4096;
 const MAX_DESCRIPTION_CHARS: usize = 1024;
 const MAX_TIMEOUT_SECONDS: u64 = 86_400;
 
-fn refusal(code: &'static str, message: &'static str) -> FunctionError {
+pub(crate) fn refusal(code: &'static str, message: &'static str) -> FunctionError {
     PluginError::new(code, message).into()
 }
 
-fn unknown_agent() -> FunctionError {
+pub(crate) fn unknown_agent() -> FunctionError {
     refusal(
         "codex.configuration.unknownAgent",
         "This plugin configures only the codex agent.",
     )
 }
 
-fn invalid_params() -> FunctionError {
+pub(crate) fn invalid_params() -> FunctionError {
     refusal(
         "codex.configuration.invalidParams",
         "The request does not name the files or the change as Core sends them.",
     )
 }
 
-fn unknown_file() -> FunctionError {
+pub(crate) fn unknown_file() -> FunctionError {
     refusal(
         "codex.configuration.unknownFile",
         "The file is not one the plugin declares.",
@@ -105,14 +105,14 @@ fn wrong_file() -> FunctionError {
     )
 }
 
-fn unreadable_file() -> FunctionError {
+pub(crate) fn unreadable_file() -> FunctionError {
     refusal(
         "codex.configuration.unreadableFile",
         "A Codex configuration file could not be read.",
     )
 }
 
-fn invalid_file() -> FunctionError {
+pub(crate) fn invalid_file() -> FunctionError {
     refusal(
         "codex.configuration.invalidFile",
         "A Codex configuration file is not valid TOML or JSON of Codex's shape.",
@@ -140,7 +140,7 @@ fn not_found() -> FunctionError {
     )
 }
 
-fn write_failed() -> FunctionError {
+pub(crate) fn write_failed() -> FunctionError {
     refusal(
         "codex.configuration.writeFailed",
         "The staged copy could not be written.",
@@ -170,7 +170,7 @@ impl Places {
 }
 
 /// Why a bounded read failed.
-enum Failure {
+pub(crate) enum Failure {
     /// Larger than the bound.
     TooLarge,
     /// Not text.
@@ -181,7 +181,7 @@ enum Failure {
 
 /// The text of the file at `path`, following links; `None` when nothing is
 /// there.
-fn read_text(path: &Path, max: u64) -> Result<Option<String>, Failure> {
+pub(crate) fn read_text(path: &Path, max: u64) -> Result<Option<String>, Failure> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -207,7 +207,7 @@ fn read_text(path: &Path, max: u64) -> Result<Option<String>, Failure> {
 
 /// A name: 1–128 characters without leading or trailing spaces or control
 /// characters.
-fn name_ok(name: &str) -> bool {
+pub(crate) fn name_ok(name: &str) -> bool {
     let count = name.chars().count();
     (1..=MAX_NAME_CHARS).contains(&count)
         && name.trim() == name
@@ -237,7 +237,7 @@ fn variable_name(name: &str) -> bool {
 }
 
 /// `text` as a name to show: one line of at most 128 characters.
-fn display_name(text: &str) -> Option<String> {
+pub(crate) fn display_name(text: &str) -> Option<String> {
     let line: String = one_line(text).chars().take(MAX_NAME_CHARS).collect();
     let line = line.trim_end();
     (!line.is_empty()).then(|| line.to_string())
@@ -262,12 +262,12 @@ fn strings(value: &Value) -> Option<Vec<&str>> {
 // Reading.
 
 /// The declared files Core passes: `path` may be a staged copy.
-struct Given {
-    path: PathBuf,
-    exists: bool,
+pub(crate) struct Given {
+    pub(crate) path: PathBuf,
+    pub(crate) exists: bool,
 }
 
-fn check_agent(params: &Value) -> Result<(), FunctionError> {
+pub(crate) fn check_agent(params: &Value) -> Result<(), FunctionError> {
     if params["agentID"] == AGENT {
         Ok(())
     } else {
@@ -276,7 +276,7 @@ fn check_agent(params: &Value) -> Result<(), FunctionError> {
 }
 
 /// `config` and `hooks` of `{files: [{id, path, exists}]}`.
-fn given_files(params: &Value) -> Result<(Option<Given>, Option<Given>), FunctionError> {
+pub(crate) fn given_files(params: &Value) -> Result<(Option<Given>, Option<Given>), FunctionError> {
     let files = params["files"].as_array().ok_or_else(invalid_params)?;
     let (mut config, mut hooks) = (None, None);
     for file in files {
@@ -876,7 +876,7 @@ impl Found {
 }
 
 /// `config.toml` as JSON; an absent file is empty.
-fn user_config(path: &Path) -> Result<Value, FunctionError> {
+pub(crate) fn user_config(path: &Path) -> Result<Value, FunctionError> {
     match read_text(path, MAX_FILE) {
         Ok(None) => Ok(Value::Object(Map::new())),
         Ok(Some(text)) => toml::from_str::<toml::Table>(&text)
@@ -1275,13 +1275,13 @@ fn json_remove_hook(text: &str, hook: &Hook) -> Result<Option<String>, FunctionE
 
 // `config.toml`, edited in place so comments and layout stay.
 
-fn toml_doc(text: &str) -> Result<DocumentMut, FunctionError> {
+pub(crate) fn toml_doc(text: &str) -> Result<DocumentMut, FunctionError> {
     text.parse::<DocumentMut>().map_err(|_| invalid_file())
 }
 
 /// A table that shows no header of its own, like `[mcp_servers]` above
 /// `[mcp_servers.<name>]`.
-fn implicit_table() -> Item {
+pub(crate) fn implicit_table() -> Item {
     let mut table = Table::new();
     table.set_implicit(true);
     Item::Table(table)

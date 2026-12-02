@@ -28,6 +28,7 @@
 | `claude-terminal` | 在 Lithe 终端里运行 `claude`、`claude update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
 | `claude-session-records` | 会话文件交给 Lithe 统计用量、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 756 个真实会话文件经 Core 会话缓存读取，0 个失败（插件 0.1.0）；当时 Agent Hub（已退役）的宿主端到端测试装上插件 0.2.0 的包，用量页的数字和会话一致；原生窗口和 Windows 未验收 |
 | `claude-agent-library` | Lithe 的 Agent 资源库读到 Claude Code 的 MCP 服务器、Hooks 和 Claude Code 插件带来的技能，用户要求时把资源库的 MCP 服务器和 Hook 写进 Claude Code 的配置 | implemented / pending | implemented / pending | 2026-11-29 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值、原样改写逐字节不变（插件 0.6.0）；宿主的资源库界面还没合入，没有在 Lithe 里运行过 |
+| `claude-providers` | Lithe 的 AI 管理窗口读到 Claude Code 的模型、当前供应商、内置供应商和 `ANTHROPIC_BASE_URL` 自定义接口、登录账号，用户要求时换模型、改自定义接口的地址 | implemented / pending | implemented / pending | 2026-12-02 macOS 本地后端测试通过（未发布工作区，SDK 固定 Core `60fdeb7c`，#248 未合入）；宿主的模型与供应商界面还没合入，没有在 Lithe 里运行过 |
 
 ## claude-native-session
 
@@ -245,3 +246,50 @@ Core 传 `toolCalls: true` 时（历史分页），`tool_use` 和 `tool_result` 
    `/hooks` 能看到，新会话里 Hook 会运行。再关掉它们：文件回到原样（空的组和事件被去掉）。
 4. 在资源库里改指令、给 Claude Code 链接一个技能：`CLAUDE.md` 和 `skills` 跟着变，Claude Code 新会话里能用。
 5. Lithe 的日志里只有类别代码和次数，没有名称、命令、路径或值。安装目录的文件不变。
+
+## claude-providers
+
+**能力**：清单的 `agents[].configuration.providers` 声明 `claude.providers.read`、`claude.providers.edit` 和支持的修改
+`updateProvider`、`setModel`。按 Claude Code 2.1.333 本机安装的程序：
+
+- `claude.providers.read`：
+  - 模型：`settings.json` 的 `env` 块里有 `ANTHROPIC_MODEL` 时用它（来源 `environment`，它盖过 `model`），否则用顶层 `model`（来源 `user`），都没有时不回答；
+  - 当前供应商：`env` 块里按 `CLAUDE_CODE_USE_BEDROCK`、`_FOUNDRY`、`_ANTHROPIC_AWS`、`_ANTHROPIC_GOOGLE_CLOUD`、`_MANTLE`、`_VERTEX`
+    的顺序第一个取值为 `1`、`true`、`yes`、`on` 的变量（来源 `environment`）；都没有时，有 `ANTHROPIC_BASE_URL` 就是自定义接口，否则是 Anthropic 自己的接口（`firstParty`，来源 `default`）；
+  - 供应商：7 个内置供应商用 Claude Code 自己的 ID 和显示名，块里有它的接口地址变量（如 `ANTHROPIC_BEDROCK_BASE_URL`）时带上地址；
+    `ANTHROPIC_BASE_URL` 是 ID 为 `custom`、名称为 `ANTHROPIC_BASE_URL` 的自定义接口，带地址、密钥变量名（`ANTHROPIC_AUTH_TOKEN` 或 `ANTHROPIC_API_KEY`）
+    和 `ANTHROPIC_CUSTOM_HEADERS` 里的请求头名；
+  - 账号：用 Anthropic 自己的接口、`env` 块没配密钥变量也没有 `apiKeyHelper` 时，给出 `.claude.json` 的 `oauthAccount.emailAddress`；
+  - `env` 块里没作为地址回答的变量只给名字，进 `environmentNames`；没有配置档；`targets` 的供应商和模型指向 `settings`，`settings.json` 解析不了时不给；
+- `claude.providers.edit`：在 Core 的暂存副本上换顶层 `model`，或改 `env.ANTHROPIC_BASE_URL` 的地址，其余内容、键的顺序和缩进不变；
+- 令牌、密钥、请求头的值和带凭据的地址都不输出；不打开 `.credentials.json`，不读钥匙串和进程环境，不运行 `claude`。
+
+**证据**：`plugin.json` 的 `agents[].configuration.providers`；`the_manifest_passes_cores_validation` 交给 Core `60fdeb7c` 的清单校验，
+核对函数名和修改名单与代码一致，并确认不认识的修改会被拒。`backend/src/providers.rs`：`a_custom_endpoint_reports_its_address_and_only_names`、
+`a_credentialed_address_is_not_reported_and_stays`、`a_cloud_switch_picks_the_provider_in_the_clis_order`、
+`the_signed_in_account_and_the_model_of_settings`、`an_unparsable_settings_file_is_shown_but_not_changed`、`every_declared_operation_is_handled`；
+每个回答先过一遍照抄 Core `ProvidersSnapshot::check` 的检查，每次修改后再读一遍，像 Core 那样核对改动显示出来。
+
+**依赖的宿主能力**：Agent 资源库的模型与供应商（`agents` 0 内的补充 `configuration.providers`，
+[Lithe-core-rust#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248)，未合入）和画它的桌面端界面；都还没有发布。
+
+**已知限制**：
+
+- 只读用户 `settings.json`，不读项目设置、管理员下发的设置和进程环境，所以在 shell 里 `export` 的 `ANTHROPIC_*`、`CLAUDE_CODE_USE_*` 看不到；
+  Claude Code 还按宿主策略选“Cloud gateway”，后端也看不到。
+- 加、删、开关、切换供应商都要改 `env` 块的变量组合，不声明；内置供应商只显示；自定义接口只能改地址，名字和密钥变量不能改，地址不能去掉。
+- `ANTHROPIC_FOUNDRY_RESOURCE` 推出来的 Foundry 地址不显示。
+- 不回答 `cliVersion`：后端拿不到 `claude` 的路径，版本由 Lithe 按 `toolDefinitions` 自己识别。
+
+**最近验证**：2026-12-02，macOS（Apple Silicon），未发布工作区。`cargo test --locked`、`cargo clippy --all-targets --locked -- -D warnings`、
+`cargo fmt --check` 通过。还没有装进 Lithe 运行，也没有在 Windows 上运行。
+
+**验证方法**（macOS 和 Windows 各一遍）：
+
+1. 用含模型与供应商界面、包含 #248 的桌面端安装插件包，允许 `agents.configuration`。
+2. 用 Anthropic 账号登录、`settings.json` 只有 `model` 时：窗口里是 Anthropic、这个模型和登录邮箱；在 Lithe 里换模型，`settings.json` 的 `model` 跟着变，
+   其余内容和缩进不变，`claude` 新会话用新模型。
+3. `env` 块里设 `ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN` 和 `ANTHROPIC_CUSTOM_HEADERS`：窗口里当前供应商是这个自定义接口，只显示地址、变量名和请求头名，
+   不显示账号；在 Lithe 里改地址后 `settings.json` 跟着变。再设 `ANTHROPIC_MODEL`：模型显示来自环境变量，Lithe 不让改。
+4. 设 `CLAUDE_CODE_USE_BEDROCK=1`：当前供应商是 Amazon Bedrock。
+5. Lithe 的日志里没有地址、令牌或请求头值，也没有邮箱。安装目录的文件不变。

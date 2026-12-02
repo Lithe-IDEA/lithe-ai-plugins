@@ -102,7 +102,15 @@
           }
         ],
         "read": "claude.configuration.read",
-        "edit": "claude.configuration.edit"
+        "edit": "claude.configuration.edit",
+        "providers": {
+          "read": "claude.providers.read",
+          "edit": "claude.providers.edit",
+          "operations": [
+            "updateProvider",
+            "setModel"
+          ]
+        }
       }
     }
   ],

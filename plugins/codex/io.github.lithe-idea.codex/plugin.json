@@ -115,7 +115,18 @@
           }
         ],
         "read": "codex.configuration.read",
-        "edit": "codex.configuration.edit"
+        "edit": "codex.configuration.edit",
+        "providers": {
+          "read": "codex.providers.read",
+          "edit": "codex.providers.edit",
+          "operations": [
+            "addProvider",
+            "updateProvider",
+            "removeProvider",
+            "setModel",
+            "setProvider"
+          ]
+        }
       }
     }
   ],
