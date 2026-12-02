@@ -26,7 +26,8 @@
     "agents.run",
     "agents.sessions.read",
     "backend.launch",
-    "commands.install"
+    "commands.install",
+    "credentials.store"
   ],
   "activationEvents": [
     "onAgent:claude"
@@ -102,7 +103,19 @@
           }
         ],
         "read": "claude.configuration.read",
-        "edit": "claude.configuration.edit"
+        "edit": "claude.configuration.edit",
+        "providers": {
+          "read": "claude.providers.read",
+          "edit": "claude.providers.edit",
+          "operations": [
+            "addProvider",
+            "updateProvider",
+            "removeProvider",
+            "setProvider",
+            "setModel"
+          ],
+          "listKeptBy": "lithe"
+        }
       }
     }
   ],

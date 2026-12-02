@@ -1,0 +1,1478 @@
+//! Claude Code 的模型与供应商，供 Lithe 的 AI 管理窗口显示和修改。
+//!
+//! 依据 Claude Code 2.1.333 本机安装的程序和官方文档
+//! （<https://code.claude.com/docs/en/env-vars>、`settings` 页）：
+//!
+//! - 模型：`ANTHROPIC_MODEL` 环境变量优先于 `settings.json` 的 `model`。
+//!   `settings.json` 的 `env` 块会在启动时写进进程环境，盖过 shell 里的同名
+//!   变量，所以块里的 `ANTHROPIC_MODEL` 就是盖过 `model` 的那个变量。
+//! - 供应商：按 `CLAUDE_CODE_USE_BEDROCK`、`CLAUDE_CODE_USE_FOUNDRY`、
+//!   `CLAUDE_CODE_USE_ANTHROPIC_AWS`、`CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`、
+//!   `CLAUDE_CODE_USE_MANTLE`、`CLAUDE_CODE_USE_VERTEX` 的顺序，第一个取值为
+//!   `1`、`true`、`yes`、`on` 的变量决定供应商；都没有时是 Anthropic 自己的
+//!   接口（CLI 里叫 `firstParty`），`ANTHROPIC_BASE_URL` 能把它换成别的地址。
+//!   各供应商的 ID 和显示名照 CLI 自己的叫法。
+//! - 自定义接口：CLI 只认一个 `env.ANTHROPIC_BASE_URL`，没有供应商列表，所以
+//!   清单声明 `listKeptBy: "lithe"`：用户保存的供应商列表由 Lithe（Core）
+//!   记，密钥由本后端存进宿主的凭据服务（`lithe/host/credentials`，
+//!   键名是 `provider:<供应商 ID>`），切换时再写进 `env`。
+//!   `env.ANTHROPIC_BASE_URL` 作为 ID 为 `custom` 的供应商回答，`keySet`
+//!   是块里有没有非空的 `ANTHROPIC_AUTH_TOKEN` 或 `ANTHROPIC_API_KEY`；请求头名
+//!   取自 `ANTHROPIC_CUSTOM_HEADERS` 每行冒号前的部分。
+//! - 写入的密钥变量是 `ANTHROPIC_AUTH_TOKEN`（官方文档：值加上 `Bearer `
+//!   前缀作为 `Authorization` 请求头）。换到 Lithe 保存的接口时，同时删掉
+//!   `ANTHROPIC_API_KEY`（官方文档：作为 `X-Api-Key` 请求头发送），免得别的
+//!   密钥发到新接口；原来的值在 Core 改文件前做的备份里。
+//! - 没有配置档，供应商没有开关。
+//!
+//! `env` 块里只有接口地址变量的值会回答（作为供应商的 `baseUrl`，且必须是
+//! 不带凭据的地址），其余变量只给名字，放进 `environmentNames`。账号标签取自
+//! `.claude.json` 的 `oauthAccount.emailAddress`（CLI 的状态文件，不是凭据），
+//! 只在用 Anthropic 自己的接口、`env` 块里也没有密钥变量或 `apiKeyHelper`
+//! 时给出。后端从不打开 `.credentials.json` 或钥匙串里 CLI 的条目，也不读
+//! 自己的进程环境：那不是 CLI 运行时的环境。密钥只写不读出：不进回答、错误
+//! 和日志，凭据服务里存的只是本插件自己的。
+
+use std::path::PathBuf;
+
+use lithe_plugin_sdk::{Credentials, FunctionError};
+use serde_json::{json, Map, Value};
+
+use crate::configuration::{
+    check_agent, given_files, indent_of, invalid_file, invalid_params, json_object, json_text,
+    name_ok, read_text, refusal, unknown_file, unreadable_file, write_failed, Failure, MAX_FILE,
+    MAX_STATE, SETTINGS, STATE,
+};
+
+pub const READ: &str = "claude.providers.read";
+pub const EDIT: &str = "claude.providers.edit";
+
+/// 清单里声明的修改，也是 `edit` 接受的全部修改；测试用它核对清单。
+#[cfg(test)]
+pub const OPERATIONS: [&str; 5] = [
+    "addProvider",
+    "updateProvider",
+    "removeProvider",
+    "setProvider",
+    "setModel",
+];
+
+/// `env.ANTHROPIC_BASE_URL` 这个供应商的 ID 和显示名。CLI 不给它起名字，
+/// 这里直接用变量名，不需要翻译。Lithe 保存的供应商在用时，Core 会换成
+/// 保存的 ID 和名字。
+const CUSTOM: &str = "custom";
+const CUSTOM_NAME: &str = "ANTHROPIC_BASE_URL";
+const FIRST_PARTY: &str = "firstParty";
+const BASE_URL: &str = "ANTHROPIC_BASE_URL";
+const MODEL: &str = "ANTHROPIC_MODEL";
+const CUSTOM_HEADERS: &str = "ANTHROPIC_CUSTOM_HEADERS";
+/// Lithe 写入密钥的变量：`Authorization: Bearer <值>`。
+const TOKEN: &str = "ANTHROPIC_AUTH_TOKEN";
+/// CLI 的另一个密钥变量：`X-Api-Key: <值>`。
+const API_KEY: &str = "ANTHROPIC_API_KEY";
+const KEY_VARIABLES: [&str; 2] = [TOKEN, API_KEY];
+/// 凭据键名的前缀，后面接供应商 ID。
+const CREDENTIAL_PREFIX: &str = "provider:";
+/// 宿主凭据键名最长 128 字节。
+const MAX_CREDENTIAL_KEY: usize = 128;
+/// Core 对密钥的限制：1–1024 字节，没有控制字符。
+const MAX_KEY_BYTES: usize = 1024;
+
+/// 内置供应商：CLI 里的 ID、显示名、选中它的变量，以及它的接口地址变量
+/// （按 CLI 查找的先后）。
+const BUILT_IN: [(&str, &str, Option<&str>, &[&str]); 7] = [
+    (FIRST_PARTY, "Anthropic", None, &[]),
+    (
+        "bedrock",
+        "Amazon Bedrock",
+        Some("CLAUDE_CODE_USE_BEDROCK"),
+        &[
+            "ANTHROPIC_BEDROCK_BASE_URL",
+            "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+            "AWS_ENDPOINT_URL_BEDROCK",
+            "AWS_ENDPOINT_URL",
+        ],
+    ),
+    (
+        "foundry",
+        "Microsoft Foundry",
+        Some("CLAUDE_CODE_USE_FOUNDRY"),
+        &["ANTHROPIC_FOUNDRY_BASE_URL"],
+    ),
+    (
+        "anthropicAws",
+        "Claude Platform on AWS",
+        Some("CLAUDE_CODE_USE_ANTHROPIC_AWS"),
+        &["ANTHROPIC_AWS_BASE_URL"],
+    ),
+    (
+        "anthropicGoogleCloud",
+        "Claude Platform on Google Cloud",
+        Some("CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD"),
+        &["ANTHROPIC_GOOGLE_CLOUD_BASE_URL"],
+    ),
+    (
+        "mantle",
+        "Amazon Bedrock (Mantle)",
+        Some("CLAUDE_CODE_USE_MANTLE"),
+        &["ANTHROPIC_BEDROCK_MANTLE_BASE_URL"],
+    ),
+    (
+        "vertex",
+        "Google Vertex AI",
+        Some("CLAUDE_CODE_USE_VERTEX"),
+        &["ANTHROPIC_VERTEX_BASE_URL"],
+    ),
+];
+
+const MAX_NAMES: usize = 64;
+const MAX_ID_BYTES: usize = 128;
+const MAX_URL_BYTES: usize = 2048;
+
+fn wrong_file() -> FunctionError {
+    refusal(
+        "claude.providers.wrongFile",
+        "Claude Code keeps its model and providers in settings.json, not .claude.json.",
+    )
+}
+
+fn unsupported_change() -> FunctionError {
+    refusal(
+        "claude.providers.unsupportedChange",
+        "Claude Code does not support this change of its model and providers.",
+    )
+}
+
+fn cloud_provider_on() -> FunctionError {
+    refusal(
+        "claude.providers.cloudProviderOn",
+        "settings.json turns on a cloud provider, which Claude Code uses before ANTHROPIC_BASE_URL; turn it off first.",
+    )
+}
+
+fn id_too_long() -> FunctionError {
+    refusal(
+        "claude.providers.idTooLong",
+        "Lithe keeps a key only for a provider ID of at most 119 bytes.",
+    )
+}
+
+fn credentials_failed() -> FunctionError {
+    refusal(
+        "claude.providers.credentialsFailed",
+        "The provider's key could not be kept in the system's credential store.",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 本插件自己的凭据。
+
+/// 存密钥的地方：宿主的凭据服务，测试里换成内存。失败只说失败，不带
+/// 宿主的消息，免得任何文字跟着密钥走。
+pub trait KeyStore {
+    fn get(&self, key: &str) -> Result<Option<String>, ()>;
+    fn set(&self, key: &str, secret: &str) -> Result<(), ()>;
+    fn delete(&self, key: &str) -> Result<(), ()>;
+}
+
+impl KeyStore for Credentials {
+    fn get(&self, key: &str) -> Result<Option<String>, ()> {
+        Credentials::get(self, key).map_err(drop)
+    }
+
+    fn set(&self, key: &str, secret: &str) -> Result<(), ()> {
+        Credentials::set(self, key, secret).map_err(drop)
+    }
+
+    fn delete(&self, key: &str) -> Result<(), ()> {
+        Credentials::delete(self, key).map_err(drop)
+    }
+}
+
+/// 供应商密钥的凭据键名：`provider:<ID>`。ID 只有 ASCII 字母、数字、`-`、
+/// `_`、`.`，都是凭据键名允许的字符；键名最长 128 字节，所以 ID 最长 119。
+fn credential_key(id: &str) -> Result<String, FunctionError> {
+    let key = format!("{CREDENTIAL_PREFIX}{id}");
+    if key.len() > MAX_CREDENTIAL_KEY {
+        return Err(id_too_long());
+    }
+    Ok(key)
+}
+
+// ---------------------------------------------------------------------------
+// Core 对回答的检查，照抄过来：回答里的每一项都要先过这些检查。
+
+/// 供应商 ID 或请求头名：1–128 字节的 ASCII 字母、数字、`-`、`_`、`.`。
+fn provider_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ID_BYTES
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// 环境变量名：ASCII 字母或 `_` 开头，后面是 ASCII 字母、数字、`_`，最多
+/// 128 字节。
+fn environment_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.len() <= MAX_ID_BYTES
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// 可以回答的接口地址：`http` 或 `https`，有主机，没有用户名、密码、查询串
+/// 和片段，没有空白或控制字符，最多 2048 字节。别的地址可能带着凭据，
+/// 一律不回答。
+fn endpoint(url: &str) -> bool {
+    if url.len() > MAX_URL_BYTES
+        || url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '?' || c == '#')
+    {
+        return false;
+    }
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = authority.strip_prefix('[').map_or_else(
+        || authority.split(':').next().unwrap_or_default(),
+        |v6| v6.split(']').next().unwrap_or_default(),
+    );
+    !authority.contains('@') && !host.is_empty()
+}
+
+/// CLI 判断开关变量的方式。
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Bool(on) => *on,
+        Value::String(text) => {
+            ["1", "true", "yes", "on"].contains(&text.trim().to_ascii_lowercase().as_str())
+        }
+        Value::Number(number) => number.as_f64().is_some_and(|n| n != 0.0),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 读取。
+
+/// 读 `settings.json`；CLI 会跳过解析不了的设置文件，这里也当它是空的。
+/// 第二项是它能否修改。
+fn settings(
+    file: Option<&crate::configuration::Given>,
+) -> Result<(Map<String, Value>, bool), FunctionError> {
+    let Some(file) = file else {
+        return Ok((Map::new(), false));
+    };
+    if !file.exists {
+        return Ok((Map::new(), true));
+    }
+    match read_text(&file.path, MAX_FILE) {
+        Ok(text) => Ok(json_object(text.as_deref().unwrap_or_default())
+            .map_or((Map::new(), false), |root| (root, true))),
+        Err(Failure::Invalid) => Ok((Map::new(), false)),
+        Err(Failure::TooLarge | Failure::Unreadable) => Err(unreadable_file()),
+    }
+}
+
+/// `.claude.json` 里登录账号的邮箱；文件读不了或没有时不给，不让整个读取
+/// 失败。
+fn account_label(file: Option<&crate::configuration::Given>) -> Option<String> {
+    let file = file.filter(|file| file.exists)?;
+    let text = read_text(&file.path, MAX_STATE).ok()??;
+    let state = json_object(&text)?;
+    state
+        .get("oauthAccount")?
+        .get("emailAddress")?
+        .as_str()
+        .filter(|label| name_ok(label))
+        .map(str::to_string)
+}
+
+/// `env` 块里的非空字符串变量。
+fn variable<'a>(env: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
+    env.get(name)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+}
+
+/// `env` 块里有没有密钥：任一密钥变量非空。只看有无，不取值。
+fn key_set(env: &Map<String, Value>) -> bool {
+    KEY_VARIABLES
+        .iter()
+        .any(|name| variable(env, name).is_some())
+}
+
+/// 回答 `{agentID, files: [{id, path, exists}]}`：`settings.json` 里的模型和
+/// 供应商。
+pub fn read(params: &Value) -> Result<Value, FunctionError> {
+    check_agent(params)?;
+    let (state_file, settings_file) = given_files(params)?;
+    let (settings, editable) = settings(settings_file.as_ref())?;
+    let env = settings
+        .get("env")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let from_env =
+        |name: &str| json!({ "layer": "environment", "variable": name, "file": SETTINGS });
+    // 作为地址回答了值的变量，不再放进 `environmentNames`。
+    let mut shown = Vec::new();
+
+    let model = match variable(&env, MODEL) {
+        Some(model) => name_ok(model).then(|| json!({ "id": model, "source": from_env(MODEL) })),
+        None => settings
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|model| name_ok(model))
+            .map(|model| json!({ "id": model, "source": { "layer": "user", "file": SETTINGS } })),
+    };
+
+    let mut providers = Vec::new();
+    let mut current = None;
+    for (id, name, switch, urls) in BUILT_IN {
+        let mut provider = json!({ "id": id, "name": name, "builtIn": true,
+            "source": { "layer": "default" } });
+        if let Some((variable, url)) = urls
+            .iter()
+            .find_map(|variable| variable_value(&env, variable))
+            .filter(|(_, url)| endpoint(url))
+        {
+            provider["baseUrl"] = url.into();
+            shown.push(variable);
+        }
+        providers.push(provider);
+        if let Some(switch) = switch {
+            if current.is_none() && env.get(switch).is_some_and(truthy) {
+                current = Some(json!({ "id": id, "source": from_env(switch) }));
+            }
+        }
+    }
+    if let Some(url) = variable(&env, BASE_URL) {
+        let mut provider = json!({ "id": CUSTOM, "name": CUSTOM_NAME, "builtIn": false,
+            "keySet": key_set(&env), "source": from_env(BASE_URL) });
+        if endpoint(url) {
+            provider["baseUrl"] = url.into();
+            shown.push(BASE_URL);
+        }
+        let headers = header_names(variable(&env, CUSTOM_HEADERS).unwrap_or_default());
+        if !headers.is_empty() {
+            provider["headerNames"] = headers.into();
+        }
+        if current.is_none() {
+            current = Some(json!({ "id": CUSTOM, "source": from_env(BASE_URL) }));
+            // 在用的自定义接口配的就是 CLI 当前的模型；Lithe 保存的供应商
+            // 在用时据此显示它的模型。
+            if let Some(model) = &model {
+                provider["model"] = model["id"].clone();
+            }
+        }
+        providers.push(provider);
+    }
+    let current =
+        current.unwrap_or_else(|| json!({ "id": FIRST_PARTY, "source": { "layer": "default" } }));
+
+    let mut answer = Map::new();
+    answer.insert("format".into(), "litheAgentProviders".into());
+    answer.insert("version".into(), 0.into());
+    if let Some(model) = model {
+        answer.insert("model".into(), model);
+    }
+    // 只有用自己的接口、也没在设置里配别的密钥时，登录的账号才是在用的那个。
+    let signed_in = current["id"] == FIRST_PARTY
+        && !KEY_VARIABLES.iter().any(|key| env.contains_key(*key))
+        && !settings.contains_key("apiKeyHelper");
+    answer.insert("provider".into(), current);
+    answer.insert("providers".into(), providers.into());
+    answer.insert("profiles".into(), json!([]));
+    if signed_in {
+        if let Some(label) = account_label(state_file.as_ref()) {
+            answer.insert("account".into(), json!({ "label": label }));
+        }
+    }
+    let names: Vec<&str> = env
+        .keys()
+        .map(String::as_str)
+        .filter(|name| environment_name(name) && !shown.contains(name))
+        .take(MAX_NAMES)
+        .collect();
+    answer.insert("environmentNames".into(), names.into());
+    let mut targets = Map::new();
+    if editable {
+        for kind in ["providers", "model", "provider"] {
+            targets.insert(kind.into(), SETTINGS.into());
+        }
+    }
+    answer.insert("targets".into(), Value::Object(targets));
+    Ok(Value::Object(answer))
+}
+
+fn variable_value<'a>(
+    env: &'a Map<String, Value>,
+    name: &'static str,
+) -> Option<(&'static str, &'a str)> {
+    variable(env, name).map(|value| (name, value))
+}
+
+/// `ANTHROPIC_CUSTOM_HEADERS` 里的请求头名：每行 `名字: 值`，只取名字。
+fn header_names(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let Some((name, _)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if names.len() < MAX_NAMES && provider_id(name) && !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+// ---------------------------------------------------------------------------
+// 修改。
+
+/// Lithe 保存的供应商，修改里给出的样子：`{id, name, baseUrl, protocol?,
+/// model?}`。Claude Code 只有一种协议，`protocol` 不写进配置。
+struct Saved {
+    id: String,
+    base_url: String,
+    model: Option<String>,
+}
+
+impl Saved {
+    fn of(provider: &Value) -> Result<Self, FunctionError> {
+        let object = provider.as_object().ok_or_else(invalid_params)?;
+        if object
+            .keys()
+            .any(|key| !["id", "name", "baseUrl", "protocol", "model"].contains(&key.as_str()))
+        {
+            return Err(invalid_params());
+        }
+        let text = |key: &str, valid: fn(&str) -> bool| {
+            provider[key]
+                .as_str()
+                .filter(|text| valid(text))
+                .map(str::to_string)
+        };
+        let id = text("id", provider_id).ok_or_else(invalid_params)?;
+        text("name", name_ok).ok_or_else(invalid_params)?;
+        let base_url = text("baseUrl", endpoint).ok_or_else(invalid_params)?;
+        if !matches!(provider["protocol"], Value::Null | Value::String(_)) {
+            return Err(invalid_params());
+        }
+        let model = match &provider["model"] {
+            Value::Null => None,
+            _ => Some(text("model", name_ok).ok_or_else(invalid_params)?),
+        };
+        Ok(Self {
+            id,
+            base_url,
+            model,
+        })
+    }
+}
+
+/// 密钥怎么变。`Set` 里的值只在内存里，`Debug` 也不打印它。
+enum Key {
+    Keep,
+    Set(String),
+    Clear,
+}
+
+enum Change {
+    Add {
+        id: String,
+        key: Option<String>,
+    },
+    Update {
+        provider: Saved,
+        key: Key,
+        /// 这个供应商正在用：同时写进配置。
+        active: bool,
+    },
+    Remove(String),
+    /// 换到 Lithe 保存的供应商。
+    UseSaved(Saved),
+    /// 换到 CLI 内置的供应商，或配置里原有的自定义接口。
+    UseOther(String),
+    Model(String),
+}
+
+impl Change {
+    fn of(change: &Value) -> Result<Self, FunctionError> {
+        let object = change.as_object().ok_or_else(invalid_params)?;
+        let only = |keys: &[&str]| {
+            if object
+                .keys()
+                .all(|key| key == "op" || keys.contains(&key.as_str()))
+            {
+                Ok(())
+            } else {
+                Err(invalid_params())
+            }
+        };
+        let key = || match &change["key"] {
+            Value::Null => Ok(None),
+            Value::String(key)
+                if !key.is_empty()
+                    && key.len() <= MAX_KEY_BYTES
+                    && !key.chars().any(char::is_control) =>
+            {
+                Ok(Some(key.clone()))
+            }
+            _ => Err(invalid_params()),
+        };
+        let flag = |name: &str| match &change[name] {
+            Value::Null => Ok(false),
+            Value::Bool(on) => Ok(*on),
+            _ => Err(invalid_params()),
+        };
+        let id = || {
+            change["id"]
+                .as_str()
+                .filter(|id| provider_id(id))
+                .map(str::to_string)
+                .ok_or_else(invalid_params)
+        };
+        match change["op"].as_str() {
+            Some("addProvider") => {
+                only(&["provider", "key"])?;
+                let provider = Saved::of(&change["provider"])?;
+                Ok(Self::Add {
+                    id: provider.id,
+                    key: key()?,
+                })
+            }
+            Some("updateProvider") => {
+                only(&["provider", "key", "clearKey", "active"])?;
+                let key = match (key()?, flag("clearKey")?) {
+                    (Some(_), true) => return Err(invalid_params()),
+                    (Some(key), false) => Key::Set(key),
+                    (None, true) => Key::Clear,
+                    (None, false) => Key::Keep,
+                };
+                Ok(Self::Update {
+                    provider: Saved::of(&change["provider"])?,
+                    key,
+                    active: flag("active")?,
+                })
+            }
+            Some("removeProvider") => {
+                only(&["id"])?;
+                id().map(Self::Remove)
+            }
+            Some("setProvider") => {
+                only(&["id", "provider"])?;
+                let id = id()?;
+                if change["provider"].is_null() {
+                    return Ok(Self::UseOther(id));
+                }
+                let provider = Saved::of(&change["provider"])?;
+                if provider.id != id {
+                    return Err(invalid_params());
+                }
+                Ok(Self::UseSaved(provider))
+            }
+            Some("setModel") => {
+                only(&["model"])?;
+                change["model"]
+                    .as_str()
+                    .filter(|model| name_ok(model))
+                    .map(|model| Self::Model(model.to_string()))
+                    .ok_or_else(invalid_params)
+            }
+            Some("setProviderEnabled" | "setProfile") => Err(unsupported_change()),
+            _ => Err(invalid_params()),
+        }
+    }
+}
+
+/// 回答 `{agentID, file: {id, staging, exists}, change}`：改暂存副本和本插件
+/// 存的密钥，已经是要的样子时不动文件。
+pub fn edit(params: &Value, keys: &dyn KeyStore) -> Result<Value, FunctionError> {
+    check_agent(params)?;
+    let file = &params["file"];
+    let (Some(id), Some(staging), Some(exists)) = (
+        file["id"].as_str(),
+        file["staging"].as_str(),
+        file["exists"].as_bool(),
+    ) else {
+        return Err(invalid_params());
+    };
+    match id {
+        SETTINGS => {}
+        STATE => return Err(wrong_file()),
+        _ => return Err(unknown_file()),
+    }
+    let staging = PathBuf::from(staging);
+    if !staging.is_absolute() {
+        return Err(invalid_params());
+    }
+    let change = Change::of(&params["change"])?;
+    let text = if exists {
+        match read_text(&staging, MAX_FILE) {
+            Ok(text) => text.unwrap_or_default(),
+            Err(Failure::Invalid) => return Err(invalid_file()),
+            Err(Failure::TooLarge | Failure::Unreadable) => return Err(unreadable_file()),
+        }
+    } else {
+        String::new()
+    };
+    let mut root = json_object(&text).ok_or_else(invalid_file)?;
+    let before = root.clone();
+
+    // 先算出文件改成什么样，再动凭据，最后写文件；写文件失败时把凭据
+    // 改回去，整个修改要么都成，要么都不成。
+    let stored = match &change {
+        Change::Add { id, key } => {
+            if let Some(key) = key {
+                put_key(keys, &credential_key(id)?, Some(key))?;
+            }
+            return answer(false);
+        }
+        Change::Remove(id) => {
+            put_key(keys, &credential_key(id)?, None)?;
+            return answer(false);
+        }
+        Change::Update {
+            provider,
+            key,
+            active,
+        } => {
+            let name = credential_key(&provider.id)?;
+            if *active {
+                let env = env_mut(&mut root)?;
+                set_text(env, BASE_URL, &provider.base_url);
+                match key {
+                    Key::Set(key) => write_key(env, Some(key)),
+                    Key::Clear => write_key(env, None),
+                    Key::Keep => {}
+                }
+                if let Some(model) = &provider.model {
+                    write_model(&mut root, model)?;
+                }
+            }
+            match key {
+                Key::Keep => None,
+                Key::Set(key) => Some(swap_key(keys, &name, Some(key))?),
+                Key::Clear => Some(swap_key(keys, &name, None)?),
+            }
+            .map(|old| (name, old))
+        }
+        Change::UseSaved(provider) => {
+            let env = env_mut(&mut root)?;
+            if BUILT_IN
+                .iter()
+                .filter_map(|(.., switch, _)| *switch)
+                .any(|switch| env.get(switch).is_some_and(truthy))
+            {
+                return Err(cloud_provider_on());
+            }
+            // 没存密钥也照样换过去，读回来 `keySet` 是 false，不算错。
+            let key = keys
+                .get(&credential_key(&provider.id)?)
+                .map_err(|()| credentials_failed())?;
+            set_text(env, BASE_URL, &provider.base_url);
+            write_key(env, key.as_deref());
+            if let Some(model) = &provider.model {
+                write_model(&mut root, model)?;
+            }
+            None
+        }
+        Change::UseOther(id) => {
+            match id.as_str() {
+                // 回到 Anthropic 自己的接口：只删 Lithe 写的地址和密钥变量。
+                FIRST_PARTY => {
+                    if let Some(env) = root.get_mut("env").and_then(Value::as_object_mut) {
+                        env.shift_remove(BASE_URL);
+                        env.shift_remove(TOKEN);
+                    }
+                }
+                // 配置里原有的自定义接口本来就在用，没什么可写。
+                CUSTOM => {}
+                // 云服务商由它们自己的开关变量选中，这里不替用户打开。
+                _ => return Err(unsupported_change()),
+            }
+            None
+        }
+        Change::Model(model) => {
+            if root.get("model").and_then(Value::as_str) != Some(model.as_str()) {
+                root.insert("model".into(), model.as_str().into());
+            }
+            None
+        }
+    };
+
+    let changed = root != before;
+    if changed {
+        let line_break = text.trim().is_empty() || text.ends_with('\n');
+        let written = json_text(root, &indent_of(&text), line_break)
+            .and_then(|written| std::fs::write(&staging, written).map_err(|_| write_failed()));
+        if let Err(error) = written {
+            if let Some((name, old)) = stored {
+                // 改回去也失败时，报的仍是写文件失败：用户要看的是这一次
+                // 没改成。
+                let _ = put_key(keys, &name, old.as_deref());
+            }
+            return Err(error);
+        }
+    }
+    answer(changed)
+}
+
+fn answer(changed: bool) -> Result<Value, FunctionError> {
+    Ok(json!({ "format": "litheAgentProvidersEdit", "version": 0, "changed": changed }))
+}
+
+/// 存或删一个密钥。
+fn put_key(keys: &dyn KeyStore, name: &str, key: Option<&str>) -> Result<(), FunctionError> {
+    match key {
+        Some(key) => keys.set(name, key),
+        None => keys.delete(name),
+    }
+    .map_err(|()| credentials_failed())
+}
+
+/// 存或删一个密钥，答出原来的值，好在后面失败时改回去。
+fn swap_key(
+    keys: &dyn KeyStore,
+    name: &str,
+    key: Option<&str>,
+) -> Result<Option<String>, FunctionError> {
+    let old = keys.get(name).map_err(|()| credentials_failed())?;
+    put_key(keys, name, key)?;
+    Ok(old)
+}
+
+/// `env` 块，没有就加一个。
+fn env_mut(root: &mut Map<String, Value>) -> Result<&mut Map<String, Value>, FunctionError> {
+    root.entry("env")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(invalid_file)
+}
+
+/// 把 `key` 设成 `value`；已有的键留在原来的位置。
+fn set_text(map: &mut Map<String, Value>, key: &str, value: &str) {
+    if map.get(key).and_then(Value::as_str) != Some(value) {
+        map.insert(key.into(), value.into());
+    }
+}
+
+/// 写密钥：有就写进 `ANTHROPIC_AUTH_TOKEN`，没有就删掉它；两种情况都删掉
+/// `ANTHROPIC_API_KEY`，不让别的密钥发到这个接口。
+fn write_key(env: &mut Map<String, Value>, key: Option<&str>) {
+    env.shift_remove(API_KEY);
+    match key {
+        Some(key) => set_text(env, TOKEN, key),
+        None => {
+            env.shift_remove(TOKEN);
+        }
+    }
+}
+
+/// 写模型，写在 CLI 实际读的地方：`env` 块里有 `ANTHROPIC_MODEL` 时写它，
+/// 否则写 `model`。
+fn write_model(root: &mut Map<String, Value>, model: &str) -> Result<(), FunctionError> {
+    let in_env = root
+        .get("env")
+        .and_then(Value::as_object)
+        .is_some_and(|env| variable(env, MODEL).is_some());
+    if in_env {
+        set_text(env_mut(root)?, MODEL, model);
+    } else {
+        set_text(root, "model", model);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// 合成的密钥，绝不是真的；它不能出现在任何回答、错误或文件之外的地方。
+    const KEY: &str = "test-key-not-real";
+
+    /// 内存里的凭据服务；`broken` 时每个请求都失败。
+    #[derive(Default)]
+    struct Memory {
+        keys: RefCell<BTreeMap<String, String>>,
+        broken: bool,
+    }
+
+    impl KeyStore for Memory {
+        fn get(&self, key: &str) -> Result<Option<String>, ()> {
+            if self.broken {
+                return Err(());
+            }
+            Ok(self.keys.borrow().get(key).cloned())
+        }
+
+        fn set(&self, key: &str, secret: &str) -> Result<(), ()> {
+            if self.broken {
+                return Err(());
+            }
+            self.keys.borrow_mut().insert(key.into(), secret.into());
+            Ok(())
+        }
+
+        fn delete(&self, key: &str) -> Result<(), ()> {
+            if self.broken {
+                return Err(());
+            }
+            self.keys.borrow_mut().remove(key);
+            Ok(())
+        }
+    }
+
+    /// 一个测试独用的目录，测试结束就删掉。
+    struct Scratch(PathBuf, Memory);
+
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "lithe-claude-providers-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(dir.join(".claude")).expect("scratch");
+            Self(dir, Memory::default())
+        }
+
+        fn settings(&self) -> PathBuf {
+            self.0.join(".claude/settings.json")
+        }
+
+        fn state(&self) -> PathBuf {
+            self.0.join(".claude.json")
+        }
+
+        fn text(&self) -> String {
+            fs::read_to_string(self.settings()).expect("read")
+        }
+
+        fn read(&self) -> Value {
+            let answer = read(&json!({ "agentID": "claude", "files": [
+                { "id": STATE, "path": self.state(), "exists": self.state().exists() },
+                { "id": SETTINGS, "path": self.settings(), "exists": self.settings().exists() },
+            ] }))
+            .unwrap_or_else(|error| panic!("{}", code(&error)));
+            check_snapshot(&answer);
+            assert!(!answer.to_string().contains(KEY), "the key leaked");
+            answer
+        }
+
+        fn call(&self, change: &Value, keys: &dyn KeyStore) -> Result<bool, String> {
+            edit(
+                &json!({ "agentID": "claude",
+                "file": { "id": SETTINGS, "staging": self.settings(),
+                          "exists": self.settings().exists() },
+                "change": change }),
+                keys,
+            )
+            .map(|answer| {
+                assert_eq!(answer["format"], "litheAgentProvidersEdit");
+                assert!(!answer.to_string().contains(KEY));
+                answer["changed"] == true
+            })
+            .map_err(|error| {
+                assert!(!format!("{error:?}").contains(KEY), "the key leaked");
+                code(&error)
+            })
+        }
+
+        /// 像 Core 那样改：先改暂存副本（这里就是文件本身），再读回来看
+        /// 修改是否显示出来。
+        fn edit(&self, change: Value) -> Result<bool, String> {
+            let changed = self.call(&change, &self.1)?;
+            let answer = self.read();
+            assert!(shows(&change, &answer), "{} does not show", change["op"]);
+            Ok(changed)
+        }
+
+        fn stored(&self, id: &str) -> Option<String> {
+            self.1.keys.borrow().get(&format!("provider:{id}")).cloned()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn code(error: &FunctionError) -> String {
+        let text = format!("{error:?}");
+        text.split('"')
+            .find(|part| part.starts_with("claude."))
+            .unwrap_or(&text)
+            .to_string()
+    }
+
+    fn custom(answer: &Value) -> Option<&Value> {
+        answer["providers"]
+            .as_array()
+            .expect("providers")
+            .iter()
+            .find(|provider| provider["id"] == CUSTOM)
+    }
+
+    /// Core `ProviderChange::shows_in` 在 Lithe 记列表时的规则：保存的供应商
+    /// 在用，就是在用的自定义接口有它的地址；密钥看 `keySet`。
+    fn shows(change: &Value, answer: &Value) -> bool {
+        let in_use = |base_url: &Value| {
+            answer["provider"]["id"] == CUSTOM
+                && custom(answer).is_some_and(|found| found["baseUrl"] == *base_url)
+        };
+        match change["op"].as_str().expect("op") {
+            "addProvider" | "removeProvider" => true,
+            "updateProvider" => {
+                in_use(&change["provider"]["baseUrl"])
+                    && custom(answer).is_some_and(|found| {
+                        (change["key"].is_null() || found["keySet"] == true)
+                            && (change["clearKey"] != true || found["keySet"] == false)
+                    })
+            }
+            "setProvider" if !change["provider"].is_null() => {
+                in_use(&change["provider"]["baseUrl"])
+            }
+            "setProvider" => answer["provider"]["id"] == change["id"],
+            "setModel" => answer["model"]["id"] == change["model"],
+            op => panic!("{op}"),
+        }
+    }
+
+    /// Core `ProvidersSnapshot::check` 的主要规则。
+    fn check_snapshot(answer: &Value) {
+        let files = [STATE, SETTINGS];
+        let known = |value: &Value, keys: &[&str]| {
+            for key in value.as_object().expect("object").keys() {
+                assert!(keys.contains(&key.as_str()), "unknown field {key}");
+            }
+        };
+        let source = |source: &Value| {
+            if source.is_null() {
+                return;
+            }
+            known(source, &["layer", "file", "path", "variable", "profile"]);
+            assert!(source["file"].is_null() || source["path"].is_null());
+            if let Some(file) = source["file"].as_str() {
+                assert!(files.contains(&file));
+            }
+            if let Some(path) = source["path"].as_str() {
+                assert!(Path::new(path).is_absolute());
+            }
+            let layer = source["layer"].as_str().expect("layer");
+            assert!(["user", "profile", "default", "environment"].contains(&layer));
+            assert_eq!(layer == "environment", !source["variable"].is_null());
+            if let Some(variable) = source["variable"].as_str() {
+                assert!(environment_name(variable));
+            }
+            assert_eq!(layer == "profile", !source["profile"].is_null());
+        };
+        known(
+            answer,
+            &[
+                "format",
+                "version",
+                "cliVersion",
+                "model",
+                "provider",
+                "providers",
+                "profiles",
+                "profile",
+                "account",
+                "environmentNames",
+                "targets",
+            ],
+        );
+        assert_eq!(answer["format"], "litheAgentProviders");
+        assert_eq!(answer["version"], 0);
+        if !answer["model"].is_null() {
+            known(&answer["model"], &["id", "source"]);
+            assert!(name_ok(answer["model"]["id"].as_str().expect("model")));
+            source(&answer["model"]["source"]);
+        }
+        if !answer["provider"].is_null() {
+            known(&answer["provider"], &["id", "name", "source"]);
+            assert!(provider_id(answer["provider"]["id"].as_str().expect("id")));
+            source(&answer["provider"]["source"]);
+        }
+        if !answer["account"].is_null() {
+            known(&answer["account"], &["label"]);
+            assert!(name_ok(answer["account"]["label"].as_str().expect("label")));
+        }
+        let mut ids = BTreeSet::new();
+        for provider in answer["providers"].as_array().expect("providers") {
+            known(
+                provider,
+                &[
+                    "id",
+                    "name",
+                    "baseUrl",
+                    "protocol",
+                    "keyVariable",
+                    "keySet",
+                    "model",
+                    "headerNames",
+                    "queryParameterNames",
+                    "enabled",
+                    "builtIn",
+                    "source",
+                ],
+            );
+            let id = provider["id"].as_str().expect("id");
+            assert!(provider_id(id) && ids.insert(id.to_string()));
+            assert!(name_ok(provider["name"].as_str().expect("name")));
+            if let Some(url) = provider["baseUrl"].as_str() {
+                assert!(endpoint(url), "{url}");
+            }
+            if let Some(variable) = provider["keyVariable"].as_str() {
+                assert!(environment_name(variable));
+            }
+            assert!(provider["keySet"].is_null() || provider["keySet"].is_boolean());
+            if let Some(model) = provider["model"].as_str() {
+                assert!(name_ok(model));
+            }
+            for name in provider["headerNames"].as_array().into_iter().flatten() {
+                assert!(provider_id(name.as_str().expect("name")));
+            }
+            source(&provider["source"]);
+        }
+        let names = answer["environmentNames"].as_array().expect("names");
+        assert!(names.len() <= MAX_NAMES);
+        let mut seen = BTreeSet::new();
+        for name in names {
+            let name = name.as_str().expect("name");
+            assert!(environment_name(name) && seen.insert(name.to_string()));
+        }
+        known(
+            &answer["targets"],
+            &["providers", "model", "provider", "profile"],
+        );
+        for (_, file) in answer["targets"].as_object().expect("targets") {
+            assert!(files.contains(&file.as_str().expect("file")));
+        }
+    }
+
+    fn find<'a>(answer: &'a Value, id: &str) -> &'a Value {
+        answer["providers"]
+            .as_array()
+            .expect("providers")
+            .iter()
+            .find(|provider| provider["id"] == id)
+            .unwrap_or_else(|| panic!("no {id}"))
+    }
+
+    fn gateway() -> Value {
+        json!({ "id": "gateway", "name": "Team gateway",
+            "baseUrl": "https://gateway.example.test/anthropic", "model": "glm-5" })
+    }
+
+    const STATE_JSON: &str = r#"{"oauthAccount":{"emailAddress":"someone@example.test","accountUuid":"synthetic-uuid"},"projects":{}}"#;
+
+    #[test]
+    fn a_custom_endpoint_reports_its_address_and_only_names() {
+        let scratch = Scratch::new();
+        fs::write(scratch.state(), STATE_JSON).expect("state");
+        fs::write(
+            scratch.settings(),
+            r#"{
+    "model": "opus",
+    "env": {
+        "ANTHROPIC_BASE_URL": "https://gateway.example.test/anthropic",
+        "ANTHROPIC_AUTH_TOKEN": "synthetic-token-value",
+        "ANTHROPIC_CUSTOM_HEADERS": "X-Team: synthetic-header-value\nX-Trace: synthetic-trace",
+        "ANTHROPIC_MODEL": "glm-5",
+        "API_TIMEOUT_MS": "600000"
+    }
+}
+"#,
+        )
+        .expect("settings");
+        let answer = scratch.read();
+        assert_eq!(
+            answer["model"],
+            json!({ "id": "glm-5", "source":
+                { "layer": "environment", "variable": "ANTHROPIC_MODEL", "file": "settings" } })
+        );
+        assert_eq!(answer["provider"]["id"], "custom");
+        assert_eq!(
+            find(&answer, "custom"),
+            &json!({ "id": "custom", "name": "ANTHROPIC_BASE_URL",
+                "baseUrl": "https://gateway.example.test/anthropic", "keySet": true,
+                "model": "glm-5", "headerNames": ["X-Team", "X-Trace"],
+                "builtIn": false, "source":
+                { "layer": "environment", "variable": "ANTHROPIC_BASE_URL", "file": "settings" } })
+        );
+        assert_eq!(
+            answer["environmentNames"],
+            json!([
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_CUSTOM_HEADERS",
+                "ANTHROPIC_MODEL",
+                "API_TIMEOUT_MS"
+            ])
+        );
+        assert_eq!(
+            answer["targets"],
+            json!({ "providers": "settings", "model": "settings", "provider": "settings" })
+        );
+        // 用的不是自己登录的账号，就不给账号。
+        assert!(answer.get("account").is_none());
+        let text = answer.to_string();
+        for secret in [
+            "synthetic-token-value",
+            "synthetic-header-value",
+            "synthetic-trace",
+            "600000",
+            "synthetic-uuid",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked");
+        }
+    }
+
+    #[test]
+    fn a_credentialed_address_is_not_reported() {
+        let scratch = Scratch::new();
+        fs::write(
+            scratch.settings(),
+            "{\n  \"env\": {\n    \"ANTHROPIC_BASE_URL\": \"https://u:synthetic-password@gw.example.test/?k=synthetic-key\"\n  }\n}\n",
+        )
+        .expect("settings");
+        let answer = scratch.read();
+        let custom = find(&answer, "custom");
+        assert!(custom.get("baseUrl").is_none());
+        assert_eq!(custom["keySet"], false);
+        assert_eq!(answer["environmentNames"], json!(["ANTHROPIC_BASE_URL"]));
+        assert!(!answer.to_string().contains("synthetic"));
+    }
+
+    #[test]
+    fn a_cloud_switch_picks_the_provider_in_the_clis_order() {
+        let scratch = Scratch::new();
+        fs::write(scratch.state(), STATE_JSON).expect("state");
+        fs::write(
+            scratch.settings(),
+            r#"{"env":{"CLAUDE_CODE_USE_VERTEX":"1","CLAUDE_CODE_USE_BEDROCK":"true","CLAUDE_CODE_USE_FOUNDRY":"0","ANTHROPIC_BEDROCK_BASE_URL":"https://bedrock.example.test","AWS_REGION":"us-east-1"}}"#,
+        )
+        .expect("settings");
+        let answer = scratch.read();
+        assert_eq!(
+            answer["provider"],
+            json!({ "id": "bedrock", "source": { "layer": "environment",
+                "variable": "CLAUDE_CODE_USE_BEDROCK", "file": "settings" } })
+        );
+        assert_eq!(
+            find(&answer, "bedrock")["baseUrl"],
+            "https://bedrock.example.test"
+        );
+        assert_eq!(find(&answer, "bedrock")["builtIn"], true);
+        assert!(answer.get("account").is_none());
+        assert_eq!(
+            answer["environmentNames"],
+            json!([
+                "CLAUDE_CODE_USE_VERTEX",
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_FOUNDRY",
+                "AWS_REGION"
+            ])
+        );
+        // 云服务商开着时，自定义接口不会生效：换过去要先关掉它。
+        scratch.1.set("provider:gateway", KEY).expect("set");
+        assert_eq!(
+            scratch.call(
+                &json!({ "op": "setProvider", "id": "gateway", "provider": gateway() }),
+                &scratch.1
+            ),
+            Err("claude.providers.cloudProviderOn".into())
+        );
+        assert!(!scratch.text().contains(KEY));
+    }
+
+    #[test]
+    fn the_signed_in_account_and_the_model_of_settings() {
+        let scratch = Scratch::new();
+        fs::write(scratch.state(), STATE_JSON).expect("state");
+        let answer = scratch.read();
+        assert_eq!(
+            answer["account"],
+            json!({ "label": "someone@example.test" })
+        );
+        assert_eq!(
+            answer["provider"],
+            json!({ "id": "firstParty", "source": { "layer": "default" } })
+        );
+        assert!(answer.get("model").is_none());
+        assert_eq!(answer["providers"].as_array().map(Vec::len), Some(7));
+        // 第一次设模型就建出 settings.json，CLI 写的样子。
+        assert_eq!(
+            scratch.edit(json!({ "op": "setModel", "model": "sonnet" })),
+            Ok(true)
+        );
+        assert_eq!(scratch.text(), "{\n  \"model\": \"sonnet\"\n}\n");
+        assert_eq!(
+            scratch.edit(json!({ "op": "setModel", "model": "sonnet" })),
+            Ok(false)
+        );
+        let answer = scratch.read();
+        assert_eq!(
+            answer["model"],
+            json!({ "id": "sonnet", "source": { "layer": "user", "file": "settings" } })
+        );
+    }
+
+    #[test]
+    fn saved_providers_keep_their_keys_in_the_plugins_credentials() {
+        let scratch = Scratch::new();
+        fs::write(
+            scratch.settings(),
+            "{\n    \"model\": \"opus\",\n    \"env\": {\n        \"ANTHROPIC_API_KEY\": \"synthetic-api-key\",\n        \"API_TIMEOUT_MS\": \"600000\"\n    }\n}\n",
+        )
+        .expect("settings");
+        let original = scratch.text();
+        // 加一个带密钥的供应商：只存密钥，不动文件。
+        assert_eq!(
+            scratch.edit(json!({ "op": "addProvider", "provider": gateway(), "key": KEY })),
+            Ok(false)
+        );
+        assert_eq!(scratch.stored("gateway").as_deref(), Some(KEY));
+        assert_eq!(scratch.text(), original);
+
+        // 换过去：写地址、密钥和模型，删掉另一个密钥变量。
+        assert_eq!(
+            scratch.edit(json!({ "op": "setProvider", "id": "gateway", "provider": gateway() })),
+            Ok(true)
+        );
+        assert_eq!(
+            scratch.text(),
+            format!("{{\n    \"model\": \"glm-5\",\n    \"env\": {{\n        \"API_TIMEOUT_MS\": \"600000\",\n        \"ANTHROPIC_BASE_URL\": \"https://gateway.example.test/anthropic\",\n        \"ANTHROPIC_AUTH_TOKEN\": \"{KEY}\"\n    }}\n}}\n")
+        );
+        let answer = scratch.read();
+        assert_eq!(answer["provider"]["id"], "custom");
+        assert_eq!(custom(&answer).expect("custom")["keySet"], true);
+        assert_eq!(custom(&answer).expect("custom")["model"], "glm-5");
+
+        // 在用时清掉密钥：凭据和配置里的都删掉。
+        assert_eq!(
+            scratch.edit(json!({ "op": "updateProvider", "provider": gateway(),
+                "clearKey": true, "active": true })),
+            Ok(true)
+        );
+        assert_eq!(scratch.stored("gateway"), None);
+        assert!(!scratch.text().contains(TOKEN));
+
+        // 在用时换新密钥和地址：都写进配置。
+        let moved = json!({ "id": "gateway", "name": "Team gateway",
+            "baseUrl": "https://gateway.example.test/v2" });
+        assert_eq!(
+            scratch.edit(json!({ "op": "updateProvider", "provider": moved,
+                "key": KEY, "active": true })),
+            Ok(true)
+        );
+        assert_eq!(scratch.stored("gateway").as_deref(), Some(KEY));
+        assert!(scratch.text().contains(KEY));
+
+        // 不在用时改：只动凭据。
+        let other = json!({ "id": "other", "name": "Other",
+            "baseUrl": "https://other.example.test/v1" });
+        let before = scratch.text();
+        assert_eq!(
+            scratch.call(
+                &json!({ "op": "updateProvider", "provider": other, "key": KEY, "active": false }),
+                &scratch.1
+            ),
+            Ok(false)
+        );
+        assert_eq!(scratch.stored("other").as_deref(), Some(KEY));
+        assert_eq!(scratch.text(), before);
+
+        // 换到没存密钥的供应商：不带密钥写过去，不算错。
+        assert_eq!(
+            scratch.edit(json!({ "op": "removeProvider", "id": "other" })),
+            Ok(false)
+        );
+        assert_eq!(scratch.stored("other"), None);
+        assert_eq!(
+            scratch.edit(json!({ "op": "setProvider", "id": "other", "provider": other })),
+            Ok(true)
+        );
+        let answer = scratch.read();
+        assert_eq!(custom(&answer).expect("custom")["keySet"], false);
+        assert!(!scratch.text().contains(KEY));
+
+        // 回到 Anthropic：只删地址和密钥变量，别的都留着。
+        assert_eq!(
+            scratch.edit(json!({ "op": "setProvider", "id": "gateway", "provider": gateway() })),
+            Ok(true)
+        );
+        assert_eq!(
+            scratch.edit(json!({ "op": "setProvider", "id": "firstParty" })),
+            Ok(true)
+        );
+        assert_eq!(
+            scratch.text(),
+            "{\n    \"model\": \"glm-5\",\n    \"env\": {\n        \"API_TIMEOUT_MS\": \"600000\"\n    }\n}\n"
+        );
+        assert_eq!(
+            scratch.edit(json!({ "op": "setProvider", "id": "firstParty" })),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn the_model_goes_where_the_cli_reads_it() {
+        let scratch = Scratch::new();
+        fs::write(
+            scratch.settings(),
+            r#"{"model":"opus","env":{"ANTHROPIC_MODEL":"sonnet"}}"#,
+        )
+        .expect("settings");
+        assert_eq!(
+            scratch.edit(json!({ "op": "setProvider", "id": "gateway", "provider": gateway() })),
+            Ok(true)
+        );
+        let settings: Value = serde_json::from_str(&scratch.text()).expect("JSON");
+        assert_eq!(settings["model"], "opus");
+        assert_eq!(settings["env"]["ANTHROPIC_MODEL"], "glm-5");
+    }
+
+    #[test]
+    fn a_failed_credential_store_changes_nothing() {
+        let scratch = Scratch::new();
+        fs::write(scratch.settings(), "{}\n").expect("settings");
+        let broken = Memory {
+            broken: true,
+            ..Memory::default()
+        };
+        for change in [
+            json!({ "op": "addProvider", "provider": gateway(), "key": KEY }),
+            json!({ "op": "updateProvider", "provider": gateway(), "key": KEY, "active": true }),
+            json!({ "op": "removeProvider", "id": "gateway" }),
+            json!({ "op": "setProvider", "id": "gateway", "provider": gateway() }),
+        ] {
+            assert_eq!(
+                scratch.call(&change, &broken),
+                Err("claude.providers.credentialsFailed".into()),
+                "{}",
+                change["op"]
+            );
+        }
+        assert_eq!(scratch.text(), "{}\n");
+    }
+
+    #[test]
+    fn a_failed_write_puts_the_key_back() {
+        let scratch = Scratch::new();
+        scratch
+            .1
+            .set("provider:gateway", "old-test-key")
+            .expect("set");
+        // 暂存副本是个目录，写不进去。
+        let staging = scratch.0.join("staging");
+        fs::create_dir_all(&staging).expect("dir");
+        let failed = edit(
+            &json!({ "agentID": "claude",
+                "file": { "id": SETTINGS, "staging": staging, "exists": false },
+                "change": { "op": "updateProvider", "provider": gateway(),
+                    "key": KEY, "active": true } }),
+            &scratch.1,
+        )
+        .map_err(|error| code(&error));
+        assert_eq!(
+            failed.map(|_| ()),
+            Err("claude.configuration.writeFailed".into())
+        );
+        assert_eq!(scratch.stored("gateway").as_deref(), Some("old-test-key"));
+    }
+
+    #[test]
+    fn changes_claude_code_cannot_hold_are_refused() {
+        let scratch = Scratch::new();
+        fs::write(scratch.settings(), "{}\n").expect("settings");
+        let refused = |change: Value| scratch.call(&change, &scratch.1);
+        assert_eq!(
+            refused(json!({ "op": "setProvider", "id": "bedrock" })),
+            Err("claude.providers.unsupportedChange".into())
+        );
+        assert_eq!(
+            refused(json!({ "op": "setProfile", "name": "work" })),
+            Err("claude.providers.unsupportedChange".into())
+        );
+        let long = "a".repeat(120);
+        assert_eq!(
+            refused(json!({ "op": "addProvider", "key": KEY, "provider":
+                { "id": long, "name": "Long", "baseUrl": "https://x.test" } })),
+            Err("claude.providers.idTooLong".into())
+        );
+        assert_eq!(
+            refused(json!({ "op": "updateProvider", "provider": gateway(),
+                "key": KEY, "clearKey": true })),
+            Err("claude.configuration.invalidParams".into())
+        );
+        assert_eq!(
+            refused(json!({ "op": "addProvider", "provider":
+                { "id": "x", "name": "X", "baseUrl": "https://x.test", "keyVariable": "K" } })),
+            Err("claude.configuration.invalidParams".into())
+        );
+        assert_eq!(
+            refused(json!({ "op": "addProvider", "provider": { "id": "x", "name": "X" } })),
+            Err("claude.configuration.invalidParams".into())
+        );
+        assert_eq!(
+            refused(json!({ "op": "addProvider", "provider": gateway(), "key": "bad\nkey" })),
+            Err("claude.configuration.invalidParams".into())
+        );
+        assert_eq!(
+            refused(json!({ "op": "setProvider", "id": "other", "provider": gateway() })),
+            Err("claude.configuration.invalidParams".into())
+        );
+        let wrong = edit(
+            &json!({ "agentID": "claude",
+            "file": { "id": STATE, "staging": scratch.state(), "exists": false },
+            "change": { "op": "setModel", "model": "m" } }),
+            &scratch.1,
+        );
+        assert_eq!(
+            wrong.map(|_| ()).map_err(|error| code(&error)),
+            Err("claude.providers.wrongFile".into())
+        );
+        assert!(scratch.1.keys.borrow().is_empty());
+        assert_eq!(scratch.text(), "{}\n");
+    }
+
+    #[test]
+    fn an_unparsable_settings_file_is_shown_but_not_changed() {
+        let scratch = Scratch::new();
+        fs::write(scratch.settings(), "{ not json").expect("settings");
+        let answer = scratch.read();
+        assert_eq!(answer["targets"], json!({}));
+        assert_eq!(scratch.text(), "{ not json");
+    }
+
+    #[test]
+    fn every_declared_operation_is_handled() {
+        for op in OPERATIONS {
+            let change = match op {
+                "addProvider" | "updateProvider" => json!({ "op": op, "provider": gateway() }),
+                "removeProvider" | "setProvider" => json!({ "op": op, "id": "gateway" }),
+                "setModel" => json!({ "op": op, "model": "m" }),
+                _ => panic!("{op}"),
+            };
+            assert!(Change::of(&change).is_ok(), "{op}");
+        }
+    }
+}

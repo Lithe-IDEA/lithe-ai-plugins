@@ -4,22 +4,24 @@
 
 | 目录 | 插件 | ID | 作用 |
 | --- | --- | --- | --- |
-| [`plugins/codex`](plugins/codex) | Codex | `io.github.lithe-idea.codex` | 在 Lithe 的 Agent 工具窗口里使用 Codex CLI，交出会话记录，读写 Codex 自己的 MCP 服务器和钩子配置 |
-| [`plugins/claude-code`](plugins/claude-code) | Claude Code | `io.github.lithe-idea.claude-code` | 在 Lithe 的 Agent 工具窗口里使用 Claude Code，交出会话记录，读写 Claude Code 自己的 MCP 服务器和钩子配置 |
+| [`plugins/codex`](plugins/codex) | Codex | `io.github.lithe-idea.codex` | 在 Lithe 的 Agent 工具窗口里使用 Codex CLI，交出会话记录，读写 Codex 自己的 MCP 服务器和钩子配置，以及模型和供应商 |
+| [`plugins/claude-code`](plugins/claude-code) | Claude Code | `io.github.lithe-idea.claude-code` | 在 Lithe 的 Agent 工具窗口里使用 Claude Code，交出会话记录，读写 Claude Code 自己的 MCP 服务器和钩子配置，以及模型和供应商 |
 
 > English: Lithe's AI plugins, one directory each under `plugins/`: Codex and Claude Code run the CLIs inside Lithe's
 > Agent tool window, hand their session records to Lithe Core, and read and edit the CLIs' own MCP server and hook
-> settings through the agent configuration contract. Each plugin builds, tests and installs on its own.
+> settings, and their model and providers, through the agent configuration contract. Each plugin builds, tests and installs on its own.
 
 插件之间互不依赖：各自的 `plugin.json`、Rust 后端和 `Cargo.lock`、打包脚本、测试、功能矩阵和截图都在自己的目录里，
 可以单独构建和安装。
 
-Lithe 的 AI 管理界面（用量、请求、会话、资源库）由宿主自己画，不认识具体的 Agent：
+Lithe 的 AI 管理界面（用量、请求、会话、资源库、模型与供应商）由宿主自己画，不认识具体的 Agent：
 
 - 用量、请求和会话来自 Lithe Core 汇总的本机会话记录，会话文件由各插件的解析函数读取。
 - 资源库里的指令文件和技能目录由插件在清单的 `agents[].configuration` 里声明位置，Core 自己列出和读取；
   MCP 服务器和钩子由插件的 `read` 函数从 CLI 自己的配置文件解析出来，用户在 Lithe 里改动后，
   Core 把配置文件复制一份交给插件的 `edit` 函数修改，确认改动生效、原文件没被别人改过，才替换原文件。
+- 模型与供应商由插件在 `agents[].configuration.providers` 里声明读、改函数和支持的修改，读、改都按 CLI 自己的配置格式，
+  改动同样走上面的暂存副本流程。地址只在不带凭据时交出，密钥、令牌、请求头和查询参数只交出名称。
 
 插件只读写清单里声明的配置文件，拿不到真实路径以外的位置；环境变量和请求头只交出名称，不交出值。
 契约见 Core 仓库的
@@ -29,7 +31,7 @@ Lithe 的 AI 管理界面（用量、请求、会话、资源库）由宿主自�
 
 两个插件都按插件契约 v0 编写，需要 Core 支持 Agent 配置声明（`agents[].configuration`，
 [Lithe-core-rust#223](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/223)）的桌面端；早于它的 Core 会拒绝这份清单。
-桌面端 main 已经固定到包含它的 Core，但还没有发布的桌面端版本包含它。各插件需要的其余 Core 改动写在各自 README 的“兼容性”里。
+桌面端 main 已经固定到包含它的 Core，但还没有发布的桌面端版本包含它。模型与供应商（`configuration.providers`）还需要 [Lithe-core-rust#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248)，它还没合入，两个后端暂时固定它的提交 `60fdeb7c`。各插件需要的其余 Core 改动写在各自 README 的“兼容性”里。
 
 ## 构建和测试
 

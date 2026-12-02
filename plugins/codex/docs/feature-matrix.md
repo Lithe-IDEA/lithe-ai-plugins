@@ -28,6 +28,7 @@
 | `codex-terminal` | 在 Lithe 终端里运行 `codex`、`codex update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
 | `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；当时 Agent Hub（已退役）的宿主端到端测试装上插件 0.3.0 的包，用量、输出速度和额度和会话一致；原生窗口和 Windows 未验收 |
 | `codex-agent-library` | Lithe 的 Agent 资源库读到 Codex 的 MCP 服务器、Hooks 和 Codex 自己装的技能，用户要求时把资源库的 MCP 服务器和 Hook 写进 Codex 的配置 | implemented / pending | implemented / pending | 2026-11-29 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值（插件 0.7.0）；宿主的资源库界面还没合入，没有在 Lithe 里运行过 |
+| `codex-providers` | Lithe 的 AI 管理窗口读到 Codex 的默认模型、当前供应商、内置和自定义供应商、配置档，用户要求时加、改、删自定义供应商（可带密钥，写进 `experimental_bearer_token`，只写不读回，只回答 `keySet`），换默认模型和当前供应商 | implemented / pending | implemented / pending | 2026-12-02 macOS 本地后端测试通过（未发布工作区，换成本地 Core #248 的清单校验跑；固定的 `60fdeb7c` 不认识 `keySet`、`key`，#248 合入后升级）；宿主的模型与供应商界面还没合入，没有在 Lithe 里运行过 |
 
 ## codex-native-session
 
@@ -258,3 +259,55 @@ Core 传 `toolCalls: true` 时（历史分页），工具消息带上实时 `too
    在 Codex 的 `/hooks` 里信任新的 Hook 后它会运行，原来已信任的 Hook 不用重新信任。再关掉它们：文件回到原样（末尾的空组被去掉）。
 4. 在资源库里改指令、给 Codex 链接一个技能：`AGENTS.md` 和 `~/.agents/skills` 跟着变，Codex 新会话里能用。
 5. Lithe 的日志里只有类别代码和次数，没有名称、命令、路径或值。安装目录的文件不变。
+
+## codex-providers
+
+**能力**：清单的 `agents[].configuration.providers` 声明 `codex.providers.read`、`codex.providers.edit` 和支持的修改
+`addProvider`、`updateProvider`、`removeProvider`、`setModel`、`setProvider`。按 Codex 0.173 的源码：
+
+- `codex.providers.read`：`config.toml` 顶层的 `model`（来源 `user`）和 `model_provider`（没写时是内置的 `openai`，来源 `default`）；
+  Codex 内置的 `openai`、`amazon-bedrock`、`gcp`、`amazon-bedrock-runtime`、`ollama`、`lmstudio`（`builtIn`，协议 `responses`）；
+  `[model_providers.<ID>]` 里用户定义的供应商：名称（没写时用 ID）、`base_url`（不带凭据时才给）、`env_key`、`wire_api`，
+  `http_headers` 和 `env_http_headers` 的请求头名、`query_params` 的参数名，`env_http_headers` 引用的变量名进 `environmentNames`；
+  `$CODEX_HOME/<名字>.config.toml` 配置档的模型和供应商（来源 `profile`，带路径，最多 64 个，只显示）；`targets` 指向 `config`；
+- `codex.providers.edit`：在 Core 的暂存副本上加、改、删一个自定义供应商，或换 `model`、`model_provider`，其余内容、注释和格式不变；
+  改供应商只写 `name`、`base_url`、`env_key`、`wire_api`，带 `key` 时写 `experimental_bearer_token`、带 `clearKey` 时删掉它
+  （[openai/codex `350d8a47`](https://github.com/openai/codex/blob/350d8a47/codex-rs/model-provider-info/src/lib.rs#L177-L180)），
+  别的键和原来不能显示的地址都留着；
+- 每个非内置供应商回答 `keySet`（`experimental_bearer_token` 非空）；
+- 请求头、查询参数、环境变量和密钥的值、带凭据的地址都不输出，密钥只写不读回；不打开 `auth.json`，不读进程环境，不运行 `codex`。
+
+**证据**：`plugin.json` 的 `agents[].configuration.providers`；`the_manifest_passes_cores_validation` 交给 Core `60fdeb7c` 的清单校验，
+核对函数名和修改名单与代码一致，并确认不认识的修改会被拒。`backend/src/providers.rs`：`read_reports_models_and_providers_and_no_value`、
+`an_absent_config_reports_the_defaults`、`edits_keep_the_rest_of_config_toml`、`changes_codex_cannot_hold_are_refused`、
+`a_key_is_written_into_config_toml_and_never_read_back`、`every_declared_operation_is_handled`；每个回答先过一遍照抄 Core
+`ProvidersSnapshot::check` 的检查，每次修改后再读一遍，像 Core 那样核对改动显示出来；密钥只用合成的 `test-key-not-real`，
+核对回答和错误都不含它。
+
+**依赖的宿主能力**：Agent 资源库的模型与供应商（`agents` 0 内的补充 `configuration.providers`，
+[Lithe-core-rust#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248)，未合入）和画它的桌面端界面；都还没有发布。
+
+**已知限制**：
+
+- Codex 的供应商没有开关，加、改时带 `enabled` 被拒（`codex.providers.noEnabledState`）；不声明 `setProviderEnabled`。
+- 配置档只能用 `codex --profile <名字>` 选，`config.toml` 里没有“当前配置档”，所以不回答 `profile`，不声明 `setProfile`。
+- 正在用的供应商不能删，要先换一个（`codex.providers.inUse`）。
+- `CODEX_OSS_PORT`、`CODEX_OSS_BASE_URL` 能改 Ollama、LM Studio 的地址，它们是 Codex 进程的环境变量，后端看不到，地址按默认值显示。
+- 不回答 `cliVersion`：后端拿不到 `codex` 的路径，版本由 Lithe 按 `toolDefinitions` 自己识别。
+- Codex 先用 `env_key`：同一个供应商带 `env_key` 又写密钥时拒绝（`codex.providers.keyWithVariable`）；用 `auth`、`aws` 登录的供应商不能写密钥
+  （`codex.providers.keyNotAllowed`）。用户自己已同时写了两者时，不涉及密钥的修改不拒。
+- 密钥明文写在 `config.toml`，插件不改文件权限；Core 改文件前的备份也会含密钥。
+
+**最近验证**：2026-12-02，macOS（Apple Silicon），未发布工作区。`cargo test`、`cargo clippy --all-targets -- -D warnings` 把
+`lithe-plugin-manifest` 换成本地 #248 检出（`--config 'patch."https://github.com/Lithe-IDEA/Lithe-core-rust".lithe-plugin-manifest.path=…'`）后通过；
+#248 合入后升级固定提交再跑 `--locked`。`cargo fmt --check` 通过。还没有装进 Lithe 运行，也没有在 Windows 上运行。
+
+**验证方法**（macOS 和 Windows 各一遍）：
+
+1. 用含模型与供应商界面、包含 #248 的桌面端安装插件包，允许 `agents.configuration`。`config.toml` 里设好 `model`、
+   一个带 `env_key`、`http_headers` 和 `query_params` 的自定义供应商，再放一个 `<名字>.config.toml` 配置档。
+2. AI 管理窗口里的模型、当前供应商、供应商列表和配置档与 `config.toml` 一致；请求头和查询参数只显示名字。
+3. 在 Lithe 里加一个供应商、改它的地址、换成它、换默认模型：`config.toml` 里出现对应的改动，其余内容和注释不变；
+   `codex` 新会话用的是新模型和供应商。删掉正在用的供应商被拒，换回 `openai` 后再删成功。
+4. 给一个没有 `env_key` 的供应商填密钥：`config.toml` 出现 `experimental_bearer_token`，界面只显示“已设置”；清除后这一行消失。
+5. Lithe 的日志里没有地址、变量值、密钥或请求头值。安装目录的文件不变。

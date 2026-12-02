@@ -75,10 +75,10 @@ pub const EVENTS: [&str; 34] = [
 ];
 
 /// The largest `.claude.json` read: it holds every project's history.
-const MAX_STATE: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_STATE: u64 = 64 * 1024 * 1024;
 /// The largest settings file read, and the largest file Core copies for an
 /// edit.
-const MAX_FILE: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_FILE: u64 = 16 * 1024 * 1024;
 const MAX_PLUGIN_FILE: u64 = 4 * 1024 * 1024;
 /// A larger `SKILL.md` is a skill without a description, as Core reads it.
 const MAX_SKILL_FILE: u64 = 64 * 1024;
@@ -95,25 +95,25 @@ const MAX_TEXT_BYTES: usize = 4096;
 const MAX_DESCRIPTION_CHARS: usize = 1024;
 const MAX_TIMEOUT_SECONDS: u64 = 86_400;
 
-fn refusal(code: &'static str, message: &'static str) -> FunctionError {
+pub(crate) fn refusal(code: &'static str, message: &'static str) -> FunctionError {
     PluginError::new(code, message).into()
 }
 
-fn unknown_agent() -> FunctionError {
+pub(crate) fn unknown_agent() -> FunctionError {
     refusal(
         "claude.configuration.unknownAgent",
         "This plugin configures only the claude agent.",
     )
 }
 
-fn invalid_params() -> FunctionError {
+pub(crate) fn invalid_params() -> FunctionError {
     refusal(
         "claude.configuration.invalidParams",
         "The request does not name the files or the change as Core sends them.",
     )
 }
 
-fn unknown_file() -> FunctionError {
+pub(crate) fn unknown_file() -> FunctionError {
     refusal(
         "claude.configuration.unknownFile",
         "The file is not one the plugin declares.",
@@ -127,14 +127,14 @@ fn wrong_file() -> FunctionError {
     )
 }
 
-fn unreadable_file() -> FunctionError {
+pub(crate) fn unreadable_file() -> FunctionError {
     refusal(
         "claude.configuration.unreadableFile",
         "A Claude Code configuration file could not be read.",
     )
 }
 
-fn invalid_file() -> FunctionError {
+pub(crate) fn invalid_file() -> FunctionError {
     refusal(
         "claude.configuration.invalidFile",
         "A Claude Code configuration file is not JSON of Claude Code's shape.",
@@ -155,7 +155,7 @@ fn not_found() -> FunctionError {
     )
 }
 
-fn write_failed() -> FunctionError {
+pub(crate) fn write_failed() -> FunctionError {
     refusal(
         "claude.configuration.writeFailed",
         "The staged copy could not be written.",
@@ -185,7 +185,7 @@ impl Places {
 }
 
 /// Why a bounded read failed.
-enum Failure {
+pub(crate) enum Failure {
     /// Larger than the bound.
     TooLarge,
     /// Not text.
@@ -196,7 +196,7 @@ enum Failure {
 
 /// The text of the file at `path`, following links; `None` when nothing is
 /// there.
-fn read_text(path: &Path, max: u64) -> Result<Option<String>, Failure> {
+pub(crate) fn read_text(path: &Path, max: u64) -> Result<Option<String>, Failure> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -218,7 +218,7 @@ fn read_text(path: &Path, max: u64) -> Result<Option<String>, Failure> {
 }
 
 /// The object a JSON file holds; an empty file is an empty object.
-fn json_object(text: &str) -> Option<Map<String, Value>> {
+pub(crate) fn json_object(text: &str) -> Option<Map<String, Value>> {
     if text.trim().is_empty() {
         return Some(Map::new());
     }
@@ -233,7 +233,7 @@ fn json_object(text: &str) -> Option<Map<String, Value>> {
 
 /// A name: 1–128 characters without leading or trailing spaces or control
 /// characters.
-fn name_ok(name: &str) -> bool {
+pub(crate) fn name_ok(name: &str) -> bool {
     let count = name.chars().count();
     (1..=MAX_NAME_CHARS).contains(&count)
         && name.trim() == name
@@ -288,12 +288,12 @@ fn strings(value: &Value) -> Option<Vec<&str>> {
 // Reading.
 
 /// The declared files Core passes: `path` may be a staged copy.
-struct Given {
-    path: PathBuf,
-    exists: bool,
+pub(crate) struct Given {
+    pub(crate) path: PathBuf,
+    pub(crate) exists: bool,
 }
 
-fn check_agent(params: &Value) -> Result<(), FunctionError> {
+pub(crate) fn check_agent(params: &Value) -> Result<(), FunctionError> {
     if params["agentID"] == AGENT {
         Ok(())
     } else {
@@ -302,7 +302,7 @@ fn check_agent(params: &Value) -> Result<(), FunctionError> {
 }
 
 /// `state` and `settings` of `{files: [{id, path, exists}]}`.
-fn given_files(params: &Value) -> Result<(Option<Given>, Option<Given>), FunctionError> {
+pub(crate) fn given_files(params: &Value) -> Result<(Option<Given>, Option<Given>), FunctionError> {
     let files = params["files"].as_array().ok_or_else(invalid_params)?;
     let (mut state, mut settings) = (None, None);
     for file in files {
@@ -1064,7 +1064,7 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
 
 /// The indent of the file's first indented line; two spaces, as the CLI
 /// writes, when it has none.
-fn indent_of(text: &str) -> String {
+pub(crate) fn indent_of(text: &str) -> String {
     text.lines()
         .skip(1)
         .map(|line| {
@@ -1077,7 +1077,7 @@ fn indent_of(text: &str) -> String {
 }
 
 /// `root` as JSON over lines with its keys in their order.
-fn json_text(
+pub(crate) fn json_text(
     root: Map<String, Value>,
     indent: &str,
     line_break: bool,
