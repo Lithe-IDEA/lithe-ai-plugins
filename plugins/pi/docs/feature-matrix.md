@@ -10,10 +10,14 @@
 | 流式思考 | 支持 | `message_update.thinking_delta` |
 | 工具调用展示 | 支持 | 标题、类型、路径、diff、输出 |
 | 工具结果 | 支持 | 文本输出；失败标记为 `failed` |
-| 权限请求 | 部分 | 扩展的 confirm/select；input/editor 取消 |
+| 权限请求 | 支持 | 扩展的 confirm/select 变成权限请求 |
+| 文本问题 | 支持 | 扩展的 input/editor 变成一个文本问题；回合结束未答则取消 |
+| 回合中补充输入 | 支持 | `steer`；Pi 响应后才确认 |
+| 执行命令 | 支持 | Core 支持 `toolCommands` 时，执行类工具带 `command` |
 | 取消回合 | 支持 | `abort` |
 | 恢复会话 | 支持 | `--session <id>` |
 | 模型选择 | 支持 | `get_available_models` / `set_model` |
+| 模型与供应商 | 支持 | `models.json` 的供应商、`settings.json` 的默认模型与供应商；密钥只写入 |
 | 思考等级 | 支持 | `get_available_thinking_levels` / `set_thinking_level` |
 | 用量 | 支持 | assistant 消息的 usage 汇总 |
 | 费用 | 支持 | Pi 的 `cost.total` 非零时报告 `costUsd` |

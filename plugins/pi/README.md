@@ -28,8 +28,12 @@ RPC 命令或字段；升级 Pi 后如果会话打不开，先看下面的“已
 | 原生会话 | 支持 | Agent 窗口里发提示、看回复、取消当前回合 |
 | 流式文本与思考 | 支持 | 文本和 thinking 增量到达；完成的消息不会重复显示 |
 | 工具调用 | 支持 | 显示工具名、标题、路径、编辑 diff 和输出；Pi 自带工具默认不询问 |
-| 权限确认 | 部分 | Pi 扩展的 `confirm` / `select` 对话框会变成 Lithe 的权限请求；`input` / `editor` 会被取消 |
+| 权限确认 | 支持 | Pi 扩展的 `confirm` / `select` 对话框会变成 Lithe 的权限请求 |
+| 文本问题 | 支持 | Pi 扩展的 `input` / `editor` 对话框会变成一个文本问题；回答后交回 Pi，回合结束时仍未回答的会被取消 |
+| 回合中补充输入 | 支持 | 回合进行中发送的内容交给 Pi 的 `steer`；Pi 接受后才显示为已接受 |
+| 执行命令 | 支持 | Core 支持时，`bash`、`powershell`、`shell` 等执行类工具的命令行随工具调用显示 |
 | 模型与思考等级 | 支持 | 模型列表来自 `get_available_models`，思考等级来自 `get_available_thinking_levels` |
+| 模型与供应商 | 支持 | 读写 `models.json` 里的自定义供应商，以及 `settings.json` 里的默认模型和默认供应商；密钥只写入，不回显 |
 | 恢复会话 | 支持 | 用 Pi 的会话 ID 以 `--session <id>` 重新打开 |
 | 提示附件 | 支持 | 图片按 base64 交给 Pi；其他文件以 `[@名称](file:///…)` 链接写进提示 |
 | 会话记录 | 支持 | 读取 `~/.pi/agent/sessions/**/*.jsonl`：标题、工作目录、消息、用量、搜索 |
@@ -45,8 +49,13 @@ RPC 命令或字段；升级 Pi 后如果会话打不开，先看下面的“已
   模式里直接执行；Lithe 只能在工具执行后显示调用和结果。只有 Pi 扩展主动发起的
   `confirm` / `select` 对话框会变成 Lithe 的权限请求。需要逐条确认时，请在 Pi 里配置
   带权限门的扩展，或使用 Pi 自己的交互模式。
-- **文本输入对话框会被取消。** Lithe 的权限请求只有选项，没有文本框，所以扩展的
-  `input` / `editor` 请求会回 `cancelled: true`，并显示一条提示。
+- **文本问题只有一个文本框。** Pi 的 `input` / `editor` 对话框每次只问一个问题，Lithe 把它
+  显示成一个文本问题；Pi 没有选项式的对话框，所以不会出现选项。
+- **供应商列表只含 `models.json` 里的供应商。** Pi 内置的供应商（如 `anthropic`）不在文件里，
+  不列出，也不能在 Lithe 里设为默认供应商；要用它们，在 Pi 里选。
+- **供应商密钥只写入，不读取。** `auth.json`（Pi 的登录凭据）从不打开。`apiKey` 为
+  `!命令` 的，Lithe 不执行命令，也不显示其结果；`$NAME` 只显示变量名。Pi 没有供应商的启用开关，
+  所以没有启用和停用。
 - **扩展对话框的超时不单独计时。** Pi 可能按请求里的 `timeout` 自己选用默认值；
   此时再回答，Pi 会忽略，Lithe 的授权卡片会留到本回合结束。
 - **只读写用户级 `mcp.json`。** 项目里的 `.pi/mcp.json` 属于项目，Lithe 的资源库不改它。
@@ -77,6 +86,8 @@ RPC 命令或字段；升级 Pi 后如果会话打不开，先看下面的“已
 | 指令 | `$PI_CODING_AGENT_DIR/AGENTS.md`、`~/.pi/agent/AGENTS.md` |
 | 技能 | `$PI_CODING_AGENT_DIR/skills`、`~/.pi/agent/skills` |
 | MCP | `$PI_CODING_AGENT_DIR/mcp.json`、`~/.pi/agent/mcp.json` |
+| 供应商 | `$PI_CODING_AGENT_DIR/models.json`、`~/.pi/agent/models.json` |
+| 默认模型与供应商 | `$PI_CODING_AGENT_DIR/settings.json`、`~/.pi/agent/settings.json` |
 
 `PI_CODING_AGENT_SESSION_DIR` 是 Pi 自己的会话目录覆盖变量；默认目录是
 `$PI_CODING_AGENT_DIR/sessions`，而 `PI_CODING_AGENT_DIR` 默认是 `~/.pi/agent`。
@@ -99,9 +110,11 @@ Lithe 只读取服务器名、命令、参数、URL，以及环境变量和请�
 ## 兼容性
 
 - 插件契约 v0（`schemaVersion 0`、`pluginAPIVersion 0`），需要支持
-  `agents[].configuration` 的 Core（[Lithe-core-rust#223](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/223)）。
-- Pi 1.7.0 的 RPC 协议。插件只使用 `get_state`、`get_available_models`、`set_model`、
-  `get_available_thinking_levels`、`set_thinking_level`、`prompt`、`abort` 和扩展 UI 响应。
+  `agents[].configuration`、`providers` 和运行中交互（steer、问题）的 Core。Rust SDK 固定在
+  Core 的 `cd745c02`，那个版本含交互扩展（[#239](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/239)）
+  和供应商（[#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248)）。
+- Pi 1.7.0 的 RPC 协议。插件使用 `get_state`、`get_available_models`、`set_model`、
+  `get_available_thinking_levels`、`set_thinking_level`、`prompt`、`steer`、`abort` 和扩展 UI 响应。
 - 会话文件格式版本 3；扫描器按 `type` 分派，不依赖字段顺序，也接受字符串形式的用户消息
   （Pi 的 user content 可以是字符串，PiG 是数组）。
 

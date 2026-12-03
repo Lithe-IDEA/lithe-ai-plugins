@@ -10,8 +10,9 @@
 //! says the prompt was accepted, and the answer arrives as events until
 //! `agent_settled`. Tool calls arrive as `tool_execution_start` and
 //! `tool_execution_end`. Extension dialogs arrive as `extension_ui_request`;
-//! the confirm and select dialogs become Lithe permission requests, and a
-//! text input or editor that Lithe cannot show is cancelled.
+//! the confirm and select dialogs become Lithe permission requests, and the
+//! input and editor dialogs become one text question each. A steer is a
+//! `steer` command whose response confirms it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -33,6 +34,10 @@ const MAX_OUTPUT: usize = 64 * 1024;
 const MAX_LOCATIONS: usize = 64;
 /// Permission requests Core keeps open at once.
 const MAX_PENDING: usize = 16;
+/// Questions Core keeps open at once.
+const MAX_QUESTIONS: usize = 8;
+/// Longest command line an execute call carries (contract limit).
+const MAX_COMMAND: usize = 1024 * 1024;
 
 /// The lines to write and the events to report, in order.
 #[derive(Debug, Default, PartialEq)]
@@ -56,6 +61,7 @@ impl Effects {
 struct ToolCall {
     title: String,
     kind: Option<&'static str>,
+    command: Option<String>,
     locations: Vec<Value>,
     diff: Option<Value>,
     output: String,
@@ -95,6 +101,12 @@ pub struct Translator {
     usage: Counts,
     pending: HashMap<String, Pending>,
     noted: HashSet<&'static str>,
+    tool_commands: bool,
+    /// Steers sent to Pi and not yet answered, by the request ID they carry.
+    steers: HashMap<String, (u64, String)>,
+    steer_seq: u64,
+    /// Questions Pi asked and the user has not answered yet.
+    questions: HashSet<String>,
 }
 
 impl Translator {
@@ -119,12 +131,25 @@ impl Translator {
             usage: Counts::default(),
             pending: HashMap::new(),
             noted: HashSet::new(),
+            tool_commands: false,
+            steers: HashMap::new(),
+            steer_seq: 0,
+            questions: HashSet::new(),
         }
+    }
+
+    /// Sends the `command` of an execute call, when Core takes it.
+    pub fn with_tool_commands(mut self, tool_commands: bool) -> Self {
+        self.tool_commands = tool_commands;
+        self
     }
 
     /// The commands that open the session.
     pub fn start(&mut self) -> Effects {
         let mut effects = Effects::default();
+        effects.event(json!({
+            "kind": "interactionCapabilities", "steering": true, "questions": true,
+        }));
         effects.write(json!({ "id": "state", "type": "get_state" }));
         effects.write(json!({ "id": "models", "type": "get_available_models" }));
         effects.write(json!({
@@ -149,11 +174,57 @@ impl Translator {
             "id": "prompt",
             "type": "prompt",
             "message": text,
-            "images": images.iter().map(|(media_type, data)| json!({
-                "type": "image", "data": data, "mimeType": media_type,
-            })).collect::<Vec<_>>(),
+            "images": images_of(images),
         }));
         effects
+    }
+
+    /// The user steered `turn` with `text` and `images` (`(media type,
+    /// base64)`). Pi takes it at once, as a `steer` command, and its response
+    /// confirms it; a turn that is not running cannot take it.
+    pub fn steer(
+        &mut self,
+        turn: u64,
+        input: &str,
+        text: &str,
+        images: &[(String, String)],
+    ) -> Effects {
+        let mut effects = Effects::default();
+        if self.turn != Some(turn) || self.aborted {
+            effects.event(json!({
+                "kind": "inputResolved", "turn": turn, "input": input, "accepted": false,
+            }));
+            return effects;
+        }
+        self.steer_seq = self.steer_seq.saturating_add(1);
+        let id = format!("steer-{}", self.steer_seq);
+        let mut line = json!({ "id": id, "type": "steer", "message": text });
+        if !images.is_empty() {
+            line["images"] = images_of(images);
+        }
+        self.steers.insert(id, (turn, input.to_string()));
+        effects.write(line);
+        effects
+    }
+
+    /// Answers the question `request` with `text`; `None` cancels it.
+    pub fn answer_question(&mut self, turn: u64, request: &str, text: Option<&str>) -> Effects {
+        let mut effects = Effects::default();
+        if self.turn != Some(turn) || !self.questions.contains(request) {
+            return effects;
+        }
+        match text {
+            Some(value) => effects.write(json!({
+                "type": "extension_ui_response", "id": request, "value": value,
+            })),
+            None => effects.write(cancel_dialog(request)),
+        }
+        effects
+    }
+
+    /// Core delivered the answer to `request`; the question is no longer open.
+    pub fn question_delivered(&mut self, request: &str) {
+        self.questions.remove(request);
     }
 
     /// The user cancelled `turn`.
@@ -289,6 +360,13 @@ impl Translator {
     /// A refused event: cancel the dialog it carried, so Pi does not wait.
     pub fn refused(&mut self, event: &Value) -> Effects {
         let mut effects = Effects::default();
+        if event["kind"] == "questionRequested" {
+            if let Some(request) = event["request"].as_str() {
+                if self.questions.remove(request) {
+                    effects.write(cancel_dialog(request));
+                }
+            }
+        }
         if event["kind"] == "permissionRequested" {
             if let Some(permission) = event["permission"].as_str() {
                 if self.pending.remove(permission).is_some() {
@@ -307,6 +385,7 @@ impl Translator {
     pub fn abandon(&mut self) {
         self.turn = None;
         self.pending.clear();
+        self.questions.clear();
         self.streamed.clear();
         self.tools.clear();
     }
@@ -321,6 +400,7 @@ impl Translator {
         self.streamed.clear();
         self.tools.clear();
         self.pending.clear();
+        self.questions.clear();
         self.message_seq = 0;
     }
 
@@ -395,6 +475,25 @@ impl Translator {
                     self.notice(effects, "warning", message, "pi.thinkingRefused");
                     self.report_settings(effects);
                 }
+            }
+            "steer" => {
+                let Some((turn, input)) =
+                    record["id"].as_str().and_then(|id| self.steers.remove(id))
+                else {
+                    return;
+                };
+                let handled =
+                    success && matches!(data["disposition"].as_str(), Some("handled" | "queued"));
+                let mut event = json!({
+                    "kind": "inputResolved", "turn": turn, "input": input, "accepted": handled,
+                });
+                if !handled {
+                    let message = record["error"]
+                        .as_str()
+                        .unwrap_or("Pi did not take the input.");
+                    event["message"] = json!(head(message, MAX_TEXT));
+                }
+                effects.event(event);
             }
             "abort" | "get_session_stats" => {}
             _ => {}
@@ -570,6 +669,7 @@ impl Translator {
         let call = ToolCall {
             title: tool_title(&name, args),
             kind: tool_kind(&name),
+            command: self.command_of(&name, args),
             locations: tool_locations(args, &self.cwd),
             diff: tool_diff(&name, args),
             output: String::new(),
@@ -599,6 +699,7 @@ impl Translator {
             ToolCall {
                 title: tool_title(&name, &record["args"]),
                 kind: tool_kind(&name),
+                command: self.command_of(&name, &record["args"]),
                 locations: tool_locations(&record["args"], &self.cwd),
                 diff: tool_diff(&name, &record["args"]),
                 output: String::new(),
@@ -621,14 +722,7 @@ impl Translator {
         match method {
             "confirm" | "select" => {}
             "input" | "editor" => {
-                effects.write(json!({
-                    "type": "extension_ui_response", "id": id, "cancelled": true,
-                }));
-                self.once(
-                    effects,
-                    "pi.uiInput",
-                    "Pi asked for text input; Lithe answered that it was cancelled.",
-                );
+                self.ask_text(id, record, effects);
                 return;
             }
             // Fire-and-forget presentation methods need no answer.
@@ -686,6 +780,49 @@ impl Translator {
             "title": head(one_line(&title).as_str(), MAX_TITLE),
             "options": options,
         }));
+    }
+
+    /// Shows Pi's input or editor dialog as one text question, when a turn
+    /// runs and Lithe has room; otherwise the dialog is cancelled.
+    fn ask_text(&mut self, id: String, record: &Value, effects: &mut Effects) {
+        let Some(turn) = self.turn else {
+            effects.write(cancel_dialog(&id));
+            return;
+        };
+        if self.questions.len() >= MAX_QUESTIONS {
+            effects.write(cancel_dialog(&id));
+            self.once(
+                effects,
+                "pi.uiTooMany",
+                "Pi asked too many questions at once; Lithe cancelled one.",
+            );
+            return;
+        }
+        let title = one_line(record["title"].as_str().unwrap_or_default());
+        let text = record["placeholder"]
+            .as_str()
+            .or_else(|| record["prefill"].as_str())
+            .unwrap_or_default();
+        self.questions.insert(id.clone());
+        effects.event(json!({
+            "kind": "questionRequested",
+            "turn": turn,
+            "request": id,
+            "questions": [{
+                "id": "answer",
+                "title": head(&title, MAX_TITLE),
+                "text": head(text, MAX_TEXT),
+                "allowText": true,
+            }],
+        }));
+    }
+
+    /// The command an execute call runs, when Core takes commands.
+    fn command_of(&self, name: &str, args: &Value) -> Option<String> {
+        if !self.tool_commands {
+            return None;
+        }
+        tool_command(name, args)
     }
 
     fn delta(&mut self, effects: &mut Effects, role: &str, prefix: &str, index: u64, text: &str) {
@@ -767,6 +904,17 @@ impl Translator {
 
     fn end(&mut self, effects: &mut Effects, reason: &str, message: Option<String>) {
         let Some(turn) = self.turn.take() else { return };
+        for request in std::mem::take(&mut self.questions) {
+            effects.write(cancel_dialog(&request));
+            effects.event(json!({ "kind": "questionClosed", "turn": turn, "request": request }));
+        }
+        for (_, (steer_turn, input)) in self.steers.drain() {
+            effects.event(json!({
+                "kind": "inputResolved", "turn": steer_turn, "input": input,
+                "accepted": false, "code": "cancelled",
+                "message": "The turn ended before Pi took the input.",
+            }));
+        }
         if !self.usage.is_empty() {
             let mut usage = json!({
                 "kind": "usage",
@@ -838,6 +986,9 @@ fn tool_event(turn: u64, id: &str, status: &str, call: &ToolCall) -> Value {
     if let Some(kind) = call.kind {
         event["toolKind"] = json!(kind);
     }
+    if let Some(command) = &call.command {
+        event["command"] = json!(command);
+    }
     if !call.locations.is_empty() {
         event["locations"] = Value::Array(call.locations.clone());
     }
@@ -848,6 +999,34 @@ fn tool_event(turn: u64, id: &str, status: &str, call: &ToolCall) -> Value {
         event["output"] = json!(call.output);
     }
     event
+}
+
+/// The command line of an execute call, at most the contract's limit.
+fn tool_command(name: &str, args: &Value) -> Option<String> {
+    if tool_kind(name) != Some("execute") {
+        return None;
+    }
+    args["command"]
+        .as_str()
+        .filter(|command| !command.trim().is_empty())
+        .map(|command| head(command, MAX_COMMAND).to_string())
+}
+
+/// The answer that cancels a dialog Pi is waiting for.
+fn cancel_dialog(id: &str) -> Value {
+    json!({ "type": "extension_ui_response", "id": id, "cancelled": true })
+}
+
+/// Images in Pi's prompt and steer format.
+fn images_of(images: &[(String, String)]) -> Value {
+    Value::Array(
+        images
+            .iter()
+            .map(|(media_type, data)| {
+                json!({ "type": "image", "data": data, "mimeType": media_type })
+            })
+            .collect(),
+    )
 }
 
 /// A tool call ID Core accepts: 1 to 1 KiB of visible ASCII, or a generated
@@ -1267,5 +1446,196 @@ mod tests {
         let effects = translator.set_setting("temperature", "1");
         assert_eq!(effects.events[0]["kind"], "notice");
         assert!(effects.writes.is_empty());
+    }
+    fn steer_response(id: &str, success: bool, data: Value, error: Option<&str>) -> Value {
+        let mut record = json!({ "id": id, "type": "response", "command": "steer",
+            "success": success, "data": data });
+        if let Some(error) = error {
+            record["error"] = json!(error);
+        }
+        record
+    }
+
+    #[test]
+    fn the_start_announces_steering_and_questions() {
+        let (_, start) = opened();
+        let capabilities = start.events.first().expect("capabilities");
+        assert_eq!(capabilities["kind"], "interactionCapabilities");
+        assert_eq!(capabilities["steering"], true);
+        assert_eq!(capabilities["questions"], true);
+    }
+
+    #[test]
+    fn a_steer_is_confirmed_only_when_pi_takes_it() {
+        let (mut translator, _) = opened();
+        translator.prompt(1, "do it");
+        let steer = translator.steer(1, "in-1", "also this", &[]);
+        assert!(steer.writes[0].contains("\"type\":\"steer\""));
+        assert!(steer.writes[0].contains("\"message\":\"also this\""));
+        assert!(steer.events.is_empty());
+        let id = json!(steer.writes[0]);
+        let line: Value = serde_json::from_str(id.as_str().expect("line")).expect("JSON");
+        let mut effects = Effects::default();
+        translator.response(
+            &steer_response(
+                line["id"].as_str().expect("id"),
+                true,
+                json!({ "disposition": "queued" }),
+                None,
+            ),
+            &mut effects,
+        );
+        assert_eq!(effects.events[0]["kind"], "inputResolved");
+        assert_eq!(effects.events[0]["input"], "in-1");
+        assert_eq!(effects.events[0]["accepted"], true);
+    }
+
+    #[test]
+    fn a_refused_steer_says_so_with_pis_message() {
+        let (mut translator, _) = opened();
+        translator.prompt(1, "do it");
+        let steer = translator.steer(1, "in-2", "more", &[]);
+        let line: Value = serde_json::from_str(&steer.writes[0]).expect("JSON");
+        let mut effects = Effects::default();
+        translator.response(
+            &steer_response(
+                line["id"].as_str().expect("id"),
+                false,
+                json!({}),
+                Some("no turn is running"),
+            ),
+            &mut effects,
+        );
+        assert_eq!(effects.events[0]["accepted"], false);
+        assert_eq!(effects.events[0]["message"], "no turn is running");
+    }
+
+    #[test]
+    fn a_steer_to_a_turn_that_is_not_running_is_refused_at_once() {
+        let (mut translator, _) = opened();
+        let steer = translator.steer(7, "in-3", "late", &[]);
+        assert!(steer.writes.is_empty());
+        assert_eq!(steer.events[0]["kind"], "inputResolved");
+        assert_eq!(steer.events[0]["accepted"], false);
+    }
+
+    #[test]
+    fn an_open_steer_is_resolved_when_the_turn_ends() {
+        let (mut translator, _) = opened();
+        translator.prompt(1, "do it");
+        translator.steer(1, "in-4", "too late", &[]);
+        let mut effects = Effects::default();
+        translator.end(&mut effects, "completed", None);
+        let resolved = effects
+            .events
+            .iter()
+            .find(|event| event["kind"] == "inputResolved")
+            .expect("resolved");
+        assert_eq!(resolved["accepted"], false);
+        assert_eq!(resolved["input"], "in-4");
+    }
+
+    #[test]
+    fn an_input_dialog_becomes_a_question_and_its_text_is_the_answer() {
+        let (mut translator, _) = opened();
+        translator.prompt(1, "ask me");
+        let mut effects = Effects::default();
+        translator.event(
+            &json!({ "type": "extension_ui_request", "id": "q-1", "method": "input",
+                "title": "Branch name?", "placeholder": "main" }),
+            &mut effects,
+        );
+        let asked = effects.events.last().expect("asked");
+        assert_eq!(asked["kind"], "questionRequested");
+        assert_eq!(asked["request"], "q-1");
+        assert_eq!(asked["questions"][0]["title"], "Branch name?");
+        assert_eq!(asked["questions"][0]["text"], "main");
+        assert_eq!(asked["questions"][0]["allowText"], true);
+        let answer = translator.answer_question(1, "q-1", Some("feat/x"));
+        assert_eq!(answer.writes.len(), 1);
+        let line: Value = serde_json::from_str(&answer.writes[0]).expect("JSON");
+        assert_eq!(line["id"], "q-1");
+        assert_eq!(line["value"], "feat/x");
+        translator.question_delivered("q-1");
+        let again = translator.answer_question(1, "q-1", Some("again"));
+        assert!(again.writes.is_empty());
+    }
+
+    #[test]
+    fn an_open_question_is_cancelled_and_closed_when_the_turn_ends() {
+        let (mut translator, _) = opened();
+        translator.prompt(1, "ask me");
+        let mut effects = Effects::default();
+        translator.event(
+            &json!({ "type": "extension_ui_request", "id": "q-2", "method": "editor",
+                "title": "Notes" }),
+            &mut effects,
+        );
+        let mut ended = Effects::default();
+        translator.end(&mut ended, "completed", None);
+        assert!(ended.writes[0].contains("\"cancelled\":true"));
+        let closed = ended
+            .events
+            .iter()
+            .find(|event| event["kind"] == "questionClosed")
+            .expect("closed");
+        assert_eq!(closed["request"], "q-2");
+    }
+
+    #[test]
+    fn a_refused_question_is_cancelled_so_pi_does_not_wait() {
+        let (mut translator, _) = opened();
+        translator.prompt(1, "ask me");
+        let mut effects = Effects::default();
+        translator.event(
+            &json!({ "type": "extension_ui_request", "id": "q-3", "method": "input",
+                "title": "Why?" }),
+            &mut effects,
+        );
+        let asked = effects.events.last().expect("asked").clone();
+        let refused = translator.refused(&asked);
+        assert!(refused.writes[0].contains("\"cancelled\":true"));
+        assert!(translator
+            .answer_question(1, "q-3", Some("late"))
+            .writes
+            .is_empty());
+    }
+
+    #[test]
+    fn a_question_with_no_turn_is_cancelled_at_once() {
+        let (mut translator, _) = opened();
+        let mut effects = Effects::default();
+        translator.event(
+            &json!({ "type": "extension_ui_request", "id": "q-4", "method": "input",
+                "title": "Idle?" }),
+            &mut effects,
+        );
+        assert!(effects.events.is_empty());
+        assert_eq!(effects.writes.len(), 1);
+        assert!(effects.writes[0].contains("\"cancelled\":true"));
+    }
+
+    #[test]
+    fn an_execute_call_carries_its_command_only_when_core_takes_commands() {
+        let mut with = Translator::new("/w").with_tool_commands(true);
+        with.start();
+        with.prompt(1, "run it");
+        let mut effects = Effects::default();
+        with.event(
+            &json!({ "type": "tool_execution_start", "toolCallId": "t-1",
+                "toolName": "bash", "args": { "command": "cargo test" } }),
+            &mut effects,
+        );
+        assert_eq!(effects.events[0]["command"], "cargo test");
+
+        let (mut without, _) = opened();
+        without.prompt(1, "run it");
+        let mut plain = Effects::default();
+        without.event(
+            &json!({ "type": "tool_execution_start", "toolCallId": "t-2",
+                "toolName": "bash", "args": { "command": "cargo test" } }),
+            &mut plain,
+        );
+        assert!(plain.events[0].get("command").is_none());
     }
 }

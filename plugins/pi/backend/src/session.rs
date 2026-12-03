@@ -10,8 +10,8 @@
 use std::collections::HashSet;
 
 use lithe_plugin_sdk::{
-    text_with_links, AgentAttachment, AgentSession, AgentSessionHandle, AgentSessionStart,
-    Diagnostics, FunctionError, PluginError,
+    text_with_links, AgentAttachment, AgentQuestionAnswer, AgentSession, AgentSessionHandle,
+    AgentSessionStart, Diagnostics, FunctionError, PluginError,
 };
 use serde_json::json;
 
@@ -61,7 +61,7 @@ impl PiSession {
         let mut session = Self {
             handle,
             diagnostics,
-            translator: Translator::new(&start.cwd),
+            translator: Translator::new(&start.cwd).with_tool_commands(start.tool_commands),
             noted: HashSet::new(),
         };
         let start = session.translator.start();
@@ -142,14 +142,14 @@ impl PiSession {
         Ok(images)
     }
 
-    /// Tells the user which image could not go, and ends the turn as failed.
+    /// Tells the user which image could not go. The caller decides what the
+    /// refusal ends: a prompt's turn, or nothing when a steer is refused.
     fn refuse_image(&mut self, name: &str, reason: &str) -> FunctionError {
         let text = format!("The image {name} cannot go to Pi: {reason}.");
         let _ = self.handle.report(&[json!({
             "kind": "notice", "level": "error", "text": text,
             "code": "pi.prompt.imageUnreadable",
         })]);
-        self.translator.abandon();
         FunctionError::internal("pi.prompt.imageUnreadable")
     }
 }
@@ -176,13 +176,61 @@ impl AgentSession for PiSession {
         let (images, files): (Vec<_>, Vec<_>) =
             attachments.into_iter().partition(AgentAttachment::is_image);
         let text = text_with_links(&text, &files);
-        let images = self.read_images(&images)?;
+        let images = match self.read_images(&images) {
+            Ok(images) => images,
+            Err(error) => {
+                self.translator.abandon();
+                return Err(error);
+            }
+        };
         let effects = if images.is_empty() {
             self.translator.prompt(turn, &text)
         } else {
             self.translator.prompt_images(turn, &text, &images)
         };
         self.send_prompt(effects)
+    }
+
+    /// A steer goes to the running turn; Pi's answer comes later as
+    /// `inputResolved`.
+    fn steer(
+        &mut self,
+        turn: u64,
+        input: String,
+        text: String,
+        attachments: Vec<AgentAttachment>,
+    ) -> Result<(), FunctionError> {
+        let (images, files): (Vec<_>, Vec<_>) =
+            attachments.into_iter().partition(AgentAttachment::is_image);
+        let text = text_with_links(&text, &files);
+        let images = self.read_images(&images)?;
+        let effects = self.translator.steer(turn, &input, &text, &images);
+        self.apply(effects)
+    }
+
+    /// Answers a question with the user's text; Core's answers carry the text
+    /// of the one question Pi asks. The question is closed once it is sent.
+    fn answer_question(
+        &mut self,
+        turn: u64,
+        request: String,
+        answers: Vec<AgentQuestionAnswer>,
+        cancelled: bool,
+    ) -> Result<(), FunctionError> {
+        let text = (!cancelled).then(|| {
+            answers
+                .iter()
+                .map(|answer| answer.text.as_str())
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        let effects = self
+            .translator
+            .answer_question(turn, &request, text.as_deref());
+        self.apply(effects)?;
+        self.translator.question_delivered(&request);
+        Ok(())
     }
 
     fn cancel(&mut self, turn: u64) -> Result<(), FunctionError> {

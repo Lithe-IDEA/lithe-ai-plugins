@@ -17,6 +17,7 @@ mod configuration;
 mod core_cache;
 mod images;
 mod launch;
+mod providers;
 mod records;
 mod session;
 mod settings;
@@ -62,6 +63,8 @@ fn backend() -> Result<Backend, SdkError> {
         .function(configuration::EDIT, |params, _| {
             configuration::edit(&params)
         })?
+        .function(providers::READ, |params, _| providers::read(&params))?
+        .function(providers::EDIT, |params, _| providers::edit(&params))?
         .on_agent_sessions(move |start, handle| {
             PiSession::start(start, handle, diagnostics.clone())
         });
@@ -122,9 +125,19 @@ mod tests {
             .iter()
             .map(|file| file["id"].as_str().expect("file ID"))
             .collect();
-        assert_eq!(files, ["mcp"]);
+        assert_eq!(files, ["mcp", "models", "settings"]);
         assert_eq!(library["read"], configuration::READ);
         assert_eq!(library["edit"], configuration::EDIT);
+        let providers = &agent["configuration"]["providers"];
+        assert_eq!(providers["read"], providers::READ);
+        assert_eq!(providers["edit"], providers::EDIT);
+        let operations: Vec<&str> = providers["operations"]
+            .as_array()
+            .expect("operations")
+            .iter()
+            .map(|operation| operation.as_str().expect("operation"))
+            .collect();
+        assert_eq!(operations, providers::OPERATIONS);
         let package = concat!(env!("CARGO_MANIFEST_DIR"), "/../io.github.lithe-idea.pi");
         for key in ["path", "darkPath"] {
             let file = agent["icon"][key].as_str().expect("icon file");

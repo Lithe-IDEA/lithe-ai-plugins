@@ -94,10 +94,35 @@
               "${env:PI_CODING_AGENT_DIR}/mcp.json",
               "${userHome}/.pi/agent/mcp.json"
             ]
+          },
+          {
+            "id": "models",
+            "roots": [
+              "${env:PI_CODING_AGENT_DIR}/models.json",
+              "${userHome}/.pi/agent/models.json"
+            ]
+          },
+          {
+            "id": "settings",
+            "roots": [
+              "${env:PI_CODING_AGENT_DIR}/settings.json",
+              "${userHome}/.pi/agent/settings.json"
+            ]
           }
         ],
         "read": "pi.configuration.read",
-        "edit": "pi.configuration.edit"
+        "edit": "pi.configuration.edit",
+        "providers": {
+          "read": "pi.providers.read",
+          "edit": "pi.providers.edit",
+          "operations": [
+            "addProvider",
+            "updateProvider",
+            "removeProvider",
+            "setModel",
+            "setProvider"
+          ]
+        }
       }
     }
   ],

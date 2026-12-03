@@ -18,9 +18,13 @@ use crate::launch::AGENT;
 pub const READ: &str = "pi.configuration.read";
 pub const EDIT: &str = "pi.configuration.edit";
 /// `configuration.files[].id` in plugin.json.
-const MCP: &str = "mcp";
+pub(crate) const MCP: &str = "mcp";
+/// Pi's provider file in the agent directory (`providers.rs`).
+pub(crate) const MODELS: &str = "models";
+/// Pi's settings file, which names the model and provider in use.
+pub(crate) const SETTINGS: &str = "settings";
 /// Lithe refuses a file above this many bytes.
-const MAX_FILE: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_FILE: u64 = 16 * 1024 * 1024;
 /// The most arguments one server takes.
 const MAX_ARGS: usize = 64;
 /// The most names of variables or headers one server takes.
@@ -28,7 +32,7 @@ const MAX_NAMES: usize = 64;
 /// The longest command, argument, URL or variable name.
 const MAX_TEXT: usize = 4096;
 
-fn invalid_params() -> FunctionError {
+pub(crate) fn invalid_params() -> FunctionError {
     PluginError::new(
         "pi.configuration.invalidParams",
         "The request does not name the files or the change as Core sends them.",
@@ -92,7 +96,7 @@ fn not_found() -> FunctionError {
     .into()
 }
 
-fn check_agent(params: &Value) -> Result<(), FunctionError> {
+pub(crate) fn check_agent(params: &Value) -> Result<(), FunctionError> {
     if params["agentID"] == AGENT {
         Ok(())
     } else {
@@ -109,12 +113,12 @@ fn name_ok(name: &str) -> bool {
 }
 
 /// A command or argument: nonempty text with no control characters.
-fn text_ok(text: &str) -> bool {
+pub(crate) fn text_ok(text: &str) -> bool {
     (1..=MAX_TEXT).contains(&text.len()) && !text.chars().any(char::is_control)
 }
 
 /// A streamable HTTP URL.
-fn web_url(url: &str) -> bool {
+pub(crate) fn web_url(url: &str) -> bool {
     (url.starts_with("http://") || url.starts_with("https://"))
         && (8..=MAX_TEXT).contains(&url.len())
         && !url.chars().any(char::is_control)
@@ -152,10 +156,12 @@ fn read_text(path: &Path) -> Result<Option<String>, FunctionError> {
         .map_err(|_| unreadable_file())
 }
 
-/// The declared file Core passes: a staged copy for an edit.
-fn given_file(params: &Value) -> Result<(PathBuf, bool), FunctionError> {
+/// The files Core declared for this read or edit, by ID, each with its path
+/// (a staged copy for an edit) and whether anything is there. An ID this
+/// plugin does not know is refused.
+pub(crate) fn declared(params: &Value) -> Result<Vec<(String, PathBuf, bool)>, FunctionError> {
     let files = params["files"].as_array().ok_or_else(invalid_params)?;
-    let mut found = None;
+    let mut found: Vec<(String, PathBuf, bool)> = Vec::new();
     for file in files {
         let (Some(id), Some(path), Some(exists)) = (
             file["id"].as_str(),
@@ -164,18 +170,32 @@ fn given_file(params: &Value) -> Result<(PathBuf, bool), FunctionError> {
         ) else {
             return Err(invalid_params());
         };
-        if id != MCP {
+        if ![MCP, MODELS, SETTINGS].contains(&id) {
             return Err(unknown_file());
         }
         let path = PathBuf::from(path);
-        if !path.is_absolute() {
+        if !path.is_absolute() || found.iter().any(|(seen, ..)| seen == id) {
             return Err(invalid_params());
         }
-        if found.replace((path, exists)).is_some() {
-            return Err(invalid_params());
-        }
+        found.push((id.to_string(), path, exists));
     }
-    found.ok_or_else(invalid_params)
+    Ok(found)
+}
+
+/// The declared file with `id`, or `None` when Core did not pass it.
+pub(crate) fn declared_file(
+    params: &Value,
+    id: &str,
+) -> Result<Option<(PathBuf, bool)>, FunctionError> {
+    Ok(declared(params)?
+        .into_iter()
+        .find(|(seen, ..)| seen == id)
+        .map(|(_, path, exists)| (path, exists)))
+}
+
+/// The MCP file Core passes for a read.
+fn given_file(params: &Value) -> Result<(PathBuf, bool), FunctionError> {
+    declared_file(params, MCP)?.ok_or_else(invalid_params)
 }
 
 /// Variable or header names, distinct and at most 64.
@@ -585,7 +605,7 @@ fn indent_of(text: &str) -> usize {
         .unwrap_or(2)
 }
 
-fn json_text(root: Value, original: &str) -> String {
+pub(crate) fn json_text(root: Value, original: &str) -> String {
     let mut text = serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string());
     let indent = indent_of(original).clamp(1, 8);
     if indent != 2 {
