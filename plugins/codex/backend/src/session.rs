@@ -57,7 +57,8 @@ impl CodexSession {
         let mut session = Self {
             handle,
             diagnostics,
-            translator: Translator::new(&start.cwd, start.resume.as_deref()),
+            translator: Translator::new(&start.cwd, start.resume.as_deref())
+                .with_tool_commands(start.tool_commands),
             noted: HashSet::new(),
         };
         let initialize = session.translator.initialize();
@@ -145,6 +146,39 @@ impl AgentSession for CodexSession {
         let paths = images.into_iter().map(|image| image.path).collect();
         let effects = self.translator.prompt_images(turn, &text, paths);
         self.send_prompt(effects)
+    }
+
+    fn steer(
+        &mut self,
+        turn: u64,
+        input: String,
+        text: String,
+        attachments: Vec<AgentAttachment>,
+    ) -> Result<(), FunctionError> {
+        let (images, files): (Vec<_>, Vec<_>) =
+            attachments.into_iter().partition(AgentAttachment::is_image);
+        let effects = self.translator.steer(
+            turn,
+            &input,
+            &text_with_links(&text, &files),
+            images.into_iter().map(|i| i.path).collect(),
+        );
+        self.apply(effects)
+    }
+
+    fn answer_question(
+        &mut self,
+        turn: u64,
+        request: String,
+        answers: Vec<lithe_plugin_sdk::AgentQuestionAnswer>,
+        cancelled: bool,
+    ) -> Result<(), FunctionError> {
+        let effects = self
+            .translator
+            .answer_question(turn, &request, &answers, cancelled);
+        self.apply(effects)?;
+        self.translator.question_delivered(&request);
+        Ok(())
     }
 
     fn cancel(&mut self, turn: u64) -> Result<(), FunctionError> {

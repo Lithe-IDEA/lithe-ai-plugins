@@ -119,6 +119,7 @@ enum Call {
     Initialize,
     Thread,
     Turn(u64),
+    Steer(u64, String),
     Interrupt,
     /// A page of `model/list`; the number of pages read before it.
     Models(usize),
@@ -144,6 +145,8 @@ struct Pending {
 /// One native session's translation state.
 pub struct Translator {
     cwd: String,
+    /// Core takes a shell call's command apart from its title.
+    tool_commands: bool,
     resume: Option<String>,
     /// The session's thread, once Codex started or resumed it.
     thread: Option<String>,
@@ -196,6 +199,7 @@ pub struct Translator {
     tools: BTreeMap<String, Option<String>>,
     pending: BTreeMap<String, Pending>,
     permissions: u64,
+    questions: BTreeMap<String, (Value, Value)>,
     windows: BTreeMap<String, Value>,
     plan_type: Option<String>,
     /// The thread's running token total.
@@ -235,6 +239,7 @@ impl Translator {
     pub fn new(cwd: &str, resume: Option<&str>) -> Self {
         Self {
             cwd: cwd.to_string(),
+            tool_commands: false,
             resume: resume.map(str::to_string),
             thread: None,
             broken: None,
@@ -264,6 +269,7 @@ impl Translator {
             tools: BTreeMap::new(),
             pending: BTreeMap::new(),
             permissions: 0,
+            questions: BTreeMap::new(),
             windows: BTreeMap::new(),
             plan_type: None,
             total: None,
@@ -271,6 +277,13 @@ impl Translator {
             context_used: None,
             context_window: None,
         }
+    }
+
+    /// Sends a shell call's `command` apart, as `didStart`'s `toolCommands`
+    /// says Core takes it; older hosts reject the field.
+    pub fn with_tool_commands(mut self, tool_commands: bool) -> Self {
+        self.tool_commands = tool_commands;
+        self
     }
 
     fn request(&mut self, call: Call, method: &str, params: Value) -> Value {
@@ -344,6 +357,91 @@ impl Translator {
         }
         let start = self.request(Call::Turn(turn), "turn/start", params);
         effects.write(start);
+    }
+
+    /// Supplements exactly the CLI turn the user saw, without resetting its state.
+    pub fn steer(&mut self, turn: u64, input_id: &str, text: &str, images: Vec<String>) -> Effects {
+        let mut effects = Effects::default();
+        let (Some(thread), Some(expected)) = (self.thread.clone(), self.codex_turn.clone()) else {
+            effects.event(
+                json!({"kind":"inputResolved", "turn":turn,"input":input_id,"accepted":false}),
+            );
+            return effects;
+        };
+        if self.turn != Some(turn) || self.cancelling {
+            effects.event(
+                json!({"kind":"inputResolved", "turn":turn,"input":input_id,"accepted":false}),
+            );
+            return effects;
+        }
+        let mut input = Vec::new();
+        if !text.is_empty() {
+            input.push(json!({"type":"text","text":text,"text_elements":[]}));
+        }
+        input.extend(
+            images
+                .iter()
+                .map(|path| json!({"type":"localImage","path":path})),
+        );
+        let call = self.request(
+            Call::Steer(turn, input_id.into()),
+            "turn/steer",
+            json!({"threadId":thread,"expectedTurnId":expected,"input":input}),
+        );
+        effects.write(call);
+        effects
+    }
+
+    /// Answers request_user_input using its own question IDs and option labels.
+    pub fn question_delivered(&mut self, request: &str) {
+        self.questions.remove(request);
+    }
+
+    pub fn answer_question(
+        &mut self,
+        turn: u64,
+        request: &str,
+        answers: &[lithe_plugin_sdk::AgentQuestionAnswer],
+        cancelled: bool,
+    ) -> Effects {
+        let mut effects = Effects::default();
+        let Some((id, questions)) = self
+            .questions
+            .get(request)
+            .cloned()
+            .filter(|_| self.turn == Some(turn))
+        else {
+            return effects;
+        };
+        if cancelled {
+            effects.write(reject(&id));
+        } else {
+            let mut values = serde_json::Map::new();
+            for answer in answers {
+                let mut selected = Vec::<String>::new();
+                if let Some(question) = questions
+                    .as_array()
+                    .and_then(|qs| qs.iter().find(|q| q["id"] == answer.question))
+                {
+                    for option in &answer.options {
+                        if let Some(label) = option
+                            .strip_prefix("option-")
+                            .and_then(|i| i.parse::<usize>().ok())
+                            .and_then(|i| question["options"].get(i))
+                            .and_then(|o| string(o, "label"))
+                        {
+                            selected.push(label.into());
+                        }
+                    }
+                }
+                if !answer.text.is_empty() {
+                    selected.push(answer.text.clone());
+                }
+                values.insert(answer.question.clone(), json!({"answers":selected}));
+            }
+            effects.write(answer(&id, json!({"answers":values})));
+        }
+        effects
     }
 
     /// The user picked `value` for setting `option`. It goes with the next
@@ -510,6 +608,12 @@ impl Translator {
     /// it: Codex is told no instead of waiting forever.
     pub fn refused(&mut self, event: &Value) -> Effects {
         let mut effects = Effects::default();
+        if event["kind"] == "questionRequested" {
+            if let Some((id, _)) = string(event, "request").and_then(|id| self.questions.remove(id))
+            {
+                effects.write(reject(&id));
+            }
+        }
         if event["kind"] == "permissionRequested" {
             if let Some(pending) =
                 string(event, "permission").and_then(|id| self.pending.remove(id))
@@ -546,6 +650,7 @@ impl Translator {
         self.streamed.clear();
         self.tools.clear();
         self.pending.clear();
+        self.questions.clear();
         self.base = None;
         self.context_used = None;
     }
@@ -631,6 +736,13 @@ impl Translator {
                     self.fail(turn, error, effects);
                 }
             }
+            (Call::Steer(turn, input), result) => {
+                let mut event = json!({"kind":"inputResolved","turn":turn,"input":input,"accepted":result.is_some()});
+                if let Some(error) = error {
+                    event["message"] = head(error, MAX_TEXT).into();
+                }
+                effects.event(event);
+            }
             (Call::Interrupt, _) => {}
             (Call::Models(pages), Some(result)) => self.listed(pages, result, effects),
             // Without the models there is no model to pick; the session runs
@@ -665,6 +777,7 @@ impl Translator {
             .map(str::to_string);
         self.version = string(thread, "cliVersion").map(str::to_string);
         self.access.report(result);
+        effects.event(json!({"kind":"interactionCapabilities","steering":true,"questions":true}));
         self.report_session(effects);
         self.report_settings(effects);
         if let Some((turn, text, images)) = self.queued.take() {
@@ -795,6 +908,19 @@ impl Translator {
             "serverRequest/resolved" => {
                 let id = &params["requestId"];
                 self.pending.retain(|_, pending| &pending.request_id != id);
+                let withdrawn: Vec<_> = self
+                    .questions
+                    .iter()
+                    .filter(|(_, (request, _))| request == id)
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                for request in withdrawn {
+                    self.questions.remove(&request);
+                    if let Some(turn) = self.turn {
+                        effects
+                            .event(json!({"kind":"questionClosed","turn":turn,"request":request}));
+                    }
+                }
             }
             "model/rerouted" => {
                 if self.ours(params) {
@@ -848,7 +974,10 @@ impl Translator {
                 }
             }
             Some(kind) => {
-                if let Some(event) = tool_call(turn, id, kind, item, completed) {
+                if let Some(mut event) = tool_call(turn, id, kind, item, completed) {
+                    if !self.tool_commands {
+                        event.as_object_mut().expect("an object").remove("command");
+                    }
                     self.tools
                         .insert(id.to_string(), string(&event, "title").map(str::to_string));
                     effects.event(event);
@@ -1019,16 +1148,7 @@ impl Translator {
                     );
                 }
             }
-            "item/tool/requestUserInput" => {
-                effects.write(reject(id));
-                if self.turn.is_some() {
-                    effects.notice(
-                        "warning",
-                        "Codex asked a question that Lithe cannot show yet; the question was declined.",
-                        "codex.userInputDeclined",
-                    );
-                }
-            }
+            "item/tool/requestUserInput" => self.ask_questions(id, params, effects),
             // Approvals of the older protocol, which a v2 thread does not send.
             "applyPatchApproval" | "execCommandApproval" => {
                 effects.write(answer(id, json!({ "decision": "denied" })));
@@ -1037,6 +1157,42 @@ impl Translator {
             // handles the account's credentials.
             _ => effects.write(reject(id)),
         }
+    }
+
+    fn ask_questions(&mut self, id: &Value, params: &Value, effects: &mut Effects) {
+        let Some(turn) = self.current(params, string(params, "turnId")) else {
+            effects.write(reject(id));
+            return;
+        };
+        let Some(questions) = params["questions"]
+            .as_array()
+            .filter(|qs| !qs.is_empty() && qs.len() <= 8)
+        else {
+            effects.write(reject(id));
+            return;
+        };
+        if self.questions.len() >= 8 || questions.iter().any(|q| q["isSecret"] == true) {
+            effects.write(reject(id));
+            return;
+        }
+        let mut shown = Vec::new();
+        for q in questions {
+            let (Some(id), Some(title), Some(text)) =
+                (string(q, "id"), string(q, "header"), string(q, "question"))
+            else {
+                effects.write(reject(id));
+                return;
+            };
+            let options: Vec<_> = q["options"].as_array().into_iter().flatten().enumerate().map(|(i,o)| json!({"id":format!("option-{i}"),"label":o["label"],"description":string(o,"description").unwrap_or_default()})).collect();
+            shown.push(json!({"id":id,"title":title,"text":text,"allowText":options.is_empty() || q["isOther"] == true,"options":options}));
+        }
+        self.permissions += 1;
+        let request = format!("q{}", self.permissions);
+        self.questions
+            .insert(request.clone(), (id.clone(), params["questions"].clone()));
+        effects.event(
+            json!({"kind":"questionRequested","turn":turn,"request":request,"questions":shown}),
+        );
     }
 
     /// The title of the tool call an approval is about, if it was shown.
@@ -1081,7 +1237,16 @@ impl Translator {
 }
 
 /// A tool item as a tool call event; `None` for items that are not tools.
-fn tool_call(turn: u64, id: &str, kind: &str, item: &Value, completed: bool) -> Option<Value> {
+/// A shell call that runs carries its whole command line as `command`, which
+/// the caller drops unless Core takes it; Codex gives no description, so the
+/// title stays the command on one line.
+pub(crate) fn tool_call(
+    turn: u64,
+    id: &str,
+    kind: &str,
+    item: &Value,
+    completed: bool,
+) -> Option<Value> {
     let (tool_kind, title) = match kind {
         "commandExecution" => (
             command_kind(&item["commandActions"]),
@@ -1127,6 +1292,9 @@ fn tool_call(turn: u64, id: &str, kind: &str, item: &Value, completed: bool) -> 
     if let Some(title) = title {
         event["title"] = title.into();
     }
+    if let Some(command) = shell_command(kind, tool_kind, item) {
+        event["command"] = command.into();
+    }
     let locations = locations(kind, item);
     if !locations.is_empty() {
         event["locations"] = locations.into();
@@ -1149,6 +1317,14 @@ fn tool_call(turn: u64, id: &str, kind: &str, item: &Value, completed: bool) -> 
         }
     }
     Some(event)
+}
+
+/// The command line of a command item that runs, within the event's bounds.
+fn shell_command<'a>(kind: &str, tool_kind: &str, item: &'a Value) -> Option<&'a str> {
+    (kind == "commandExecution" && tool_kind == "execute")
+        .then(|| string(item, "command"))
+        .flatten()
+        .filter(|command| !command.trim().is_empty() && command.len() <= MAX_TEXT)
 }
 
 /// A command Codex parsed as only reads is a read; as only searches and
@@ -1383,6 +1559,70 @@ mod tests {
     }
 
     #[test]
+    fn steering_targets_the_active_cli_turn_and_keeps_its_acknowledgement() {
+        let mut translator = running();
+        let effects = translator.steer(
+            1,
+            "input-1",
+            "also check refunds",
+            vec!["/w/image.png".into()],
+        );
+        let request = &written(&effects)[0];
+        assert_eq!(request["method"], "turn/steer");
+        assert_eq!(request["params"]["expectedTurnId"], "t1");
+        assert_eq!(request["params"]["threadId"], THREAD);
+        assert_eq!(
+            request["params"]["input"][1],
+            json!({"type":"localImage","path":"/w/image.png"})
+        );
+        let refused = translator.output(&lines(&[
+            json!({"id":request["id"],"error":{"code":-32602,"message":"turn changed"}}),
+        ]));
+        assert_eq!(refused.events[0]["kind"], "inputResolved");
+        assert_eq!(refused.events[0]["input"], "input-1");
+        assert_eq!(refused.events[0]["accepted"], false);
+        assert!(translator
+            .steer(2, "input-2", "stale", vec![])
+            .writes
+            .is_empty());
+    }
+
+    #[test]
+    fn structured_answers_use_original_labels_and_remain_retryable_until_delivered() {
+        let mut translator = running();
+        let asked = translator.output(&lines(&[json!({"id":99,"method":"item/tool/requestUserInput","params":{
+            "threadId":THREAD,"turnId":"t1","itemId":"tool-1","questions":[
+                {"id":"scope","header":"Scope","question":"Which files?","isOther":true,"options":[{"label":"Workspace"}]}
+            ]}})]));
+        assert_eq!(asked.events[0]["kind"], "questionRequested");
+        assert_eq!(
+            asked.events[0]["questions"][0]["options"][0]["description"],
+            ""
+        );
+        let request = asked.events[0]["request"].as_str().unwrap();
+        let answers = [lithe_plugin_sdk::AgentQuestionAnswer {
+            question: "scope".into(),
+            options: vec!["option-0".into()],
+            text: "include tests".into(),
+        }];
+        let effects = translator.answer_question(1, request, &answers, false);
+        assert_eq!(written(&effects)[0]["id"], 99);
+        assert_eq!(
+            written(&effects)[0]["result"]["answers"]["scope"]["answers"],
+            json!(["Workspace", "include tests"])
+        );
+        assert_eq!(
+            written(&translator.answer_question(1, request, &answers, false)),
+            written(&effects)
+        );
+        translator.question_delivered(request);
+        assert!(translator
+            .answer_question(1, request, &answers, false)
+            .writes
+            .is_empty());
+    }
+
+    #[test]
     fn the_handshake_opens_a_thread_and_a_waiting_prompt_follows() {
         let mut translator = Translator::new("/w", None);
         let init: Value = serde_json::from_str(&translator.initialize()).expect("JSON");
@@ -1405,6 +1645,7 @@ mod tests {
         assert_eq!(
             ready.events,
             vec![
+                json!({"kind":"interactionCapabilities","steering":true,"questions":true}),
                 json!({ "kind": "session", "agentSessionID": THREAD, "model": "gpt-5.5",
                 "effort": "high", "agentVersion": "0.172.0" })
             ]
@@ -1544,6 +1785,30 @@ mod tests {
                 "text": "Done.", "delta": false })
             ]
         );
+    }
+
+    #[test]
+    fn a_running_command_carries_its_command_line_only_when_core_takes_it() {
+        let run = json!({ "type": "commandExecution", "id": "call_1", "command": "make\n  test",
+            "cwd": "/w", "status": "inProgress", "commandActions": [{ "type": "unknown" }] });
+        let read = json!({ "type": "commandExecution", "id": "call_2", "command": "cat a.rs",
+            "cwd": "/w", "status": "inProgress", "commandActions": [{ "type": "read" }] });
+        let mut translator = running().with_tool_commands(true);
+        let events = translator
+            .output(&lines(&[
+                item("item/started", "t1", run.clone()),
+                item("item/started", "t1", read.clone()),
+            ]))
+            .events;
+        assert_eq!(events[0]["toolKind"], "execute");
+        assert_eq!(events[0]["title"], "make   test");
+        assert_eq!(events[0]["command"], "make\n  test");
+        assert_eq!(events[1]["toolKind"], "read");
+        assert!(events[1].get("command").is_none());
+        let events = running()
+            .output(&lines(&[item("item/started", "t1", run)]))
+            .events;
+        assert!(events[0].get("command").is_none());
     }
 
     #[test]
@@ -1702,7 +1967,7 @@ mod tests {
         assert_eq!(other_writes[0]["error"]["code"], METHOD_NOT_FOUND);
         assert_eq!(other_writes[1]["error"]["code"], METHOD_NOT_FOUND);
         assert_eq!(other_writes[2]["result"], json!({ "action": "decline" }));
-        assert_eq!(other.events.len(), 2);
+        assert_eq!(other.events.len(), 1);
 
         // Outside a turn Codex is told no at once.
         let mut idle = Translator::new("/w", None);

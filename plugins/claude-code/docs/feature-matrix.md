@@ -22,11 +22,13 @@
 
 | ID | 能力 | macOS | Windows | 最近验证 |
 | --- | --- | --- | --- | --- |
+| `claude-turn-interaction` | Core 下一轮队列、停止暂停和 AskUserQuestion 结构化问答；不支持立即补充 | implemented / pending | implemented / pending | 2026-11-30 本地 Core / SDK 工作区：协议翻译定向 13 项通过，含问题选项原始标签、toolUseID 与取消；SDK 已固定到 Core a38b3fc（#239）；Lithe 原生流程尚未验收 |
 | `claude-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答、工具调用、计划、权限、用量、额度、取消、继续、切换模型、推理强度和模式，提示带文件、文件夹和图片 | implemented / pending | implemented / pending | 2026-11-29 提示带附件的后端测试通过：图片块按 Messages API 的 base64 格式写，超出限制的图片缩小后再发，文件和文件夹以链接写进正文；还没有用真实 CLI 发过附件（插件 0.5.0）；2026-11-28 macOS 本地后端测试通过，并用 Claude Code 2.1.332 核对了命令行、权限往返和额度格式（插件 0.1.0），以及模型、推理强度和模式的控制请求（插件 0.3.0），`set_permission_mode` 接受 `auto` 和 `dontAsk`（插件 0.4.0）；还没有在 Lithe 里运行过 |
 | `claude-cli-install` | 找不到 `claude` 时从插件管理用 npm 安装，装好的 `claude` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
 | `claude-terminal` | 在 Lithe 终端里运行 `claude`、`claude update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
 | `claude-session-records` | 会话文件交给 Lithe 统计用量、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 756 个真实会话文件经 Core 会话缓存读取，0 个失败（插件 0.1.0）；当时 Agent Hub（已退役）的宿主端到端测试装上插件 0.2.0 的包，用量页的数字和会话一致；原生窗口和 Windows 未验收 |
 | `claude-agent-library` | Lithe 的 Agent 资源库读到 Claude Code 的 MCP 服务器、Hooks 和 Claude Code 插件带来的技能，用户要求时把资源库的 MCP 服务器和 Hook 写进 Claude Code 的配置 | implemented / pending | implemented / pending | 2026-11-29 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值、原样改写逐字节不变（插件 0.6.0）；宿主的资源库界面还没合入，没有在 Lithe 里运行过 |
+| `claude-providers` | Lithe 的 AI 管理窗口读到 Claude Code 的模型、当前供应商、内置供应商和 `ANTHROPIC_BASE_URL` 自定义接口、登录账号，用户要求时换模型；Lithe 记保存的供应商列表，切换时写 `env` 的地址、密钥和模型，密钥存进本插件的系统凭据、只写不读回 | implemented / pending | implemented / pending | 2026-12-02 macOS 本地后端测试通过（未发布工作区，换成本地 Core #248 的清单校验跑；固定的 `60fdeb7c` 不认识 `listKeptBy`，#248 合入后升级）；宿主的模型与供应商界面还没合入，没有在 Lithe 里运行过 |
 
 ## claude-native-session
 
@@ -34,7 +36,7 @@
 
 - 回答和思考按 `--include-partial-messages` 的流式事件显示，随后整条消息不重复显示；
 - 工具调用带标题、类别（读、改、执行、搜索、取网页、思考）、文件位置、`Edit`/`Write`/`MultiEdit` 的改动和输出末尾 64 KiB；`TodoWrite` 显示为计划；
-- `can_use_tool` 请求变成 Lithe 的权限请求，选项是允许、拒绝，CLI 给出建议时还有“总是允许”；
+- `can_use_tool` 请求变成 Lithe 的权限请求，选项是允许、拒绝，CLI 给出建议时还有“总是允许”；其中 `AskUserQuestion` 转成结构化问题，支持选项、多选、补充文字与取消，回答保留原始问题、选项标签和 `toolUseID`；
 - 每轮结束上报 Token 用量和结束原因（完成、取消、出错、达到轮数或预算上限）；`rate_limit_event` 上报额度窗口；
 - 取消发送 `interrupt`；继续以前的会话加 `--resume <会话 ID>`；子代理的消息不显示；
 - `initialize` 的回答列出模型和推理强度、`get_settings` 读当前生效的值，上报为会话设置（`configOptions` 的 `model`、`thoughtLevel`、`mode`）；
@@ -77,6 +79,26 @@
    在模型菜单里换一个模型、拖动推理强度、切到计划模式：下一条提示词用新的设置（计划模式下只给计划、不改文件），CLI 的 `/status` 能看到同样的模型。
 5. 关闭窗口再从历史里继续这个会话：对话接得上。
 6. 中英文、浅色和深色外观下都看一遍；Lithe 的日志里只有类别代码，没有对话内容。安装目录的文件不变。
+
+## claude-turn-interaction
+
+**能力**：会话声明 `steering: false`、`questions: true`。现有公开 stream-json 接口没有本次可使用的当前轮次补充能力，因此宿主不提供立即补充；用户可以使用 Core 的下一轮队列。停止仍发送 `interrupt`，Core 等待真实结束并暂停剩余队列。
+
+`AskUserQuestion` 的题目和选项转成不透明 ID，回答映射成以原始问题为键的 `updatedInput.answers`；多选保留原始标签并按 CLI 格式连接，附带 `toolUseID`，取消返回 deny。写入成功才移除待回答请求，失败可以重试。
+
+**证据**：`backend/src/session.rs` 接收 SDK 的问答；`backend/src/translate.rs` 的
+`structured_questions_return_labels_in_updated_input_and_can_be_cancelled` 覆盖题目、多选、文字、原始标签、`toolUseID` 和取消。
+
+**依赖与最近验证**：2026-11-30，macOS，当前未发布工作区。本地 Core / SDK 的协议翻译定向测试 13 项通过；2026-12-01 使用固定的远端 SDK 再次运行同一范围，13 项通过。依赖 API-45 的 `agents` 0 内交互扩展；SDK 与测试依赖已固定到 [`a38b3fc3867a85cb9aa27fb53bcd0541708db497`](https://github.com/Lithe-IDEA/Lithe-core-rust/commit/a38b3fc3867a85cb9aa27fb53bcd0541708db497)（[Core PR #239](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/239)，尚未合入）。需要配套的宿主交互改动与该 Core 修订；现有稳定宿主不能交付此扩展，本次不发布插件。没有在 Lithe 原生窗口或 Windows 上验收，状态保持 `pending`。
+
+**日志接线**：回答写入成功由 SDK 报告交付，处理失败由 SDK 记录一次，Core 保留问题；主动取消不记错误。高频输出继续不记录成功，日志不带问题、答案或 CLI 消息正文。
+
+**验证方法**（macOS 和 Windows 各一遍）：
+
+1. 运行任务时只显示下一轮排队；排入两项，正常完成后按顺序执行，停止后保留暂停，删除或显式继续生效。
+2. 触发 `AskUserQuestion`，分别回答单选、多选、补充文字并取消一批问题；CLI 收到原始题目与标签，成功后表单消失。
+3. 制造回答写入失败，原表单与答案保留且可以重试；轮次结束后旧答案不能作用于下一轮。
+4. 检查中英文与明暗主题、插件日志的唯一终态和隐私边界，完整流程前后插件安装目录的哈希一致。
 
 ## claude-terminal
 
@@ -140,10 +162,16 @@ nvm 或任意 npm 前缀下装的 `claude` 都能认出安装位置；原生安�
 
 `claude.sessions.read` 按 Core 记下的位置读回标题或消息，给历史列表和继续对话用。
 
+历史里的 `tool_result` 作为工具输出展示，支持字符串和文本块，不当作用户提问或标题，也不读取图片数据。
+
+Core 传 `toolCalls: true` 时（历史分页），`tool_use` 和 `tool_result` 带上实时 `toolCall` 的字段：调用与结果共用 `toolCallID`，类别、标题、文件位置和失败状态由实时翻译的同一份代码（`tool_use_details`、`tool_result_details`）算出，`TodoWrite` 不作为工具出现，所以历史轮次和当时实时看到的一样。没传时保持原来的结果形状。
+
+2026-11-30，macOS，本地未发布源码的 `records::tests` 9 项通过，覆盖工具结果、标题与提示词的区分。双向历史分页和显示旧消息后继续原会话需要配套的 Core 与桌面端改动；尚未固定包含这些改动的发布版本，原生窗口和 Windows 验收保持 `pending`。单条历史文本仍受 256 KiB 上限限制。
+
 **证据**：
 
 - `plugin.json` 的 `sessionSources`，权限 `agents.sessions.read`。
-- `backend/src/records.rs`：`scans_sessions_calls_and_spans`、`a_subagent_file_adds_calls_to_its_session_as_a_thread`、`reads_titles_and_messages`、
+- `backend/src/records.rs`：`scans_sessions_calls_and_spans`、`a_subagent_file_adds_calls_to_its_session_as_a_thread`、`reads_titles_and_messages`、`tool_calls_carry_the_live_details_when_asked`、
   `the_users_name_outranks_the_generated_title_across_chunks`、`the_working_directory_is_the_files_project`、
   `the_state_stays_within_cores_limit`、`refuses_other_sources_and_skips_bad_lines`；`backend/src/usage.rs` 的缓存写入拆分。
 - `backend/src/core_cache.rs`：`cores_cache_accepts_every_record` 经 Core 自己的会话缓存（`lithe-agent-sessions`）同步示例文件，
@@ -160,6 +188,7 @@ nvm 或任意 npm 前缀下装的 `claude` 都能认出安装位置；原生安�
 
 1. 打开“读取会话文件”，等 Lithe 读完。
 2. Agent 工具窗口的历史列出最近的 Claude Code 会话，标题和 CLI 里 `/resume` 看到的一致；搜索一句说过的话能找到对应会话。
+   打开长会话双向滚动，工具输出与问答按记录顺序显示；从历史恢复后先显示旧消息，再沿原会话继续提问，重复恢复不新开会话。
 3. Lithe 的 AI 管理窗口里，用量页按日、按模型的调用次数和 Token 与 Claude Code 的统计对得上；有子代理的会话，子代理的调用也算在内。
 4. 关掉“读取会话文件”后，历史和用量里不再有 Claude Code 的记录。
 
@@ -217,3 +246,66 @@ nvm 或任意 npm 前缀下装的 `claude` 都能认出安装位置；原生安�
    `/hooks` 能看到，新会话里 Hook 会运行。再关掉它们：文件回到原样（空的组和事件被去掉）。
 4. 在资源库里改指令、给 Claude Code 链接一个技能：`CLAUDE.md` 和 `skills` 跟着变，Claude Code 新会话里能用。
 5. Lithe 的日志里只有类别代码和次数，没有名称、命令、路径或值。安装目录的文件不变。
+
+## claude-providers
+
+**能力**：清单的 `agents[].configuration.providers` 声明 `claude.providers.read`、`claude.providers.edit` 和支持的修改
+`addProvider`、`updateProvider`、`removeProvider`、`setProvider`、`setModel`，以及 `listKeptBy: "lithe"`（用户保存的自定义供应商列表由 Core 记），
+并声明 `credentials.store` 权限存供应商密钥。按 Claude Code 2.1.333 本机安装的程序和[官方环境变量文档](https://code.claude.com/docs/en/env-vars)：
+
+- `claude.providers.read`：
+  - 模型：`settings.json` 的 `env` 块里有 `ANTHROPIC_MODEL` 时用它（来源 `environment`，它盖过 `model`），否则用顶层 `model`（来源 `user`），都没有时不回答；
+  - 当前供应商：`env` 块里按 `CLAUDE_CODE_USE_BEDROCK`、`_FOUNDRY`、`_ANTHROPIC_AWS`、`_ANTHROPIC_GOOGLE_CLOUD`、`_MANTLE`、`_VERTEX`
+    的顺序第一个取值为 `1`、`true`、`yes`、`on` 的变量（来源 `environment`）；都没有时，有 `ANTHROPIC_BASE_URL` 就是自定义接口，否则是 Anthropic 自己的接口（`firstParty`，来源 `default`）；
+  - 供应商：7 个内置供应商用 Claude Code 自己的 ID 和显示名，块里有它的接口地址变量（如 `ANTHROPIC_BEDROCK_BASE_URL`）时带上地址；
+    `ANTHROPIC_BASE_URL` 是 ID 为 `custom`、名称为 `ANTHROPIC_BASE_URL` 的自定义接口，带地址、`keySet`（`ANTHROPIC_AUTH_TOKEN` 或 `ANTHROPIC_API_KEY` 非空）、
+    在用时的模型和 `ANTHROPIC_CUSTOM_HEADERS` 里的请求头名；地址和 Lithe 保存的供应商相同时，Core 显示成那个保存的供应商；
+  - 账号：用 Anthropic 自己的接口、`env` 块没配密钥变量也没有 `apiKeyHelper` 时，给出 `.claude.json` 的 `oauthAccount.emailAddress`；
+  - `env` 块里没作为地址回答的变量只给名字，进 `environmentNames`；没有配置档；`targets` 的供应商、当前供应商和模型指向 `settings`，`settings.json` 解析不了时不给；
+- `claude.providers.edit`（在 Core 的暂存副本上改，其余内容、键的顺序和缩进不变；密钥经宿主凭据服务存在本插件命名空间，键名 `provider:<供应商 ID>`）：
+  - `addProvider` 有密钥时存凭据，`removeProvider` 删凭据，都不改文件；`updateProvider` 不在用时只改凭据；
+  - `setProvider` 到保存的供应商：写 `env.ANTHROPIC_BASE_URL`，存了密钥时写 `env.ANTHROPIC_AUTH_TOKEN`，删掉 `env.ANTHROPIC_API_KEY`，没存密钥时两个密钥变量都删；
+    带模型时写进 `env.ANTHROPIC_MODEL`（块里有它时）或 `model`；`env` 块打开了 `CLAUDE_CODE_USE_*` 时拒绝（`claude.providers.cloudProviderOn`）；
+  - `updateProvider` 在用时同样写地址、密钥和模型，先改凭据再写文件，写文件失败时把凭据改回原样；
+  - `setProvider` 到 `firstParty` 只删 `env.ANTHROPIC_BASE_URL` 和 `env.ANTHROPIC_AUTH_TOKEN`；其他内置供应商拒绝；`setModel` 换顶层 `model`；
+- 令牌、密钥、请求头的值和带凭据的地址都不输出，密钥只写不读回：不进回答、错误和日志；不打开 `.credentials.json`，不读钥匙串里 Claude Code 的条目和进程环境，不运行 `claude`。
+
+**证据**：`plugin.json` 的 `agents[].configuration.providers`；`the_manifest_passes_cores_validation` 交给 Core `60fdeb7c` 的清单校验，
+核对函数名和修改名单与代码一致，并确认不认识的修改会被拒。`backend/src/providers.rs`：`a_custom_endpoint_reports_its_address_and_only_names`、
+`a_credentialed_address_is_not_reported`、`a_cloud_switch_picks_the_provider_in_the_clis_order`、
+`the_signed_in_account_and_the_model_of_settings`、`saved_providers_keep_their_keys_in_the_plugins_credentials`、
+`the_model_goes_where_the_cli_reads_it`、`a_failed_credential_store_changes_nothing`、`a_failed_write_puts_the_key_back`、
+`changes_claude_code_cannot_hold_are_refused`、`an_unparsable_settings_file_is_shown_but_not_changed`、`every_declared_operation_is_handled`；
+每个回答先过一遍照抄 Core `ProvidersSnapshot::check` 的检查，每次修改后再读一遍，像 Core `ProviderChange::shows_in`（Lithe 记列表时）那样核对改动显示出来；
+凭据用内存里的假实现，密钥只用合成的 `test-key-not-real`，每个回答和错误都核对不含它。
+
+**依赖的宿主能力**：Agent 资源库的模型与供应商（`agents` 0 内的补充 `configuration.providers`，
+[Lithe-core-rust#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248)，未合入）和画它的桌面端界面；都还没有发布。
+
+**已知限制**：
+
+- 只读用户 `settings.json`，不读项目设置、管理员下发的设置和进程环境，所以在 shell 里 `export` 的 `ANTHROPIC_*`、`CLAUDE_CODE_USE_*` 看不到；
+  Claude Code 还按宿主策略选“Cloud gateway”，后端也看不到。
+- 保存的供应商按地址认：`env.ANTHROPIC_BASE_URL` 和某个保存的供应商地址相同才算在用它。不声明 `setProviderEnabled`；切到 Anthropic 以外的内置供应商要打开 `CLAUDE_CODE_USE_*`，插件不做。
+- 换到保存的供应商会删掉用户原来的 `env.ANTHROPIC_API_KEY`（原值在 Core 改文件前的备份里），免得它发到新地址。
+- 插件改完凭据后，若 Core 后面的核对或替换失败（`editNotApplied`、`fileChanged`、备份失败），凭据可能已经变了而文件没变；Core 会把保存的列表改回去。
+- 保存的供应商的模型写进用户 `settings.json`；管理员设置或命令行 `--model` 会盖过它。Claude Code 只有一种协议，`protocol` 不写进配置。
+- `ANTHROPIC_FOUNDRY_RESOURCE` 推出来的 Foundry 地址不显示。
+- 不回答 `cliVersion`：后端拿不到 `claude` 的路径，版本由 Lithe 按 `toolDefinitions` 自己识别。
+
+**最近验证**：2026-12-02，macOS（Apple Silicon），未发布工作区。`cargo test`、`cargo clippy --all-targets -- -D warnings` 把
+`lithe-plugin-manifest` 换成本地 #248 检出（`--config 'patch."https://github.com/Lithe-IDEA/Lithe-core-rust".lithe-plugin-manifest.path=…'`）后通过：
+固定的 `60fdeb7c` 还不认识 `listKeptBy`，#248 合入后升级固定提交再跑 `--locked`。`cargo fmt --check` 通过。还没有装进 Lithe 运行，也没有在 Windows 上运行。
+
+**验证方法**（macOS 和 Windows 各一遍）：
+
+1. 用含模型与供应商界面、包含 #248 的桌面端安装插件包，允许 `agents.configuration` 和 `credentials.store`。
+2. 用 Anthropic 账号登录、`settings.json` 只有 `model` 时：窗口里是 Anthropic、这个模型和登录邮箱；在 Lithe 里换模型，`settings.json` 的 `model` 跟着变，
+   其余内容和缩进不变，`claude` 新会话用新模型。
+3. `env` 块里设 `ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN` 和 `ANTHROPIC_CUSTOM_HEADERS`：窗口里当前供应商是这个自定义接口，只显示地址、变量名和请求头名，
+   不显示账号，密钥只显示“已设置”。再设 `ANTHROPIC_MODEL`：模型显示来自环境变量，Lithe 不让单独改。
+4. 在 Lithe 里保存一个带密钥和模型的供应商，切换过去：`settings.json` 的 `env` 有它的地址和 `ANTHROPIC_AUTH_TOKEN`，`claude` 新会话走这个地址；
+   钥匙串（Windows 是凭据管理器）里有 `app.lithe.viva.plugin-credentials.io.github.lithe-idea.claude-code` 下的 `provider:<ID>`。
+   切回 Anthropic：只少了这两个变量。删掉这个供应商：凭据条目消失。
+5. 设 `CLAUDE_CODE_USE_BEDROCK=1`：当前供应商是 Amazon Bedrock，切换到保存的供应商被拒。
+6. Lithe 的日志里没有地址、令牌、密钥或请求头值，也没有邮箱。安装目录的文件不变。

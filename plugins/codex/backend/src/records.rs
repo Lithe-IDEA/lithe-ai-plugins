@@ -17,7 +17,7 @@
 //! state it keeps between chunks holds only IDs, model settings, flags and
 //! the token counts of the open turn's call.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lithe_plugin_sdk::{FunctionError, PluginError};
 use serde_json::{json, Map, Value};
@@ -45,6 +45,8 @@ const MAX_MESSAGE: usize = 256 * 1024;
 const MAX_MESSAGES_BYTES: usize = 896 * 1024;
 /// Longest tool name of a message.
 const MAX_TOOL_NAME: usize = 256;
+/// Core's bound of a recorded tool call's title and location paths.
+const MAX_CALL_LABEL: usize = 1000;
 /// Quota windows of one report.
 const MAX_WINDOWS: usize = 8;
 
@@ -85,6 +87,7 @@ struct State {
     started: bool,
     titled: bool,
     items: bool,
+    seen: Vec<String>,
     model: Option<String>,
     effort: Option<String>,
     provider: Option<String>,
@@ -146,6 +149,15 @@ impl State {
             started: value["started"] == true,
             titled: value["titled"] == true,
             items: value["items"] == true,
+            seen: value["seen"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|id| token(id))
+                .take(256)
+                .map(str::to_string)
+                .collect(),
             model: id("model"),
             effort: id("effort"),
             provider: id("provider"),
@@ -166,6 +178,9 @@ impl State {
             if let Some(value) = value {
                 state[key] = value.as_str().into();
             }
+        }
+        if !self.seen.is_empty() {
+            state["seen"] = json!(self.seen);
         }
         if let Some(turn) = &self.turn {
             state["turn"] = turn.save();
@@ -314,21 +329,34 @@ fn scan_line(state: &mut State, chunk: &mut Chunk, line: &Value, at: Option<i64>
             }
         }
         (Some("event_msg"), Some("token_count")) => rate_limits(chunk, &payload["rate_limits"], at),
-        (Some("event_msg"), Some("item_completed")) => {
-            state.items = true;
-            let item = &payload["item"];
-            let text = match string(item, "type") {
-                Some("UserMessage") => user_text(item),
-                Some("AgentMessage") => Some(content_text(&item["content"])),
-                _ => None,
-            };
-            let user = item["type"] == "UserMessage";
-            conversation(state, chunk, text, user, at, range);
-        }
-        // Before Codex recorded items, the prompt and the reply were events.
-        (Some("event_msg"), Some(kind @ ("user_message" | "agent_message"))) if !state.items => {
-            let text = string(payload, "message").map(str::to_string);
-            conversation(state, chunk, text, kind == "user_message", at, range);
+        (Some("event_msg"), Some("item_completed" | "user_message" | "agent_message"))
+        | (Some("response_item"), _) => {
+            state.items |= completed(line).is_some();
+            for message in line_messages(line, false) {
+                let role = string(&message, "role").unwrap_or_default();
+                if !matches!(role, "user" | "assistant") {
+                    continue;
+                }
+                let text = string(&message, "text").unwrap_or_default();
+                let key = string(&message, "id")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| fingerprint(&format!("{role}:{at:?}:{text}")));
+                if state.seen.contains(&key) {
+                    continue;
+                }
+                state.seen.push(key);
+                if state.seen.len() > 256 {
+                    state.seen.remove(0);
+                }
+                conversation(
+                    state,
+                    chunk,
+                    Some(text.to_string()),
+                    role == "user",
+                    at,
+                    range,
+                );
+            }
         }
         _ => {}
     }
@@ -594,7 +622,21 @@ pub fn read(params: &Value) -> Result<Value, FunctionError> {
                     None => json!({}),
                 }
             } else {
-                json!({ "messages": messages(&lines) })
+                let mut messages = messages(&lines, params["toolCalls"] == true);
+                // Older Core revisions strictly decode the original message shape.
+                // IDs are an opt-in of the new paged reader, not a manifest version.
+                if params["messageIDs"] != true {
+                    for message in &mut messages {
+                        message.as_object_mut().unwrap().remove("id");
+                    }
+                }
+                // A shell call's command line goes only to a Core that takes it.
+                if params["toolCommands"] != true {
+                    for message in &mut messages {
+                        message.as_object_mut().unwrap().remove("command");
+                    }
+                }
+                json!({ "messages": messages })
             }
         })
         .collect();
@@ -623,81 +665,178 @@ fn legacy(line: &Value) -> Option<(&'static str, &str)> {
 
 /// The title a title range holds: the session's first prompt.
 fn title(lines: &[Value]) -> Option<String> {
-    lines.iter().find_map(|line| {
-        let text = match completed(line) {
-            Some(item) if item["type"] == "UserMessage" => user_text(item),
-            Some(_) => None,
-            None => legacy(line)
-                .filter(|(role, _)| *role == "user")
-                .map(|(_, text)| text.to_string()),
-        }?;
-        let text = one_line(&text);
+    messages(lines, false).iter().find_map(|message| {
+        if message["role"] != "user" {
+            return None;
+        }
+        let text = one_line(string(message, "text")?);
         let text = head(&text, MAX_TITLE).trim_end();
         (!text.is_empty()).then(|| text.to_string())
     })
 }
 
-/// The conversation of the lines: prompts, replies, reasoning summaries and
-/// tool calls.
-fn messages(lines: &[Value]) -> Vec<Value> {
-    let items = lines.iter().any(|line| completed(line).is_some());
-    let mut messages = Vec::new();
-    let mut size = 0;
-    let mut push = |role: &str, text: &str, at: Option<i64>, tool: Option<&str>| {
-        if messages.len() >= MAX_MESSAGES || size >= MAX_MESSAGES_BYTES || text.trim().is_empty() {
+/// A stable opaque key for mirrors, without keeping the conversation in scan state.
+fn fingerprint(text: &str) -> String {
+    let hash = text.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    format!("{hash:016x}")
+}
+
+/// User response items also contain injected instructions. Modern metadata explicitly
+/// marks those; older files used the environment and instruction wrappers.
+fn response_user_text(item: &Value) -> Option<String> {
+    let metadata = &item["metadata"]["internal_chat_message_metadata_passthrough"];
+    if let Some(kinds) = metadata["content_item_kinds"].as_array() {
+        if !kinds.iter().any(|kind| kind == "user.text") {
+            return None;
+        }
+    }
+    let text = content_text(&item["content"]);
+    let text = text.trim();
+    if text.starts_with("<environment_context>")
+        || text.starts_with("<INSTRUCTIONS>")
+        || text.starts_with("# AGENTS.md instructions")
+    {
+        return None;
+    }
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn readable_value(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        _ => value.to_string(),
+    }
+}
+
+/// Interpret each format independently. A completed item elsewhere in a byte window says
+/// nothing about the older records in that window; mirrors instead share a message ID.
+/// With `details`, tool items carry the live `toolCall` fields, computed by the live
+/// translator, so a recorded turn shows exactly as it did when it ran.
+fn line_messages(line: &Value, details: bool) -> Vec<Value> {
+    let at = string(line, "timestamp").and_then(timestamp_ms);
+    let mut out = Vec::new();
+    let item = completed(line);
+    let response = (line["type"] == "response_item").then(|| &line["payload"]);
+    let mut push_call = |role: &str,
+                         text: String,
+                         tool: Option<&str>,
+                         suffix: &str,
+                         call: Option<Map<String, Value>>| {
+        let text = text.trim();
+        if text.is_empty() && call.is_none() {
             return;
         }
-        let mut message = json!({ "role": role, "text": head(text.trim(), MAX_MESSAGE) });
+        let mut message = json!({"role": role, "text": head(text, MAX_MESSAGE)});
         if let Some(at) = at {
             message["atMs"] = at.into();
         }
-        if let Some(tool) = tool
-            .map(|tool| head(tool, MAX_TOOL_NAME))
-            .filter(|t| !t.is_empty())
-        {
-            message["toolName"] = tool.into();
+        if let Some(tool) = tool.filter(|name| !name.is_empty()) {
+            message["toolName"] = head(tool, MAX_TOOL_NAME).into();
         }
-        // The first message that does not fit ends the answer, so what it
-        // holds stays in order.
-        size += message.to_string().len() + 1;
-        if size <= MAX_MESSAGES_BYTES {
-            messages.push(message);
+        let payload = &line["payload"];
+        let source = item.or(response).unwrap_or(payload);
+        let turn = string(payload, "turn_id").or_else(|| {
+            string(
+                &source["metadata"]["internal_chat_message_metadata_passthrough"],
+                "turn_id",
+            )
+        });
+        let key = if role == "user" {
+            turn.map(|turn| format!("user:{turn}:{}", fingerprint(text)))
         } else {
-            size = MAX_MESSAGES_BYTES;
-        }
-    };
-    for line in lines {
-        let at = string(line, "timestamp").and_then(timestamp_ms);
-        let Some(item) = completed(line) else {
-            if !items {
-                if let Some((role, text)) = legacy(line) {
-                    push(role, text, at, None);
-                }
-            }
-            continue;
+            token_of(source, "call_id")
+                .or_else(|| token_of(source, "id"))
+                .map(|id| format!("{role}:{id}:{suffix}"))
         };
+        if let Some(key) = key {
+            message["id"] = fingerprint(&key).into();
+        }
+        if let Some(call) = call {
+            message.as_object_mut().unwrap().extend(call);
+        }
+        out.push(message);
+    };
+    if details {
+        if let Some(item) = item {
+            if let Some((kind, live, name)) = live_tool(item) {
+                let id = token_of(item, "id").unwrap_or_default();
+                if let Some(call) = recorded_call(id, kind, &live) {
+                    let output = call
+                        .get("output")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let mut fields = call;
+                    fields.remove("output");
+                    push_call("tool", output, Some(&name), "completed", Some(fields));
+                }
+                return out;
+            }
+        } else if let Some(item) = response {
+            match string(item, "type").unwrap_or_default() {
+                "function_call" | "custom_tool_call" => {
+                    let name = string(item, "name").unwrap_or_default();
+                    if let (Some(id), false) = (token_of(item, "call_id"), name == PLAN_TOOL) {
+                        let call = response_call(id, name, item);
+                        push_call("tool", String::new(), Some(name), "call", Some(call));
+                    }
+                    return out;
+                }
+                "function_call_output" | "custom_tool_call_output" => {
+                    if let Some(id) = token_of(item, "call_id") {
+                        let (status, text) = response_output(&readable_value(&item["output"]));
+                        if text != PLAN_OUTPUT {
+                            let mut call = Map::new();
+                            call.insert("toolCallID".into(), id.into());
+                            call.insert("status".into(), status.into());
+                            push_call("tool", text, None, "output", Some(call));
+                        }
+                    }
+                    return out;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut push = |role: &str, text: String, tool: Option<&str>, suffix: &str| {
+        push_call(role, text, tool, suffix, None)
+    };
+    if let Some(item) = item {
         match string(item, "type").unwrap_or_default() {
-            "UserMessage" => push("user", &user_text(item).unwrap_or_default(), at, None),
-            "AgentMessage" => push("assistant", &content_text(&item["content"]), at, None),
+            "UserMessage" => push("user", user_text(item).unwrap_or_default(), None, ""),
+            "AgentMessage" => push("assistant", content_text(&item["content"]), None, ""),
             "Reasoning" => {
-                let summary: Vec<&str> = item["summary_text"]
+                let text = item["summary_text"]
                     .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or_default()
-                    .iter()
+                    .into_iter()
+                    .flatten()
                     .filter_map(Value::as_str)
-                    .collect();
-                push("thought", &summary.join("\n\n"), at, None);
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                push("thought", text, None, "");
             }
             "CommandExecution" => {
-                push("tool", &command_text(&item["command"]), at, Some("shell"));
+                let command = command_text(&item["command"]);
+                let output = string(item, "aggregated_output").unwrap_or_default();
+                let text = if output.is_empty() {
+                    command
+                } else {
+                    format!("{command}\n{output}")
+                };
+                push("tool", text, Some("shell"), "completed");
             }
             "FileChange" => {
-                let paths: Vec<&str> = item["changes"]
+                let paths = item["changes"]
                     .as_object()
-                    .map(|changes| changes.keys().map(String::as_str).collect())
-                    .unwrap_or_default();
-                push("tool", &paths.join(", "), at, Some("apply_patch"));
+                    .into_iter()
+                    .flat_map(|changes| changes.keys())
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                push("tool", paths, Some("apply_patch"), "");
             }
             "McpToolCall" => {
                 let name = format!(
@@ -705,30 +844,224 @@ fn messages(lines: &[Value]) -> Vec<Value> {
                     string(item, "server").unwrap_or_default(),
                     string(item, "tool").unwrap_or_default()
                 );
-                push("tool", &name, at, Some(&name));
-            }
-            "WebSearch" => {
-                push(
-                    "tool",
-                    string(item, "query").unwrap_or_default(),
-                    at,
-                    Some("web_search"),
+                let text = format!(
+                    "{name}\n{}\n{}",
+                    readable_value(&item["arguments"]),
+                    readable_value(&item["result"])
                 );
+                push("tool", text, Some(&name), "");
             }
-            "ImageView" => {
-                push(
-                    "tool",
-                    string(item, "path").unwrap_or_default(),
-                    at,
-                    Some("view_image"),
-                );
-            }
+            "WebSearch" => push(
+                "tool",
+                string(item, "query").unwrap_or_default().into(),
+                Some("web_search"),
+                "",
+            ),
+            "ImageView" => push(
+                "tool",
+                string(item, "path").unwrap_or_default().into(),
+                Some("view_image"),
+                "",
+            ),
             "CollabAgentToolCall" => {
                 let tool = string(item, "tool").unwrap_or("agent");
-                push("tool", tool, at, Some(tool));
+                push("tool", tool.into(), Some(tool), "");
             }
             _ => {}
         }
+    } else if let Some(item) = response {
+        match string(item, "type").unwrap_or_default() {
+            "message" => match string(item, "role") {
+                Some("user") => push(
+                    "user",
+                    response_user_text(item).unwrap_or_default(),
+                    None,
+                    "",
+                ),
+                Some("assistant") => push("assistant", content_text(&item["content"]), None, ""),
+                _ => {}
+            },
+            "reasoning" => push("thought", content_text(&item["summary"]), None, ""),
+            "function_call" | "custom_tool_call" => push(
+                "tool",
+                readable_value(item.get("arguments").unwrap_or(&item["input"])),
+                string(item, "name"),
+                "call",
+            ),
+            "function_call_output" | "custom_tool_call_output" => {
+                push("tool", readable_value(&item["output"]), None, "output")
+            }
+            _ => {}
+        }
+    } else if let Some((role, text)) = legacy(line) {
+        push(role, text.to_string(), None, "");
+    }
+    out
+}
+
+/// Codex's plan tool: the live session shows it as the plan, not as a tool call.
+const PLAN_TOOL: &str = "update_plan";
+const PLAN_OUTPUT: &str = "Plan updated";
+
+/// A recorded tool item in the app server's live item shape: its kind, the item and the
+/// tool name the record has always shown. The live translator then decides its kind,
+/// title, locations, status and output, as it did while the turn ran.
+fn live_tool(item: &Value) -> Option<(&'static str, Value, String)> {
+    let status = item["status"].clone();
+    let file = |path: &str| path.strip_prefix("file://").unwrap_or(path).to_string();
+    Some(match string(item, "type")? {
+        "CommandExecution" => {
+            let actions: Vec<Value> = item["parsed_cmd"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .map(|action| {
+                    let kind = match string(action, "type") {
+                        Some("read") => "read",
+                        Some("search") => "search",
+                        Some("list_files") => "listFiles",
+                        _ => "unknown",
+                    };
+                    json!({ "type": kind, "path": action["path"] })
+                })
+                .collect();
+            let live = json!({ "command": command_text(&item["command"]), "commandActions": actions,
+                "aggregatedOutput": item["aggregated_output"], "status": status });
+            ("commandExecution", live, "shell".into())
+        }
+        "FileChange" => {
+            let changes: Vec<Value> = item["changes"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(path, change)| {
+                    let diff = change
+                        .get("unified_diff")
+                        .or_else(|| change.get("content"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    json!({ "path": path, "diff": diff,
+                        "kind": { "type": change["type"], "move_path": change["move_path"] } })
+                })
+                .collect();
+            let live = json!({ "changes": changes, "status": status });
+            ("fileChange", live, "apply_patch".into())
+        }
+        "McpToolCall" => {
+            let name = format!(
+                "{}/{}",
+                string(item, "server").unwrap_or_default(),
+                string(item, "tool").unwrap_or_default()
+            );
+            let live = json!({ "server": item["server"], "tool": item["tool"], "status": status,
+                "result": item["result"], "error": item["error"] });
+            ("mcpToolCall", live, name)
+        }
+        "WebSearch" => (
+            "webSearch",
+            json!({ "query": item["query"], "status": status }),
+            "web_search".into(),
+        ),
+        "ImageView" => (
+            "imageView",
+            json!({ "path": string(item, "path").map(file), "status": status }),
+            "view_image".into(),
+        ),
+        "CollabAgentToolCall" => {
+            let tool = string(item, "tool").unwrap_or("agent").to_string();
+            let live = json!({ "tool": tool, "status": status });
+            ("collabAgentToolCall", live, tool)
+        }
+        _ => return None,
+    })
+}
+
+/// The live translator's tool call for a recorded item, as record message fields.
+fn recorded_call(id: &str, kind: &str, live: &Value) -> Option<Map<String, Value>> {
+    if id.is_empty() {
+        return None;
+    }
+    let event = crate::translate::tool_call(0, id, kind, live, true)?;
+    let mut fields = event.as_object()?.clone();
+    for key in ["kind", "turn", "diff"] {
+        fields.remove(key);
+    }
+    // Live locations allow longer paths than a record page does; keep the ones Core takes.
+    if let Some(Value::Array(locations)) = fields.get_mut("locations") {
+        locations.retain(|location| {
+            string(location, "path").is_some_and(|path| path.len() <= MAX_CALL_LABEL)
+        });
+        if locations.is_empty() {
+            fields.remove("locations");
+        }
+    }
+    Some(fields)
+}
+
+/// A model's function call before its item completed: the command it asked to run.
+fn response_call(id: &str, name: &str, item: &Value) -> Map<String, Value> {
+    let arguments: Value = string(item, "arguments")
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or(Value::Null);
+    let command = string(&arguments, "cmd")
+        .map(str::to_string)
+        .or_else(|| (!arguments["command"].is_null()).then(|| command_text(&arguments["command"])));
+    let (kind, title) = match command {
+        Some(command) => ("execute", command),
+        None => ("other", name.to_string()),
+    };
+    let mut call = Map::new();
+    call.insert("toolCallID".into(), id.into());
+    call.insert("status".into(), "inProgress".into());
+    call.insert("toolKind".into(), kind.into());
+    if let Some(title) = crate::text::label(&title, MAX_CALL_LABEL) {
+        call.insert("title".into(), title.into());
+    }
+    if kind == "execute" && !title.trim().is_empty() && title.len() <= MAX_COMMAND {
+        call.insert("command".into(), title.into());
+    }
+    call
+}
+
+/// Longest command line a record message may carry, as the live event's.
+const MAX_COMMAND: usize = 1024 * 1024;
+
+/// A function output as the live tool output: unified exec's header removed, its exit
+/// code deciding the status.
+fn response_output(output: &str) -> (&'static str, String) {
+    let Some((header, body)) = output.split_once("\nOutput:\n") else {
+        return ("completed", output.to_string());
+    };
+    if !header.starts_with("Chunk ID:") && !header.starts_with("Wall time:") {
+        return ("completed", output.to_string());
+    }
+    let failed = header
+        .lines()
+        .filter_map(|line| line.strip_prefix("Process exited with code "))
+        .any(|code| code.trim() != "0");
+    let status = if failed { "failed" } else { "completed" };
+    (status, crate::text::tail(body, MAX_MESSAGE).to_string())
+}
+
+/// Bound the encoded answer, and deduplicate mirrors by identity rather than suppressing an
+/// entire format. IDs also let Core's consumers deduplicate across byte-page boundaries.
+fn messages(lines: &[Value], details: bool) -> Vec<Value> {
+    let mut messages = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut size = 0;
+    for message in lines.iter().flat_map(|line| line_messages(line, details)) {
+        if let Some(id) = string(&message, "id") {
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+        }
+        let bytes = message.to_string().len() + 1;
+        if messages.len() >= MAX_MESSAGES || size + bytes > MAX_MESSAGES_BYTES {
+            break;
+        }
+        size += bytes;
+        messages.push(message);
     }
     messages
 }
@@ -1083,11 +1416,11 @@ mod tests {
         let answer = scan(&params("sessions", chunk(0, &values), None)).expect("scan");
         assert_eq!(answer["spans"].as_array().map(Vec::len), Some(2));
         assert!(answer["sessions"][0].get("titleRange").is_some());
-        // Once a file records items, the events would repeat them.
+        // Mixed-format files can still append legacy events after completed items.
         let state = json!({ "v": 1, "session": S, "started": true, "titled": true, "items": true });
         let later =
             scan(&params("sessions", chunk(500, &values[1..]), Some(state))).expect("later");
-        assert_eq!(later["spans"], json!([]));
+        assert_eq!(later["spans"].as_array().map(Vec::len), Some(2));
     }
 
     #[test]
@@ -1108,6 +1441,63 @@ mod tests {
             answer["state"],
             json!({ "v": 1, "started": false, "titled": false, "items": false })
         );
+    }
+
+    #[test]
+    fn tool_calls_carry_the_live_details_when_asked() {
+        let at = "2026-11-28T10:00:00.000Z";
+        let lines = [
+            line(at, "response_item", json!({ "type": "function_call", "name": "exec_command",
+                "call_id": "c1", "arguments": "{\"cmd\":\"cat main.go\"}" })),
+            item(at, json!({ "type": "CommandExecution", "id": "c1",
+                "command": ["/bin/zsh", "-lc", "cat main.go"], "status": "completed",
+                "parsed_cmd": [{ "type": "read", "cmd": "cat main.go", "path": "/w/main.go" }],
+                "aggregated_output": "package main" })),
+            line(at, "response_item", json!({ "type": "function_call_output", "call_id": "c1",
+                "output": "Chunk ID: a\nWall time: 0.1 seconds\nProcess exited with code 2\nOutput:\nboom" })),
+            item(at, json!({ "type": "FileChange", "id": "c2", "status": "completed",
+                "changes": { "/w/a.go": { "type": "update", "unified_diff": "@@ -1 +1 @@\n-a\n+b\n" } } })),
+            line(at, "response_item", json!({ "type": "function_call", "name": "update_plan",
+                "call_id": "c3", "arguments": "{}" })),
+            line(at, "response_item", json!({ "type": "function_call_output", "call_id": "c3",
+                "output": "Plan updated" })),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>();
+        let answer = read(
+            &json!({ "agentID": "codex", "sourceID": "sessions", "mode": "messages",
+            "toolCalls": true, "items": [{ "path": "/p", "lines": lines }] }),
+        )
+        .expect("messages");
+        let mut messages = answer["items"][0]["messages"].as_array().unwrap().clone();
+        for message in &mut messages {
+            message.as_object_mut().unwrap().remove("atMs");
+        }
+        assert_eq!(
+            messages,
+            vec![
+                json!({ "role": "tool", "text": "", "toolName": "exec_command", "toolCallID": "c1",
+                    "status": "inProgress", "toolKind": "execute", "title": "cat main.go" }),
+                json!({ "role": "tool", "text": "package main", "toolName": "shell", "toolCallID": "c1",
+                    "status": "completed", "toolKind": "read", "title": "cat main.go",
+                    "locations": [{ "path": "/w/main.go" }] }),
+                json!({ "role": "tool", "text": "boom", "toolCallID": "c1", "status": "failed" }),
+                json!({ "role": "tool", "text": "", "toolName": "apply_patch", "toolCallID": "c2",
+                    "status": "completed", "toolKind": "edit", "title": "/w/a.go",
+                    "locations": [{ "path": "/w/a.go" }] }),
+            ]
+        );
+        // With `toolCommands`, the call that runs carries its command line.
+        let answer = read(
+            &json!({ "agentID": "codex", "sourceID": "sessions", "mode": "messages",
+            "toolCalls": true, "toolCommands": true, "items": [{ "path": "/p", "lines": lines }] }),
+        )
+        .expect("messages");
+        let messages = answer["items"][0]["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["command"], "cat main.go");
+        assert!(messages[1].get("command").is_none());
+        assert!(messages[3].get("command").is_none());
     }
 
     #[test]
@@ -1140,7 +1530,7 @@ mod tests {
         assert_eq!(roles, vec!["user", "thought", "tool", "assistant"]);
         assert_eq!(
             messages[2],
-            json!({ "role": "tool", "text": "cargo build", "toolName": "shell",
+            json!({ "role": "tool", "text": "cargo build\nok", "toolName": "shell",
                 "atMs": 1_795_824_003_000_i64 })
         );
         assert!(read(
@@ -1177,5 +1567,113 @@ mod tests {
                 .unwrap()
                 .starts_with(&n.to_string()));
         }
+    }
+    #[test]
+    fn reads_mixed_records_and_tool_outputs_without_injected_instructions() {
+        let values = vec![
+            line(
+                "2026-11-28T00:00:00Z",
+                "event_msg",
+                json!({"type":"user_message", "message":"Earlier prompt"}),
+            ),
+            item(
+                "2026-11-28T00:00:01Z",
+                json!({"type":"AgentMessage", "id":"a1", "content":[{"text":"Earlier answer"}]}),
+            ),
+            line(
+                "2026-11-28T00:00:01Z",
+                "response_item",
+                json!({"type":"message", "id":"a1", "role":"assistant", "content":[{"type":"output_text", "text":"Earlier answer"}]}),
+            ),
+            line(
+                "2026-11-28T00:00:02Z",
+                "response_item",
+                json!({"type":"message", "role":"developer", "content":[{"text":"hidden instruction"}]}),
+            ),
+            line(
+                "2026-11-28T00:00:02Z",
+                "response_item",
+                json!({"type":"function_call", "name":"exec_command", "call_id":"c1", "arguments":"{\"cmd\":\"cargo test\"}"}),
+            ),
+            line(
+                "2026-11-28T00:00:03Z",
+                "response_item",
+                json!({"type":"function_call_output", "call_id":"c1", "output":"tests passed"}),
+            ),
+            line(
+                "2026-11-28T00:00:04Z",
+                "response_item",
+                json!({"type":"message", "role":"assistant", "content":[{"text":"Legacy reply"}]}),
+            ),
+        ];
+        let got = messages(&values, false);
+        let texts: Vec<&str> = got.iter().map(|m| m["text"].as_str().unwrap()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Earlier prompt",
+                "Earlier answer",
+                "{\"cmd\":\"cargo test\"}",
+                "tests passed",
+                "Legacy reply"
+            ]
+        );
+    }
+
+    #[test]
+    fn mirror_ids_survive_separate_reads_and_are_only_returned_when_requested() {
+        let response = line(
+            "2026-11-28T00:00:01Z",
+            "response_item",
+            json!({
+                "type": "message", "role": "user", "content": [{"text": "Earlier question"}],
+                "metadata": {"internal_chat_message_metadata_passthrough": {
+                    "turn_id": "t1", "content_item_kinds": ["user.text"]
+                }}
+            }),
+        );
+        let mirror = item(
+            "2026-11-28T00:00:01Z",
+            json!({
+                "type": "UserMessage", "id": "u1", "content": [{"type": "text", "text": "Earlier question"}]
+            }),
+        );
+        let mut request = json!({"agentID": "codex", "sourceID": "sessions", "mode": "messages",
+            "items": [{"path": "/p", "lines": [response.to_string(), mirror.to_string()]}]});
+        let old = read(&request).unwrap();
+        assert_eq!(old["items"][0]["messages"].as_array().unwrap().len(), 1);
+        assert!(old["items"][0]["messages"][0].get("id").is_none());
+        request["messageIDs"] = true.into();
+        let mut ids = Vec::new();
+        for value in [&response, &mirror] {
+            request["items"][0]["lines"] = json!([value.to_string()]);
+            let answer = read(&request).unwrap();
+            ids.push(
+                answer["items"][0]["messages"][0]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        assert_eq!(ids[0], ids[1]);
+        assert!(!ids[0].is_empty());
+        let first = scan(&params(
+            "sessions",
+            chunk(0, &[session_lines()[0].clone(), response.clone()]),
+            None,
+        ))
+        .unwrap();
+        let next = scan(&params(
+            "sessions",
+            chunk(4000, &[mirror]),
+            Some(first["state"].clone()),
+        ))
+        .unwrap();
+        assert_eq!(first["spans"].as_array().unwrap().len(), 1);
+        assert_eq!(next["spans"], json!([]));
+        let mut injected = response;
+        injected["payload"]["metadata"]["internal_chat_message_metadata_passthrough"]
+            ["content_item_kinds"] = json!(["environment"]);
+        assert!(messages(&[injected], false).is_empty());
     }
 }

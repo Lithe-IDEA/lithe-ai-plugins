@@ -18,6 +18,7 @@ mod configuration;
 mod core_cache;
 mod images;
 mod launch;
+mod providers;
 mod records;
 mod session;
 mod settings;
@@ -66,6 +67,10 @@ fn backend() -> Result<Backend, SdkError> {
         .function(configuration::EDIT, |params, _| {
             configuration::edit(&params)
         })?
+        .function(providers::READ, |params, _| providers::read(&params))?
+        .function(providers::EDIT, |params, context| {
+            providers::edit(&params, &context.credentials())
+        })?
         .on_agent_sessions(move |start, handle| {
             ClaudeSession::start(start, handle, diagnostics.clone())
         });
@@ -104,6 +109,13 @@ mod tests {
             .expect("permissions")
             .push("agents.unknown".into());
         assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
+        // 这个 Core 版本认得模型与供应商的声明：不认识的修改会被拒。
+        let mut unknown = manifest.clone();
+        unknown["agents"][0]["configuration"]["providers"]["operations"]
+            .as_array_mut()
+            .expect("operations")
+            .push("renameProvider".into());
+        assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
         assert_eq!(manifest["agents"][0]["id"], launch::AGENT);
         assert_eq!(manifest["agents"][0]["tool"], launch::TOOL);
         assert_eq!(
@@ -124,6 +136,12 @@ mod tests {
         assert_eq!(files, [configuration::STATE, configuration::SETTINGS]);
         assert_eq!(library["read"], configuration::READ);
         assert_eq!(library["edit"], configuration::EDIT);
+        assert_eq!(library["providers"]["read"], providers::READ);
+        assert_eq!(library["providers"]["edit"], providers::EDIT);
+        assert_eq!(
+            library["providers"]["operations"],
+            json!(providers::OPERATIONS)
+        );
         let icon = manifest["agents"][0]["icon"]["path"]
             .as_str()
             .expect("icon");

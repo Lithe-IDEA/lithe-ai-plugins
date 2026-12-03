@@ -2,7 +2,7 @@
   "schemaVersion": 0,
   "id": "io.github.lithe-idea.codex",
   "displayName": "Codex",
-  "version": "0.0.1",
+  "version": "0.0.3",
   "pluginAPIVersion": 0,
   "requires": {
     "agents": 0,
@@ -115,7 +115,18 @@
           }
         ],
         "read": "codex.configuration.read",
-        "edit": "codex.configuration.edit"
+        "edit": "codex.configuration.edit",
+        "providers": {
+          "read": "codex.providers.read",
+          "edit": "codex.providers.edit",
+          "operations": [
+            "addProvider",
+            "updateProvider",
+            "removeProvider",
+            "setModel",
+            "setProvider"
+          ]
+        }
       }
     }
   ],
@@ -202,6 +213,22 @@
             "macos",
             "linux"
           ]
+        },
+        {
+          "root": {
+            "kind": "environment",
+            "variable": "APPDATA"
+          },
+          "pattern": "npm",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "root": {
+            "kind": "home"
+          },
+          "pattern": ".npm-global"
         }
       ],
       "commands": [

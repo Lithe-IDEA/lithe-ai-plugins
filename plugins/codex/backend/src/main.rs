@@ -16,6 +16,7 @@ mod configuration;
 #[cfg(test)]
 mod core_cache;
 mod launch;
+mod providers;
 mod records;
 mod session;
 mod settings;
@@ -64,6 +65,10 @@ fn backend() -> Result<Backend, SdkError> {
         .function(configuration::EDIT, |params, _| {
             configuration::edit(&params)
         })?
+        .function(providers::READ, |params, _| {
+            providers::read(&params, &configuration::Places::of_this_user())
+        })?
+        .function(providers::EDIT, |params, _| providers::edit(&params))?
         .on_agent_sessions(move |start, handle| {
             CodexSession::start(start, handle, diagnostics.clone())
         });
@@ -102,6 +107,13 @@ mod tests {
             .expect("permissions")
             .push("agents.unknown".into());
         assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
+        // 这个 Core 版本认得模型与供应商的声明：不认识的修改会被拒。
+        let mut unknown = manifest.clone();
+        unknown["agents"][0]["configuration"]["providers"]["operations"]
+            .as_array_mut()
+            .expect("operations")
+            .push("renameProvider".into());
+        assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
         let agent = &manifest["agents"][0];
         assert_eq!(agent["id"], launch::AGENT);
         assert_eq!(agent["tool"], launch::TOOL);
@@ -125,6 +137,14 @@ mod tests {
         assert_eq!(files, [configuration::CONFIG, configuration::HOOKS]);
         assert_eq!(library["read"], configuration::READ);
         assert_eq!(library["edit"], configuration::EDIT);
+        // 模型与供应商的函数和修改也是后端处理的那些。
+        let providers = &library["providers"];
+        assert_eq!(providers["read"], providers::READ);
+        assert_eq!(providers["edit"], providers::EDIT);
+        assert_eq!(
+            providers["operations"],
+            serde_json::json!(providers::OPERATIONS)
+        );
         // The icon's files are in the package.
         let package = concat!(env!("CARGO_MANIFEST_DIR"), "/../io.github.lithe-idea.codex");
         for key in ["path", "darkPath"] {

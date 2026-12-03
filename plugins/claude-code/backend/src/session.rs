@@ -52,7 +52,7 @@ impl ClaudeSession {
         let mut session = Self {
             handle,
             diagnostics,
-            translator: Translator::default(),
+            translator: Translator::new(start.tool_commands),
             noted: HashSet::new(),
         };
         let initialize = session.translator.initialize();
@@ -168,6 +168,21 @@ impl AgentSession for ClaudeSession {
         let text = text_with_links(&text, &files);
         let effects = self.translator.prompt_images(turn, &text, &encoded);
         self.send_prompt(effects)
+    }
+
+    fn answer_question(
+        &mut self,
+        turn: u64,
+        request: String,
+        answers: Vec<lithe_plugin_sdk::AgentQuestionAnswer>,
+        cancelled: bool,
+    ) -> Result<(), FunctionError> {
+        let effects = self
+            .translator
+            .answer_question(turn, &request, &answers, cancelled);
+        self.apply(effects)?;
+        self.translator.question_delivered(&request);
+        Ok(())
     }
 
     fn cancel(&mut self, turn: u64) -> Result<(), FunctionError> {

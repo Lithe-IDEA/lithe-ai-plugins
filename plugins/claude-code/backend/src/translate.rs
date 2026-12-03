@@ -110,6 +110,7 @@ enum Call {
 }
 
 /// A permission request the CLI waits on.
+#[derive(Clone)]
 struct Pending {
     request_id: Value,
     tool_use_id: Option<String>,
@@ -142,6 +143,7 @@ pub struct Translator {
     context_used: Option<u64>,
     pending: BTreeMap<String, Pending>,
     permissions: u64,
+    questions: BTreeMap<String, Pending>,
     requests: u64,
     messages: u64,
     windows: BTreeMap<String, Value>,
@@ -150,6 +152,8 @@ pub struct Translator {
     settings: Settings,
     /// The last settings reported, to report only changes.
     reported_settings: Option<Value>,
+    /// Core takes a shell call's command apart from its title.
+    tool_commands: bool,
 }
 
 fn valid_label(value: &str) -> bool {
@@ -234,6 +238,56 @@ fn diff(name: &str, input: &Value) -> Option<Value> {
     Some(diff)
 }
 
+/// The command line of a shell call, when Core takes it apart from the
+/// title: Claude Code's `description` of the command, or the command itself,
+/// becomes the title.
+fn tool_command(name: &str, input: &Value) -> Option<(String, String)> {
+    if tool_kind(name) != "execute" {
+        return None;
+    }
+    let command =
+        string(input, "command").filter(|c| !c.trim().is_empty() && c.len() <= MAX_TEXT)?;
+    let title = string(input, "description")
+        .map(one_line)
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| one_line(command));
+    Some((label(&title, MAX_TITLE)?, command.to_string()))
+}
+
+/// What a `tool_use` block shows of its call, in the `toolCall` event's
+/// fields: its kind, title and the files it works on. With `commands` (Core
+/// said `toolCommands`), a shell call carries its command line apart and its
+/// title says what the command is for. A live session and a recorded one show
+/// a call alike.
+pub fn tool_use_details(name: &str, input: &Value, commands: bool) -> Map<String, Value> {
+    let mut details = Map::new();
+    details.insert("toolKind".into(), tool_kind(name).into());
+    if let Some((title, command)) = tool_command(name, input).filter(|_| commands) {
+        details.insert("title".into(), title.into());
+        details.insert("command".into(), command.into());
+    } else if let Some(title) = tool_title(name, input) {
+        details.insert("title".into(), title.into());
+    }
+    let locations = locations(name, input);
+    if !locations.is_empty() {
+        details.insert("locations".into(), locations.into());
+    }
+    details
+}
+
+/// A `tool_result` block's status and the tail of its output.
+pub fn tool_result_details(block: &Value) -> (&'static str, String) {
+    let status = if block["is_error"] == true {
+        "failed"
+    } else {
+        "completed"
+    };
+    (
+        status,
+        tail(&tool_output(&block["content"]), MAX_OUTPUT).to_string(),
+    )
+}
+
 /// TodoWrite's list as plan entries.
 fn plan(turn: u64, input: &Value) -> Option<Value> {
     let entries: Vec<Value> = input["todos"]
@@ -281,6 +335,15 @@ fn deny(request_id: &Value, tool_use_id: Option<&str>) -> Value {
 }
 
 impl Translator {
+    /// A translator for a session whose `didStart` said whether Core takes
+    /// `command` on shell calls.
+    pub fn new(tool_commands: bool) -> Self {
+        Self {
+            tool_commands,
+            ..Self::default()
+        }
+    }
+
     /// The control request that opens a stream-json session, written once
     /// before the first prompt. Its answer lists the models.
     pub fn initialize(&mut self) -> String {
@@ -443,6 +506,107 @@ impl Translator {
         effects
     }
 
+    /// AskUserQuestion is answered through updatedInput, never as a new user turn.
+    pub fn question_delivered(&mut self, request: &str) {
+        self.questions.remove(request);
+    }
+
+    pub fn answer_question(
+        &mut self,
+        turn: u64,
+        request: &str,
+        answers: &[lithe_plugin_sdk::AgentQuestionAnswer],
+        cancelled: bool,
+    ) -> Effects {
+        let mut effects = Effects::default();
+        let Some(mut pending) = self
+            .questions
+            .get(request)
+            .cloned()
+            .filter(|_| self.turn == Some(turn))
+        else {
+            return effects;
+        };
+        if cancelled {
+            effects.write(deny(&pending.request_id, pending.tool_use_id.as_deref()));
+        } else {
+            let mut values = Map::new();
+            for answer in answers {
+                let Some(q) = answer
+                    .question
+                    .strip_prefix("question-")
+                    .and_then(|i| i.parse::<usize>().ok())
+                    .and_then(|i| pending.input["questions"].get(i))
+                else {
+                    continue;
+                };
+                let mut selected = Vec::<String>::new();
+                for id in &answer.options {
+                    if let Some(label) = id
+                        .strip_prefix("option-")
+                        .and_then(|i| i.parse::<usize>().ok())
+                        .and_then(|i| q["options"].get(i))
+                        .and_then(|o| string(o, "label"))
+                    {
+                        selected.push(label.into());
+                    }
+                }
+                if !answer.text.is_empty() {
+                    selected.push(answer.text.clone());
+                }
+                if let Some(question) = string(q, "question") {
+                    values.insert(question.into(), json!(selected.join(", ")));
+                }
+            }
+            pending.input["answers"] = json!(values);
+            let mut response = json!({"behavior":"allow","updatedInput":pending.input});
+            if let Some(id) = &pending.tool_use_id {
+                response["toolUseID"] = id.as_str().into();
+            }
+            effects.write(control_response(&pending.request_id, response));
+        }
+        effects
+    }
+
+    fn ask_questions(
+        &mut self,
+        turn: u64,
+        request_id: &Value,
+        tool: Option<&str>,
+        input: Value,
+        effects: &mut Effects,
+    ) {
+        let Some(questions) = input["questions"]
+            .as_array()
+            .filter(|qs| !qs.is_empty() && qs.len() <= 8)
+        else {
+            effects.write(deny(request_id, tool));
+            return;
+        };
+        if self.questions.len() >= 8 {
+            effects.write(deny(request_id, tool));
+            return;
+        }
+        let shown: Vec<_> = questions.iter().enumerate().map(|(i,q)| {
+            let options: Vec<_> = q["options"].as_array().into_iter().flatten().enumerate().map(|(i,o)|json!({"id":format!("option-{i}"),"label":o["label"],"description":string(o,"description").unwrap_or_default()})).collect();
+            json!({"id":format!("question-{i}"),"title":q["header"],"text":q["question"],"options":options,"multiple":q["multiSelect"] == true,"allowText":true})
+        }).collect();
+        self.permissions += 1;
+        let request = format!("q{}", self.permissions);
+        self.questions.insert(
+            request.clone(),
+            Pending {
+                request_id: request_id.clone(),
+                tool_use_id: tool.map(str::to_string),
+                input,
+                suggestions: None,
+            },
+        );
+        effects.event(
+            json!({"kind":"questionRequested","turn":turn,"request":request,"questions":shown}),
+        );
+    }
+
     /// The user answered `permission` with `option`. An answer to a request
     /// the CLI withdrew, or that ended with its turn, changes nothing.
     pub fn decide(&mut self, permission: &str, option: &str) -> Effects {
@@ -478,6 +642,12 @@ impl Translator {
     /// it: the CLI is told the tool was denied instead of waiting forever.
     pub fn refused(&mut self, event: &Value) -> Effects {
         let mut effects = Effects::default();
+        if event["kind"] == "questionRequested" {
+            if let Some(pending) = string(event, "request").and_then(|id| self.questions.remove(id))
+            {
+                effects.write(deny(&pending.request_id, pending.tool_use_id.as_deref()));
+            }
+        }
         if event["kind"] == "permissionRequested" {
             if let Some(pending) =
                 string(event, "permission").and_then(|id| self.pending.remove(id))
@@ -513,6 +683,7 @@ impl Translator {
         self.tools.clear();
         self.plans.clear();
         self.pending.clear();
+        self.questions.clear();
     }
 
     /// Lines the CLI wrote to standard output. A line that is not a JSON
@@ -548,6 +719,19 @@ impl Translator {
             Some("control_cancel_request") => {
                 let id = &message["request_id"];
                 self.pending.retain(|_, pending| &pending.request_id != id);
+                let withdrawn: Vec<_> = self
+                    .questions
+                    .iter()
+                    .filter(|(_, p)| &p.request_id == id)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for request in withdrawn {
+                    self.questions.remove(&request);
+                    if let Some(turn) = self.turn {
+                        effects
+                            .event(json!({"kind":"questionClosed","turn":turn,"request":request}));
+                    }
+                }
             }
             _ => {}
         }
@@ -571,6 +755,11 @@ impl Translator {
             event["agentVersion"] = version.into();
         }
         if self.reported.as_ref() != Some(&event) {
+            if self.reported.is_none() {
+                effects.event(
+                    json!({"kind":"interactionCapabilities","steering":false,"questions":true}),
+                );
+            }
             self.reported = Some(event.clone());
             effects.event(event);
         }
@@ -729,14 +918,11 @@ impl Translator {
         }
         self.tools.insert(id.to_string());
         let mut event = json!({ "kind": "toolCall", "turn": turn, "toolCallID": id,
-            "status": "pending", "toolKind": tool_kind(name) });
-        if let Some(title) = tool_title(name, input) {
-            event["title"] = title.into();
-        }
-        let locations = locations(name, input);
-        if !locations.is_empty() {
-            event["locations"] = locations.into();
-        }
+            "status": "pending" });
+        event
+            .as_object_mut()
+            .expect("an object")
+            .extend(tool_use_details(name, input, self.tool_commands));
         if let Some(diff) = diff(name, input) {
             event["diff"] = diff;
         }
@@ -753,16 +939,11 @@ impl Translator {
             else {
                 continue;
             };
-            let status = if block["is_error"] == true {
-                "failed"
-            } else {
-                "completed"
-            };
+            let (status, output) = tool_result_details(block);
             let mut event =
                 json!({ "kind": "toolCall", "turn": turn, "toolCallID": id, "status": status });
-            let output = tool_output(&block["content"]);
             if !output.is_empty() {
-                event["output"] = tail(&output, MAX_OUTPUT).into();
+                event["output"] = output.into();
             }
             effects.event(event);
         }
@@ -897,6 +1078,10 @@ impl Translator {
         };
         let tool = string(request, "tool_name").unwrap_or("tool");
         let input = request.get("input").cloned().unwrap_or_else(|| json!({}));
+        if tool == "AskUserQuestion" {
+            self.ask_questions(turn, request_id, tool_use_id, input, effects);
+            return;
+        }
         let title = string(request, "title")
             .map(|title| head(title.trim(), MAX_TEXT).to_string())
             .filter(|title| !title.is_empty())
@@ -951,6 +1136,51 @@ fn context_window(model_usage: &Value, model: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structured_questions_return_labels_in_updated_input_and_can_be_cancelled() {
+        let mut translator = Translator::default();
+        translator.prompt(1, "go");
+        let asked = translator.output(&lines(&[json!({"type":"control_request","request_id":"r-question","request":{
+            "subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"toolu_q","input":{"questions":[
+                {"header":"Scope","question":"Which files?","multiSelect":true,"options":[{"label":"Source"},{"label":"Tests"}]}
+            ]}}})]));
+        assert_eq!(asked.events[0]["kind"], "questionRequested");
+        assert_eq!(asked.events[0]["questions"][0]["multiple"], true);
+        assert_eq!(
+            asked.events[0]["questions"][0]["options"][0]["description"],
+            ""
+        );
+        let request = asked.events[0]["request"].as_str().unwrap();
+        let answers = [lithe_plugin_sdk::AgentQuestionAnswer {
+            question: "question-0".into(),
+            options: vec!["option-0".into(), "option-1".into()],
+            text: "include fixtures".into(),
+        }];
+        let effects = translator.answer_question(1, request, &answers, false);
+        let frames = written(&effects);
+        let response = &frames[0]["response"];
+        assert_eq!(response["request_id"], "r-question");
+        assert_eq!(
+            response["response"]["updatedInput"]["answers"]["Which files?"],
+            "Source, Tests, include fixtures"
+        );
+        assert_eq!(response["response"]["toolUseID"], "toolu_q");
+        assert!(!translator
+            .answer_question(1, request, &answers, false)
+            .writes
+            .is_empty());
+        let denied = translator.answer_question(1, request, &[], true);
+        assert_eq!(
+            written(&denied)[0]["response"]["response"]["behavior"],
+            "deny"
+        );
+        translator.question_delivered(request);
+        assert!(translator
+            .answer_question(1, request, &answers, false)
+            .writes
+            .is_empty());
+    }
 
     #[test]
     fn images_go_before_the_text_and_a_refused_prompt_fails_its_turn() {
@@ -1051,8 +1281,11 @@ mod tests {
         let first = translator.output(&lines(std::slice::from_ref(&line)));
         assert_eq!(
             first.events,
-            vec![json!({ "kind": "session", "agentSessionID": "s-1",
-                "model": "claude-opus-5-5", "agentVersion": "2.9.0" })]
+            vec![
+                json!({"kind":"interactionCapabilities","steering":false,"questions":true}),
+                json!({ "kind": "session", "agentSessionID": "s-1",
+                "model": "claude-opus-5-5", "agentVersion": "2.9.0" })
+            ]
         );
         assert!(translator.output(&lines(&[line])).events.is_empty());
     }
@@ -1247,6 +1480,37 @@ mod tests {
         assert_eq!(
             tool_title("Bash", &json!({ "command": "ls\n-la" })).as_deref(),
             Some("Bash(ls -la)")
+        );
+        // Only when Core takes it does a shell call carry its command apart,
+        // titled by Claude Code's description or else by the command.
+        let input = json!({ "command": "ls\n-la", "description": "List the files" });
+        assert_eq!(
+            Value::Object(tool_use_details("Bash", &input, true)),
+            json!({ "toolKind": "execute", "title": "List the files", "command": "ls\n-la" })
+        );
+        assert_eq!(
+            Value::Object(tool_use_details("Bash", &input, false)),
+            json!({ "toolKind": "execute", "title": "Bash(ls -la)" })
+        );
+        assert_eq!(
+            Value::Object(tool_use_details(
+                "Bash",
+                &json!({ "command": "make" }),
+                true
+            )),
+            json!({ "toolKind": "execute", "title": "make", "command": "make" })
+        );
+        assert_eq!(
+            Value::Object(tool_use_details("Bash", &json!({ "command": " " }), true)),
+            json!({ "toolKind": "execute", "title": "Bash" })
+        );
+        assert_eq!(
+            Value::Object(tool_use_details(
+                "Read",
+                &json!({ "file_path": "/w/a" }),
+                true
+            )),
+            json!({ "toolKind": "read", "title": "Read(/w/a)", "locations": [{ "path": "/w/a" }] })
         );
         assert_eq!(tool_kind("mcp__github__search"), "other");
     }
