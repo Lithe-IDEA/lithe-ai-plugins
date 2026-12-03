@@ -605,6 +605,10 @@ fn indent_of(text: &str) -> usize {
         .unwrap_or(2)
 }
 
+/// `root` as the text of a file that held `original`: pretty JSON with the
+/// file's indentation, its keys in their order, and a final line break when
+/// the file had one. Pi writes `settings.json` without one; a new file gets
+/// one.
 pub(crate) fn json_text(root: Value, original: &str) -> String {
     let mut text = serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string());
     let indent = indent_of(original).clamp(1, 8);
@@ -624,7 +628,7 @@ pub(crate) fn json_text(root: Value, original: &str) -> String {
         }
         text = adjusted;
     }
-    if !text.ends_with('\n') {
+    if original.trim().is_empty() || original.ends_with('\n') {
         text.push('\n');
     }
     text

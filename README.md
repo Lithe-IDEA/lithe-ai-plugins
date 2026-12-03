@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | [`plugins/codex`](plugins/codex) | Codex | `io.github.lithe-idea.codex` | 在 Lithe 的 Agent 工具窗口里使用 Codex CLI，交出会话记录，读写 Codex 自己的 MCP 服务器和钩子配置，以及模型和供应商 |
 | [`plugins/claude-code`](plugins/claude-code) | Claude Code | `io.github.lithe-idea.claude-code` | 在 Lithe 的 Agent 工具窗口里使用 Claude Code，交出会话记录，读写 Claude Code 自己的 MCP 服务器和钩子配置，以及模型和供应商 |
-| [`plugins/pi`](plugins/pi) | Pi | `io.github.lithe-idea.pi` | 在 Lithe 的 Agent 工具窗口里使用 Pi，交出会话记录，读写 Pi 自己的 MCP 服务器配置 |
+| [`plugins/pi`](plugins/pi) | Pi | `io.github.lithe-idea.pi` | 在 Lithe 的 Agent 工具窗口里使用 Pi，交出会话记录，读写 Pi 自己的 MCP 服务器配置，以及模型、供应商和思考等级 |
 
 > English: Lithe's AI plugins, one directory each under `plugins/`: Codex and Claude Code run the CLIs inside Lithe's
 > Agent tool window, hand their session records to Lithe Core, and read and edit the CLIs' own MCP server and hook
@@ -24,8 +24,10 @@ Lithe 的 AI 管理界面（用量、请求、会话、资源库、模型与供�
 - 模型与供应商由插件在 `agents[].configuration.providers` 里声明读、改函数和支持的修改，读、改都按 CLI 自己的配置格式，
   改动同样走上面的暂存副本流程。地址只在不带凭据时交出，密钥、令牌、请求头和查询参数只交出名称。
   CLI 提供的模型、推理强度和速度也由 `read` 列出：先用 CLI 自己的清单（本机缓存、配置或预设），CLI 没有能读的清单时用插件维护的一份，
-  来源和更新方法写在各插件的 README 里。插件不联网取清单。
-- 会话里的子代理线程由解析函数从会话文件里认出来交给 Core；在终端里继续已记录的会话，用清单 `agents[].terminal.resumeArguments` 声明的参数。
+  来源和更新方法写在各插件的 README 里。插件不联网取清单。Pi 的内置供应商清单在 Pi 的安装里，
+  能用哪些还要看凭据，所以 Pi 插件只在默认供应商是 `models.json` 里的自定义供应商时列出它的模型，不另外维护清单。
+- 会话里的子代理线程由解析函数从会话文件里认出来交给 Core（Pi 没有子代理，不报告线程）；在终端里继续已记录的会话，
+  用清单 `agents[].terminal.resumeArguments` 声明的参数。
 
 插件只读写清单里声明的配置文件，拿不到真实路径以外的位置；环境变量和请求头只交出名称，不交出值。
 契约见 Core 仓库的
@@ -33,8 +35,8 @@ Lithe 的 AI 管理界面（用量、请求、会话、资源库、模型与供�
 
 ## 兼容性
 
-Codex 和 Claude Code 都按插件契约 v0 编写，后端固定 Core main 的提交 `53649830a5d395076542772cd4f5db574769984e`。
-main 上的这两个插件用到其中的：
+Codex、Claude Code 和 Pi 都按插件契约 v0 编写，后端固定 Core main 的提交 `53649830a5d395076542772cd4f5db574769984e`。
+这三个插件用到其中的：
 
 - Agent 配置声明（`agents[].configuration`，[Lithe-core-rust#223](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/223)）
   和模型与供应商（`configuration.providers`，[#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248)；密钥只写不读和 `listKeptBy`，

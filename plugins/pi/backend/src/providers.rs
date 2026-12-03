@@ -13,6 +13,10 @@
 //! reported or changed. Built-in providers are not in `models.json`, so they
 //! are not listed. Keys are write-only: a read reports only `keySet`, and
 //! `auth.json`, where Pi keeps signed-in credentials, is never opened.
+//!
+//! The models of a custom provider in use, the thinking levels Pi offers and
+//! the one it starts with are reported, and the level set in
+//! `settings.json`, as `models.rs` describes.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,6 +27,8 @@ use serde_json::{json, Map, Value};
 use crate::configuration::{
     check_agent, declared_file, invalid_params, json_text, MAX_FILE, MODELS, SETTINGS,
 };
+use crate::models;
+use crate::settings::known_level;
 
 pub const READ: &str = "pi.providers.read";
 pub const EDIT: &str = "pi.providers.edit";
@@ -30,11 +36,12 @@ pub const EDIT: &str = "pi.providers.edit";
 /// The changes the manifest declares; the tests check the manifest lists
 /// exactly these.
 #[cfg(test)]
-pub const OPERATIONS: [&str; 5] = [
+pub const OPERATIONS: [&str; 6] = [
     "addProvider",
     "updateProvider",
     "removeProvider",
     "setModel",
+    "setEffort",
     "setProvider",
 ];
 
@@ -142,7 +149,7 @@ fn environment_name(name: &str) -> bool {
 
 /// A model name: 1–128 characters, no leading or trailing space, no control
 /// character.
-fn model_name(name: &str) -> bool {
+pub(crate) fn model_name(name: &str) -> bool {
     name.trim() == name
         && (1..=MAX_MODEL).contains(&name.chars().count())
         && !name.chars().any(char::is_control)
@@ -269,14 +276,16 @@ fn provider_answer(id: &str, entry: &Map<String, Value>) -> Value {
     Value::Object(provider)
 }
 
-/// Answers `{agentID, files}` with the providers in `models.json` and the
-/// model and provider `settings.json` names.
+/// Answers `{agentID, files}` with the providers in `models.json`, the
+/// model, provider and thinking level `settings.json` names, the levels Pi
+/// offers, and the models of the provider in use when Pi's list of them is
+/// in `models.json`.
 pub fn read(params: &Value) -> Result<Value, FunctionError> {
     check_agent(params)?;
-    let models = object_of(params, MODELS)?.unwrap_or_default();
+    let models_file = object_of(params, MODELS)?.unwrap_or_default();
     let settings = object_of(params, SETTINGS)?;
 
-    let providers: Vec<Value> = models
+    let providers: Vec<Value> = models_file
         .get("providers")
         .and_then(Value::as_object)
         .into_iter()
@@ -289,19 +298,19 @@ pub fn read(params: &Value) -> Result<Value, FunctionError> {
     let mut answer = Map::new();
     answer.insert("format".into(), "litheAgentProviders".into());
     answer.insert("version".into(), 0.into());
-    answer.insert("providers".into(), providers.into());
     answer.insert("profiles".into(), json!([]));
     answer.insert("environmentNames".into(), json!([]));
     answer.insert(
         "targets".into(),
         json!({ "providers": MODELS, "model": SETTINGS, "provider": SETTINGS }),
     );
+    let mut listed = Vec::new();
     if let Some(settings) = settings {
-        if let Some(model) = settings
+        let model = settings
             .get("defaultModel")
             .and_then(Value::as_str)
-            .filter(|model| model_name(model))
-        {
+            .filter(|model| model_name(model));
+        if let Some(model) = model {
             answer.insert(
                 "model".into(),
                 json!({ "id": model, "source": { "layer": "user", "file": SETTINGS } }),
@@ -320,8 +329,19 @@ pub fn read(params: &Value) -> Result<Value, FunctionError> {
                     "source": { "layer": "user", "file": SETTINGS },
                 }),
             );
+            // A listed model names its provider, which must be one listed.
+            if providers.iter().any(|provider| provider["id"] == id) {
+                listed = models::listed(&models_file, id);
+            }
+        }
+        let in_use = model.and_then(|model| listed.iter().find(|listed| listed["id"] == model));
+        if let Some(effort) = models::effort(&settings, in_use) {
+            answer.insert("effort".into(), effort);
         }
     }
+    answer.insert("providers".into(), providers.into());
+    answer.insert("models".into(), listed.into());
+    answer.insert("efforts".into(), models::efforts().into());
     Ok(Value::Object(answer))
 }
 
@@ -348,7 +368,7 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
     let op = change["op"].as_str().ok_or_else(invalid_change)?;
     let target = match op {
         "addProvider" | "updateProvider" | "removeProvider" => MODELS,
-        "setModel" | "setProvider" => SETTINGS,
+        "setModel" | "setEffort" | "setProvider" => SETTINGS,
         _ => return Err(invalid_change()),
     };
     if id != target {
@@ -369,7 +389,16 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
                 .as_str()
                 .filter(|model| model_name(model))
                 .ok_or_else(invalid_change)?;
-            set_text(&mut root, "defaultModel", model)
+            let effort = level_of(change)?;
+            let mut changed = set_text(&mut root, "defaultModel", model);
+            if let Some(effort) = effort {
+                changed |= models::set_effort(&mut root, Some(model), effort);
+            }
+            changed
+        }
+        "setEffort" => {
+            let effort = level_of(change)?.ok_or_else(invalid_change)?;
+            models::set_effort(&mut root, None, effort)
         }
         _ => {
             let provider = change["id"]
@@ -387,6 +416,15 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
         "version": 0,
         "changed": changed,
     }))
+}
+
+/// The thinking level a change gives in `effort`, if any: one Pi offers.
+fn level_of(change: &Value) -> Result<Option<&str>, FunctionError> {
+    match &change["effort"] {
+        Value::Null => Ok(None),
+        Value::String(level) if known_level(level) => Ok(Some(level)),
+        _ => Err(invalid_change()),
+    }
 }
 
 /// Sets a top-level text value; `true` when it was different.
@@ -816,5 +854,387 @@ mod tests {
                 json!({ "op": "setProfile", "name": "x" })
             )
             .is_err());
+        assert!(scratch
+            .edit(
+                MODELS,
+                &scratch.models(),
+                json!({ "op": "setEffort", "effort": "high" })
+            )
+            .is_err());
+    }
+
+    /// Core's checks of a providers snapshot (`ProvidersSnapshot::check` at
+    /// Core 53649830) that this plugin's answers can break: no unknown
+    /// field; providers of unique IDs; listed models of unique, well-formed
+    /// IDs whose provider is listed, taking only levels the agent offers,
+    /// with defaults among them and a context window in bounds; levels of
+    /// unique, well-formed IDs; targets that name declared files.
+    fn check_snapshot(answer: &Value) {
+        let known = |value: &Value, keys: &[&str]| {
+            for key in value.as_object().expect("object").keys() {
+                assert!(keys.contains(&key.as_str()), "unknown field {key}");
+            }
+        };
+        known(
+            answer,
+            &[
+                "format",
+                "version",
+                "model",
+                "provider",
+                "providers",
+                "profiles",
+                "environmentNames",
+                "models",
+                "efforts",
+                "effort",
+                "targets",
+            ],
+        );
+        assert_eq!(answer["format"], "litheAgentProviders");
+        let level = |id: &str| {
+            !id.is_empty()
+                && id.len() <= 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+        };
+        let mut providers = Vec::new();
+        for provider in answer["providers"].as_array().expect("providers") {
+            let id = provider["id"].as_str().expect("provider ID");
+            assert!(identifier(id) && !providers.contains(&id), "{id}");
+            providers.push(id);
+        }
+        let efforts: Vec<&str> = answer["efforts"]
+            .as_array()
+            .expect("efforts")
+            .iter()
+            .map(|effort| {
+                known(effort, &["id", "name"]);
+                effort["id"].as_str().expect("effort ID")
+            })
+            .collect();
+        assert!(efforts.len() <= 16);
+        for (index, id) in efforts.iter().enumerate() {
+            assert!(level(id) && !efforts[..index].contains(id), "{id}");
+        }
+        if !answer["effort"].is_null() {
+            known(&answer["effort"], &["id", "source"]);
+            assert!(level(answer["effort"]["id"].as_str().expect("effort")));
+        }
+        let models = answer["models"].as_array().expect("models");
+        assert!(models.len() <= 512);
+        let mut ids = Vec::new();
+        for model in models {
+            known(
+                model,
+                &[
+                    "id",
+                    "name",
+                    "provider",
+                    "efforts",
+                    "defaultEffort",
+                    "contextWindow",
+                ],
+            );
+            let id = model["id"].as_str().expect("model ID");
+            assert!(model_name(id) && !ids.contains(&id), "{id}");
+            ids.push(id);
+            if let Some(name) = model["name"].as_str() {
+                assert!(model_name(name));
+            }
+            if let Some(provider) = model["provider"].as_str() {
+                assert!(providers.contains(&provider), "{provider}");
+            }
+            let takes: Vec<&str> = model["efforts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|effort| effort.as_str().expect("effort"))
+                .collect();
+            for (index, effort) in takes.iter().enumerate() {
+                assert!(efforts.contains(effort) && !takes[..index].contains(effort));
+            }
+            if let Some(default) = model["defaultEffort"].as_str() {
+                assert!(takes.contains(&default), "{default}");
+            }
+            if let Some(tokens) = model["contextWindow"].as_u64() {
+                assert!((1..=1_000_000_000).contains(&tokens));
+            }
+        }
+        for (_, file) in answer["targets"].as_object().expect("targets") {
+            assert!([MODELS, SETTINGS].contains(&file.as_str().expect("file")));
+        }
+    }
+
+    /// A custom provider with three synthetic models, the way Pi documents
+    /// `models.json`.
+    const LAB: &str = r#"{
+  "providers": {
+    "lab": {
+      "baseUrl": "https://lab.example.test/v1",
+      "api": "openai-completions",
+      "apiKey": "sk-synthetic-secret",
+      "models": [
+        { "id": "plain", "name": "Plain" },
+        { "id": "thinker", "name": "Thinker", "reasoning": true, "contextWindow": 200000 },
+        { "id": "deep", "reasoning": true, "thinkingLevelMap": { "xhigh": "xhigh" } }
+      ]
+    },
+    "anthropic": {
+      "baseUrl": "https://proxy.example.test/v1",
+      "models": [{ "id": "extra", "api": "anthropic-messages" }]
+    }
+  }
+}
+"#;
+
+    #[test]
+    fn lists_the_models_of_the_custom_provider_in_use_and_the_level_in_use() {
+        let scratch = Scratch::new();
+        fs::write(scratch.models(), LAB).expect("models");
+        fs::write(
+            scratch.settings(),
+            r#"{"defaultProvider":"lab","defaultModel":"thinker","defaultThinkingLevel":"high"}"#,
+        )
+        .expect("settings");
+        let answer = read(&scratch.params()).expect("read");
+        check_snapshot(&answer);
+        assert!(!answer.to_string().contains("sk-synthetic-secret"));
+        assert_eq!(
+            answer["models"],
+            json!([
+                { "id": "plain", "name": "Plain", "provider": "lab", "contextWindow": 128000 },
+                { "id": "thinker", "name": "Thinker", "provider": "lab",
+                  "efforts": ["off", "minimal", "low", "medium", "high"],
+                  "defaultEffort": "medium", "contextWindow": 200000 },
+                { "id": "deep", "provider": "lab",
+                  "efforts": ["off", "minimal", "low", "medium", "high", "xhigh"],
+                  "defaultEffort": "medium", "contextWindow": 128000 }
+            ])
+        );
+        assert_eq!(
+            answer["efforts"],
+            json!([{ "id": "off", "name": "Off" }, { "id": "minimal", "name": "Minimal" },
+                { "id": "low", "name": "Low" }, { "id": "medium", "name": "Medium" },
+                { "id": "high", "name": "High" }, { "id": "xhigh", "name": "Extra High" },
+                { "id": "max", "name": "Max" }])
+        );
+        assert_eq!(
+            answer["effort"],
+            json!({ "id": "high", "source": { "layer": "user", "file": SETTINGS } })
+        );
+        assert!(answer.get("speeds").is_none() && answer.get("modelMenu").is_none());
+
+        // The model's own level comes first.
+        fs::write(
+            scratch.settings(),
+            r#"{"defaultProvider":"lab","defaultModel":"deep","defaultThinkingLevel":"high",
+                "modelThinkingLevels":{"lab/deep":"xhigh"}}"#,
+        )
+        .expect("settings");
+        assert_eq!(
+            read(&scratch.params()).expect("read")["effort"]["id"],
+            "xhigh"
+        );
+
+        // Nothing set: the default of the model in use.
+        fs::write(
+            scratch.settings(),
+            r#"{"defaultProvider":"lab","defaultModel":"thinker"}"#,
+        )
+        .expect("settings");
+        assert_eq!(
+            read(&scratch.params()).expect("read")["effort"],
+            json!({ "id": "medium", "source": { "layer": "default" } })
+        );
+    }
+
+    #[test]
+    fn a_built_in_or_unknown_provider_in_use_lists_no_models() {
+        let scratch = Scratch::new();
+        fs::write(scratch.models(), LAB).expect("models");
+        for settings in [
+            // A built-in provider keeps its catalog beside what models.json adds.
+            r#"{"defaultProvider":"anthropic","defaultModel":"extra"}"#,
+            // A provider models.json does not configure, or none at all.
+            r#"{"defaultProvider":"openai","defaultModel":"gpt-6.2-sol"}"#,
+            r#"{"defaultModel":"thinker","defaultThinkingLevel":"low"}"#,
+        ] {
+            fs::write(scratch.settings(), settings).expect("settings");
+            let answer = read(&scratch.params()).expect("read");
+            check_snapshot(&answer);
+            assert_eq!(answer["models"], json!([]), "{settings}");
+            assert_eq!(answer["efforts"].as_array().map(Vec::len), Some(7));
+        }
+        // Without models.json or settings.json, the levels are still offered
+        // and Pi's default is in use.
+        let empty = Scratch::new();
+        let answer = read(&empty.params()).expect("read");
+        check_snapshot(&answer);
+        assert_eq!(answer["models"], json!([]));
+        assert_eq!(
+            answer["effort"],
+            json!({ "id": "medium", "source": { "layer": "default" } })
+        );
+    }
+
+    #[test]
+    fn level_edits_keep_the_rest_of_settings_json_as_it_was() {
+        let scratch = Scratch::new();
+        // As Pi writes it: two spaces, no line break at the end.
+        let text = |level: &str, model: &str| {
+            format!(
+                "{{\n  \"theme\": \"dark\",\n  \"defaultProvider\": \"lab\",\n  \"defaultModel\": \"{model}\",\n  \"defaultThinkingLevel\": \"{level}\",\n  \"enabledModels\": [\n    \"lab/*\"\n  ]\n}}"
+            )
+        };
+        fs::write(scratch.settings(), text("high", "thinker")).expect("settings");
+        let set = |change: Value| {
+            scratch
+                .edit(SETTINGS, &scratch.settings(), change)
+                .map(|answer| answer["changed"] == true)
+        };
+        assert_eq!(
+            set(json!({ "op": "setEffort", "effort": "low" })).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            fs::read_to_string(scratch.settings()).expect("settings"),
+            text("low", "thinker")
+        );
+        assert_eq!(
+            set(json!({ "op": "setEffort", "effort": "low" })).ok(),
+            Some(false)
+        );
+        // A model and its level together.
+        assert_eq!(
+            set(json!({ "op": "setModel", "model": "deep", "effort": "xhigh" })).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            fs::read_to_string(scratch.settings()).expect("settings"),
+            text("xhigh", "deep")
+        );
+        // A model alone keeps the level.
+        assert_eq!(
+            set(json!({ "op": "setModel", "model": "thinker" })).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            fs::read_to_string(scratch.settings()).expect("settings"),
+            text("xhigh", "thinker")
+        );
+
+        // A model with a level of its own: that entry changes, the global
+        // level stays.
+        fs::write(
+            scratch.settings(),
+            "{\n  \"defaultProvider\": \"lab\",\n  \"defaultModel\": \"thinker\",\n  \"defaultThinkingLevel\": \"low\",\n  \"modelThinkingLevels\": {\n    \"lab/thinker\": \"high\"\n  }\n}\n",
+        )
+        .expect("settings");
+        assert_eq!(
+            set(json!({ "op": "setEffort", "effort": "minimal" })).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            fs::read_to_string(scratch.settings()).expect("settings"),
+            "{\n  \"defaultProvider\": \"lab\",\n  \"defaultModel\": \"thinker\",\n  \"defaultThinkingLevel\": \"low\",\n  \"modelThinkingLevels\": {\n    \"lab/thinker\": \"minimal\"\n  }\n}\n"
+        );
+        let answer = read(&scratch.params()).expect("read");
+        assert_eq!(answer["effort"]["id"], "minimal");
+
+        // Levels Pi does not have are refused, and nothing is written.
+        let before = fs::read_to_string(scratch.settings()).expect("settings");
+        for change in [
+            json!({ "op": "setEffort", "effort": "ultra" }),
+            json!({ "op": "setEffort" }),
+            json!({ "op": "setEffort", "effort": 3 }),
+            json!({ "op": "setModel", "model": "deep", "effort": "" }),
+        ] {
+            assert!(set(change.clone()).is_err(), "{change}");
+        }
+        assert_eq!(
+            fs::read_to_string(scratch.settings()).expect("settings"),
+            before
+        );
+    }
+
+    /// Reads this computer's Pi configuration and prints only counts: the
+    /// answer passes Core's checks and leaks no key or header value, an edit
+    /// would write each file back byte for byte, and reading changed no byte.
+    ///
+    /// `cargo test real_configuration -- --ignored --nocapture`, with
+    /// `PI_CODING_AGENT_DIR` set when Pi's agent directory is not
+    /// `~/.pi/agent`.
+    #[test]
+    #[ignore = "reads the Pi configuration of this computer"]
+    fn real_configuration_lists_models_and_levels_and_changes_nothing() {
+        let directory = std::env::var_os("PI_CODING_AGENT_DIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".pi/agent")))
+            .expect("an agent directory");
+        let models = directory.join("models.json");
+        let settings = directory.join("settings.json");
+        let bytes = |path: &Path| fs::read(path).ok();
+        let before = (bytes(&models), bytes(&settings));
+        let params = json!({ "agentID": AGENT, "files": [
+            { "id": MODELS, "path": models, "exists": models.exists() },
+            { "id": SETTINGS, "path": settings, "exists": settings.exists() },
+        ] });
+        let answer = read(&params).unwrap_or_else(|error| panic!("{error:?}"));
+        check_snapshot(&answer);
+
+        // No key or header value of models.json appears in the answer.
+        let shown = answer.to_string();
+        let file: Value = before
+            .0
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice(bytes).ok())
+            .unwrap_or(Value::Null);
+        let mut secrets = 0;
+        for (_, provider) in file["providers"].as_object().into_iter().flatten() {
+            let headers = provider["headers"].as_object().into_iter().flatten();
+            for value in std::iter::once(&provider["apiKey"]).chain(headers.map(|(_, v)| v)) {
+                if let Some(value) = value.as_str().filter(|value| value.len() >= 8) {
+                    secrets += 1;
+                    assert!(!shown.contains(value), "a value leaked");
+                }
+            }
+        }
+
+        // An edit writes everything it does not change back as it was.
+        let mut identical = 0;
+        let mut present = 0;
+        for text in [&before.0, &before.1].into_iter().flatten() {
+            present += 1;
+            let text = String::from_utf8(text.clone()).expect("UTF-8");
+            let root = object_text(&text).expect("a JSON object");
+            if json_text(Value::Object(root), &text) == text {
+                identical += 1;
+            }
+        }
+        assert_eq!(
+            identical, present,
+            "a file would not be written back as it was"
+        );
+        assert_eq!((bytes(&models), bytes(&settings)), before, "a file changed");
+
+        let count = |key: &str| answer[key].as_array().map_or(0, Vec::len);
+        let listed_levels: usize = answer["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|model| model.get("efforts").is_some())
+            .count();
+        println!(
+            "providers {}, models {} ({listed_levels} take levels), efforts {}, effort in use {}, \
+             model set {}, provider set {}, values checked {secrets}, files rewritten identically {identical}/{present}",
+            count("providers"),
+            count("models"),
+            count("efforts"),
+            u8::from(answer.get("effort").is_some()),
+            u8::from(answer.get("model").is_some()),
+            u8::from(answer.get("provider").is_some()),
+        );
     }
 }

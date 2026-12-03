@@ -17,6 +17,7 @@ mod configuration;
 mod core_cache;
 mod images;
 mod launch;
+mod models;
 mod providers;
 mod records;
 mod session;
@@ -111,6 +112,16 @@ mod tests {
             agent["native"]["imageTypes"].as_array().map(Vec::len),
             Some(4)
         );
+        // `pi --session <id>` opens a recorded session in the terminal (Pi
+        // 1.8.0 `--help`: "Open a session by file path or full/partial ID");
+        // Core refuses resume arguments that do not name the session.
+        assert_eq!(
+            agent["terminal"]["resumeArguments"],
+            json!(["--session", "${sessionID}"])
+        );
+        let mut unnamed = manifest.clone();
+        unnamed["agents"][0]["terminal"]["resumeArguments"] = json!(["--session"]);
+        assert!(lithe_plugin_manifest::validate_manifest_value(unnamed).is_err());
         let sources = agent["sessionSources"].as_array().expect("sources");
         assert_eq!(sources.len(), records::SOURCES.len());
         for (source, id) in sources.iter().zip(records::SOURCES) {
