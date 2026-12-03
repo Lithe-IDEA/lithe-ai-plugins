@@ -361,6 +361,38 @@ fn real_sessions_pass_cores_checks() {
     );
     assert_eq!(report.files_failed, 0);
 
+    // How many subagent files start with history inherited from the thread
+    // they forked from, and how many records that history holds; the scan
+    // skips those records.
+    let (mut fork_files, mut inherited) = (0, 0);
+    for dir in ["sessions", "archived_sessions"] {
+        let found = discover(&SessionSource {
+            root: home.join(dir),
+            include: vec!["**/*.jsonl".into()],
+        })
+        .expect("discover");
+        for file in found.files {
+            let text = fs::read_to_string(&file).expect("session file");
+            let mut lines = text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok());
+            let Some(start) = lines
+                .next()
+                .and_then(|first| first["payload"]["subagent_history_start_ordinal"].as_u64())
+            else {
+                continue;
+            };
+            fork_files += 1;
+            inherited += lines
+                .filter(|line| {
+                    line["ordinal"].as_u64().is_some_and(|at| at < start)
+                        || line["metadata"]["inherited_user_message"] == true
+                })
+                .count();
+        }
+    }
+    println!("fork files {fork_files}: inherited records {inherited}");
+
     // How many sessions and calls carry each field, so a field the CLI
     // renamed shows as a count that dropped.
     let (mut sessions, mut cwd, mut title, mut version, mut forked, mut offset) =

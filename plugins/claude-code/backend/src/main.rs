@@ -27,6 +27,8 @@ mod text;
 mod translate;
 mod usage;
 
+use std::sync::Arc;
+
 use lithe_plugin_sdk::{Backend, Context, SdkError};
 
 use crate::session::ClaudeSession;
@@ -47,6 +49,9 @@ fn note(context: &Context, code: &str, count: u64) {
 fn backend() -> Result<Backend, SdkError> {
     let mut backend = Backend::new("claude-code").version(env!("CARGO_PKG_VERSION"));
     let diagnostics = backend.handle().diagnostics();
+    // `setModelMenu` needs the extra models the latest read found.
+    let editor = Arc::new(providers::Providers::default());
+    let reader = editor.clone();
     backend
         .function("claude.launch", |params, _| launch::launch(&params))?
         .function(SCAN, |params, _| records::scan(&params))?
@@ -68,9 +73,9 @@ fn backend() -> Result<Backend, SdkError> {
         .function(configuration::EDIT, |params, _| {
             configuration::edit(&params)
         })?
-        .function(providers::READ, |params, _| providers::read(&params))?
-        .function(providers::EDIT, |params, context| {
-            providers::edit(&params, &context.credentials())
+        .function(providers::READ, move |params, _| reader.read(&params))?
+        .function(providers::EDIT, move |params, context| {
+            editor.edit(&params, &context.credentials())
         })?
         .on_agent_sessions(move |start, handle| {
             ClaudeSession::start(start, handle, diagnostics.clone())

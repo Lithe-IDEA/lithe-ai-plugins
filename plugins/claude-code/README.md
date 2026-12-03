@@ -37,7 +37,7 @@
 > [#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)（清单的 `terminal.resumeArguments`，`scan` 回答子代理线程 `threads`）和
 > [#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)（`providers.read` 列出模型、推理强度、速度和 `/model` 菜单，修改 `setEffort`、`setSpeed`、`setModelMenu`，`setModel` 带上推理强度和速度）。
 > #262 和 #263 还没有发布的桌面端版本包含（0.8.26 固定的 Core 是 `362cb813`），要用这个 Core 提交或更新的 Core 构建的桌面端。
-> 按 Claude Code 2.1.332 的真实输出核对过，模型与供应商按 2.1.333 核对；子代理线程、继续会话的参数、模型清单、推理强度、速度和 `/model` 菜单
+> 按 Claude Code 2.1.332 的真实输出核对过，模型与供应商按 2.1.333 核对；子代理线程、继续会话的参数、模型清单、订阅的额外模型、推理强度、速度和 `/model` 菜单
 > 按本机 Claude Code 2.1.335 的会话文件、`claude --help` 和程序里的设置说明核对。
 
 ## 功能
@@ -53,7 +53,7 @@
 | 会话记录 | 读 `~/.claude/projects/**/*.jsonl`（设置了 `CLAUDE_CONFIG_DIR` 时也读 `$CLAUDE_CONFIG_DIR/projects`），给 Lithe 的用量统计、历史列表和全文搜索：每次模型调用的模型、输入、输出、缓存读取和 5 分钟、1 小时缓存写入；会话标题、工作目录和 CLI 版本；子代理的调用归到它所在的会话，Lithe 要线程时（`threads`）另报每个子代理线程：线程 ID（`agentId`）、类别（CLI 记下的 `agentType`，没有时取启动它的 `Agent` 调用的 `subagent_type`）、启动它的线程（子代理里再启动的子代理）、开始和最后改动的时间，以及标题（启动它时给的任务，即子代理文件里第一句回答之前的提示词；从上下文分叉出来的子代理没有自己的任务，不给标题） |
 | 资源库 | Lithe 的 Agent 资源库（指令、技能、MCP 服务器、Hooks）读到 Claude Code 现在的用户配置：`~/.claude.json`（设置了 `CLAUDE_CONFIG_DIR` 时是它下面的 `.claude.json`）顶层 `mcpServers` 里的 MCP 服务器，用户 `settings.json` 的 `hooks` 里的命令 Hook，以及 `enabledPlugins` 打开的 Claude Code 插件带来的 MCP 服务器、Hook 和技能（标出来自哪个插件，只显示，不修改）。用户在资源库里给 Claude Code 加上或删掉一个 MCP 服务器或 Hook 时，插件改 Claude Code 自己的配置文件，其余内容、键的顺序、缩进和数字的写法原样保留。指令写进 `CLAUDE.md`、读用户自己的技能和把资源库的技能链接进 `~/.claude/skills` 由 Core 完成，不经后端 |
 | 模型与供应商 | Lithe 的 AI 管理窗口读到 Claude Code 用户 `settings.json` 里的模型（`env` 块的 `ANTHROPIC_MODEL` 优先于 `model`）、当前供应商（`env` 块里按 Claude Code 的顺序第一个打开的 `CLAUDE_CODE_USE_*`，都没有时是 Anthropic 自己的接口，`ANTHROPIC_BASE_URL` 把它换成自定义接口）、Claude Code 的 7 个内置供应商（Anthropic、Amazon Bedrock、Microsoft Foundry、Claude Platform on AWS、Claude Platform on Google Cloud、Amazon Bedrock (Mantle)、Google Vertex AI，块里设了它们的接口地址变量时带上地址）和 `ANTHROPIC_BASE_URL` 这个自定义接口（地址、有没有密钥、`ANTHROPIC_CUSTOM_HEADERS` 里的请求头名），以及用 Anthropic 账号登录时的邮箱。Claude Code 只认一个自定义接口，所以用户保存的自定义供应商列表（名字、地址、模型）由 Lithe 记，密钥由插件存进系统凭据（只写不读回）；用户在 Lithe 里加、改、删保存的供应商，切换到其中一个或切回 Anthropic，或换模型、推理强度和速度时，插件改 `settings.json` 的 `env` 块、`model`、`modelSettings` 和 `fastMode`，其余内容、键的顺序和缩进原样保留 |
-| 模型清单、推理强度、速度和菜单 | 用 Anthropic 自己的接口（`env` 块没有打开 `CLAUDE_CODE_USE_*`，也没有 `ANTHROPIC_BASE_URL`）时，AI 管理窗口列出 Claude Code 的系列别名 `opus`、`sonnet`、`haiku`、`fable` 和用户在 `modelPicker.options` 里自己加的行，带推理强度（Low、Medium、High、Extra high）、速度（Standard，Opus 和 Fable 另有 Fast）和上下文窗口；当前推理强度来自 `modelSettings.<模型>.effortLevel`，速度来自 `fastMode`。用别的供应商时别名指向别的版本，不列模型，Lithe 就不限制设哪个模型。用户在 Lithe 里隐藏、显示模型时，插件改 `modelPicker`，让 Claude Code 自己的 `/model` 菜单也只列显示的模型 |
+| 模型清单、推理强度、速度和菜单 | 用 Anthropic 自己的接口（`env` 块没有打开 `CLAUDE_CODE_USE_*`，也没有 `ANTHROPIC_BASE_URL`）时，AI 管理窗口列出 Claude Code 的系列别名 `opus`、`sonnet`、`haiku`、`fable`，订阅带来的额外模型（`.claude.json` 的 `additionalModelOptionsCache`，供应商标成 `firstParty`），和用户在 `modelPicker.options` 里自己加的行，别名带推理强度（Low、Medium、High、Extra high）、速度（Standard，Opus 和 Fable 另有 Fast）和上下文窗口；当前推理强度来自 `modelSettings.<模型>.effortLevel`，旧模型和不是 Claude 模型名的模型没存时用顶层的 `effortLevel`（和 CLI 一样），速度来自 `fastMode`。用别的供应商时别名指向别的版本，不列模型，Lithe 就不限制设哪个模型。用户在 Lithe 里隐藏、显示模型时，插件改 `modelPicker`，让 Claude Code 自己的 `/model` 菜单也只列显示的模型 |
 
 只显示主对话：子代理（`Agent` 工具，旧版叫 `Task`）运行时的消息不进窗口，`Agent` 调用本身显示成一次工具调用。
 
@@ -68,7 +68,7 @@
   `provider:<供应商 ID>`（ID 最长 119 字节）。只在用户切换到这个供应商、或改正在用的供应商时，后端取出密钥写进
   `settings.json` 的 `env.ANTHROPIC_AUTH_TOKEN`；回答里只有 `keySet`（`env` 块里有没有非空的 `ANTHROPIC_AUTH_TOKEN`
   或 `ANTHROPIC_API_KEY`），密钥不进回答、错误和日志。卸载插件时宿主删掉这些凭据，停用和更新时保留。
-  `~/.claude.json` 里还有登录的账号、邮箱和每个项目的历史，插件只取顶层的 `mcpServers`，模型与供应商另取 `oauthAccount.emailAddress` 作为账号标签（只在用 Anthropic 账号登录、`settings.json` 的 `env` 块没配密钥变量和 `apiKeyHelper` 时给出）；修改时其余内容原样写回，不看也不输出。
+  `~/.claude.json` 里还有登录的账号、邮箱和每个项目的历史，插件只取顶层的 `mcpServers`，模型与供应商另取 `oauthAccount.emailAddress` 作为账号标签（只在用 Anthropic 账号登录、`settings.json` 的 `env` 块没配密钥变量和 `apiKeyHelper` 时给出）、`additionalModelOptionsCache` 里额外模型的 ID、名字和说明，以及判断顶层推理强度管不管某个模型用的 `firstStartVersion` 有没有和 `unpinOpus47LaunchEffort` 这类开关；模型与供应商只读这个文件，从不写它；资源库修改它时其余内容原样写回，不看也不输出。
 - **资源库只拿到名字，不拿到值。** MCP 服务器给出名称、传输方式、命令、参数和地址；`env` 只给环境变量名，`headers` 只给请求头名，
   值都不输出。Hook 给出事件、匹配条件、命令和超时。技能给出名称和 `SKILL.md` 开头 frontmatter 里的 `description`，不含其余内容。
   命令和参数只在本机的资源库里显示，不写进日志。
@@ -87,7 +87,7 @@
 | `agents.native` | 在 Agent 工具窗口里运行原生会话（`claude.launch` 给出命令行，后端翻译 stream-json） |
 | `agents.run` | 在终端里运行 `claude` 和 `claude update` |
 | `agents.sessions.read` | 用户在 **设置 → AI → Agent** 里打开“读取会话文件”后，Core 读取会话文件，交给 `claude.sessions.scan` 和 `claude.sessions.read` 解析 |
-| `agents.configuration` | 用户允许后，Core 读写 Claude Code 的 `CLAUDE.md`、把资源库的技能链接进 Claude Code 的技能目录；后端经 `claude.configuration.read` 读 `.claude.json` 和 `settings.json`，经 `claude.configuration.edit` 改它们的暂存副本；模型与供应商经 `claude.providers.read` 读 `settings.json`（账号标签读 `.claude.json`），经 `claude.providers.edit` 改 `settings.json` 的暂存副本 |
+| `agents.configuration` | 用户允许后，Core 读写 Claude Code 的 `CLAUDE.md`、把资源库的技能链接进 Claude Code 的技能目录；后端经 `claude.configuration.read` 读 `.claude.json` 和 `settings.json`，经 `claude.configuration.edit` 改它们的暂存副本；模型与供应商经 `claude.providers.read` 读 `settings.json`（账号标签、订阅的额外模型和顶层推理强度的适用条件读 `.claude.json`，只读），经 `claude.providers.edit` 改 `settings.json` 的暂存副本 |
 | `backend.launch` | 启动后端 |
 | `commands.install` | 用户在插件管理里确认后，用 npm 安装 `claude`（`commandInstallers`），不做别的 |
 | `credentials.store` | 存、取、删用户给 Lithe 保存的供应商填的密钥（键名 `provider:<供应商 ID>`），只在本插件自己的命名空间里 |
@@ -152,11 +152,18 @@
   - 换模型写 `model`；模型写在 `env` 块的 `ANTHROPIC_MODEL` 里时，Core 不让单独改模型（它会盖过 `model`）。
   
   Claude Code 只有一种协议，保存的供应商的 `protocol` 不写进配置。`settings.json` 解析不了时只显示，不修改。改文件前 Core 会备份，`settings.json` 的备份里可能有密钥，只留在本机的 Lithe 资源库目录。
-- 模型清单（`claude.providers.read` 的 `models`、`efforts`、`speeds`、`modelMenu`）：Claude Code 没有能读的模型清单文件或缓存，内置阵容随订阅、
+- 模型清单（`claude.providers.read` 的 `models`、`efforts`、`speeds`、`modelMenu`）：Claude Code 没有能读的内置阵容清单文件，内置阵容随订阅、
   供应商和版本变化，只在程序里，所以清单由插件维护在 `backend/src/models.rs` 的 `ALIASES`（照 Claude Code 2.1.335）：四个系列别名
   `opus`、`sonnet`、`haiku`、`fable`（`--model` 和 `model` 都接受），各自的推理强度、有没有快速模式和上下文窗口照 2.1.335 内置目录里它们在
   Anthropic 自己的接口上指向的模型（`claude-opus-5-5`、`claude-sonnet-5-5`、`claude-haiku-5-5`、`claude-fable-5-2`）。
-  用户在 `settings.json` 的 `modelPicker.options` 里自己写的行（`{model, label?, description?, behavesAs?}`）排在别名后面，
+  别名后面是订阅带来的额外模型：CLI 用 Anthropic 账号登录后把服务器给的行存在 `.claude.json` 的 `additionalModelOptionsCache`
+  （`{value, label, description, disabled?}`），`/model` 菜单把 `value` 是模型 ID、没停用的行排在内置阵容后面。插件照样列出，
+  ID 是 `value`，名字是 `label`，说明是 `description`，`provider` 是 `firstParty`（契约的模型条目没有“来源”字段，用它标出来自订阅）；
+  不给推理强度和速度，因为缓存里没有。和内置阵容是同一个模型的行（别名本身、它指向的模型、带 `[1m]` 或日期后缀的写法）CLI 不另列，
+  插件也不列；`modelPicker` 替换内置阵容时 CLI 不列额外模型，插件也只在 `modelMenu` 里回答有行的那些。这些按 2.1.335 用合成的
+  `.claude.json` 跑 `initialize` 核对过。CLI 在服务器下发完整模型目录的运行模式里另算菜单，那份目录不落盘，插件看不到，这时 Lithe
+  列出的和 `/model` 可能不同。`.claude.json` 读不了或解析不了时只列别名和用户的行。
+  用户在 `settings.json` 的 `modelPicker.options` 里自己写的行（`{model, label?, description?, behavesAs?}`）排在最后，
   `model` 或 `behavesAs` 是这四个模型之一时照它给出推理强度和速度，否则只给名字和说明。
   列出模型后 Core 只接受列出的模型，要在 Lithe 里换成完整的模型 ID 时，先把它加进 `modelPicker.options`。用别的供应商时不列模型。
   Claude Code 升级后，在 `claude --help` 和程序里的设置说明（`modelSettings`、`fastMode`、`modelPicker` 的说明）里核对别名、
@@ -164,14 +171,24 @@
 - 推理强度保存在 `modelSettings.<模型>.effortLevel`（`low`、`medium`、`high`、`xhigh`；`max` 不能保存），键是模型的规范名：
   别名换成它指向的模型，完整 ID 去掉 `[1m]` 和日期后缀，CLI 的 `/effort` 也写这里。`env` 块里的 `CLAUDE_CODE_EFFORT_LEVEL` 盖过它，
   这时当前值的来源是这个变量，Lithe 不让改。没设模型、在别的供应商上用别名、模型 ID 不是 `claude-` 开头时规范名不确定，
-  不回答当前推理强度，修改时拒绝（`claude.providers.effortNeedsModel`）。顶层的 `effortLevel` 只对旧模型生效，不读也不写。
+  不回答当前推理强度，修改时拒绝（`claude.providers.effortNeedsModel`）。
+  用户设置顶层的 `effortLevel` CLI 还在读（2.1.335），但只给两类模型用，而且排在它们自己的 `modelSettings` 后面：一是旧模型
+  （`models.rs` 的 `LEGACY_EFFORT_MODELS`，如 `claude-opus-4-6`、`claude-sonnet-4-6`），其中 `claude-opus-4-7`、`claude-opus-4-8`、
+  `claude-fable-5` 在较早装的 Claude Code（`.claude.json` 没有 `firstStartVersion`）里固定用自己的默认值，除非对应的
+  `unpin…LaunchEffort` 是 `true`；二是不是 Claude 模型名的模型（如别的供应商上的 `glm-5`），先看 `modelSettings` 里去掉 `[1m]` 和
+  日期后缀后同名的项，再用顶层的值。插件按这个先后回答当前推理强度，来源是用户设置。顶层的值只认 `low`、`medium`、`high`、`xhigh`。
+  修改和 CLI 的 `/effort` 一样只写 `modelSettings.<模型>`，不动顶层的值：CLI 先读 `modelSettings`，所以写入后这个模型按新值，
+  顶层的值继续管别的旧模型，两处不会给同一个模型两个生效值。插件不读项目、本地和管理员下发的设置层，那里的 `effortLevel` 会盖过用户设置。
 - 速度是顶层的 `fastMode`：换成 Fast 写 `true`，换回 Standard 时只在原来是 `true` 时写 `false`。`env` 块里的
   `CLAUDE_CODE_DISABLE_FAST_MODE` 打开时速度是 Standard，来源是这个变量。`setModel` 带着推理强度和速度时，模型、推理强度和速度一起写。
 - `/model` 菜单是 `modelPicker`：`replaceBuiltInOptions: true` 时菜单只有 Default 和 `options` 里的行，否则这些行排在内置阵容后面，
   所以只在替换内置阵容时回答有行的那些模型，否则回答全部列出的模型。用户在 Lithe 里隐藏模型时（`setModelMenu`），插件打开
-  `replaceBuiltInOptions`，按列出的顺序为每个显示的模型留下原来的行，没有行的别名加一行 `{model, label}`，CLI 不认的行原样留在后面；
-  四个别名都显示时去掉 `replaceBuiltInOptions` 和插件加的别名行，`modelPicker` 空了就整个去掉。用户自己写的行不删：要藏它的模型时拒绝
-  （`claude.providers.menuRowKept`），要用户在 `settings.json` 里自己删。
+  `replaceBuiltInOptions`，按列出的顺序为每个显示的模型留下原来的行，没有行的别名和额外模型加一行 `{model, label}`（名字是别名或额外模型的名字），
+  CLI 不认的行原样留在后面；四个别名和全部额外模型都显示时去掉 `replaceBuiltInOptions` 和插件加的行，`modelPicker` 空了就整个去掉。
+  用户自己写的行不删：要藏它的模型时拒绝（`claude.providers.menuRowKept`），要用户在 `settings.json` 里自己删。
+  `claude.providers.edit` 只拿到 `settings.json`，所以后端在内存里记着最近一次 `claude.providers.read` 读到的额外模型（不写盘）；
+  Core 每次修改前都先读一遍，平常总是记着的。万一后端重启后还没读过，插件不知道有没有藏着的额外模型：照样按显示的模型写行，
+  但不撤掉 `replaceBuiltInOptions`，宁可菜单保持替换，也不把藏着的模型放回来；下次读过后再全部显示就会撤掉。
 - 指令写进 Claude Code 目录下的 `CLAUDE.md`。
 
 ## 诊断日志
@@ -243,13 +260,16 @@ node --test scripts/package/*.test.mjs         # 核对 dist/ 里的每个包
 - 资源库修改：改 MCP 服务器和 Hook 后，`.claude.json` 的账号、项目历史、键的顺序、缩进、末尾不换行和 17 位有效数字的数都不变，
   空的组和事件被去掉，没有文件时新建；Core 不会发的请求被拒；
 - 模型与供应商：回答先过一遍照抄 Core 的检查；示例 `env` 块里放了令牌、请求头值、带密码和查询串的地址，回答里只有名字，带凭据的地址不给；开关变量按 Claude Code 的顺序选中供应商；账号邮箱只在用 Anthropic 账号时给出；保存的供应商用内存里的假凭据和合成密钥 `test-key-not-real` 走一遍加、切换、改、清密钥、删和切回 Anthropic，密钥只出现在凭据和 `settings.json` 里，不出现在任何回答和错误里，切回 Anthropic 只删两个变量；凭据失败时什么都不改，写文件失败时凭据改回原样；改完键的顺序和缩进不变，再读一遍能看到改动；做不到的修改被拒；清单声明的每种修改都有处理；
-- 模型清单、推理强度、速度和菜单：用 Anthropic 自己的接口时列出四个别名和用户的 `modelPicker` 行，别的供应商不列；换推理强度、速度和带着它们换模型后 `settings.json` 的其余内容、键的顺序和缩进不变；隐藏、再显示模型时 `/model` 菜单跟着变，全部显示后文件回到原样，用户自己写的行不删。
+- 模型清单、推理强度、速度和菜单：用 Anthropic 自己的接口时列出四个别名和用户的 `modelPicker` 行，别的供应商不列；换推理强度、速度和带着它们换模型后 `settings.json` 的其余内容、键的顺序和缩进不变；隐藏、再显示模型时 `/model` 菜单跟着变，全部显示后文件回到原样，用户自己写的行不删；
+- 额外模型：合成的 `additionalModelOptionsCache` 里，和别名同一个模型的行、停用的行、`value` 不是字符串的行和重复的行不列，其余按 CLI 的先后排在别名和用户的行之间，`.claude.json` 一个字节都不变；替换内置阵容时、用别的供应商时和 `.claude.json` 解析不了时不列；藏起、再显示额外模型时菜单跟着变、文件回到原样，后端没读过时不撤掉替换；
+- 顶层推理强度：旧模型和不是 Claude 模型名的模型没存时用顶层的值，现在的模型不用，`max` 不认，`env` 变量盖过它，较早装的 Claude Code 固定的三个模型按 `.claude.json` 的开关；换推理强度只写 `modelSettings`，顶层的值不变，读回的是新值。
 
 Claude Code 改了会话文件或配置格式时，用本机的真实数据再跑一次（只输出计数和错误码，不输出路径、名称或内容）：
 
 ```bash
 cd backend && CLAUDE_SESSIONS_DIR=~/.claude/projects cargo test real_sessions -- --ignored --nocapture
 cd backend && cargo test real_configuration -- --ignored --nocapture
+cd backend && cargo test real_providers -- --ignored --nocapture
 ```
 
 配置的测试和 Claude Code 一样读 `CLAUDE_CONFIG_DIR`，没设时读 `~/.claude.json` 和 `~/.claude`。它核对：账号、密钥、环境变量和请求头的值

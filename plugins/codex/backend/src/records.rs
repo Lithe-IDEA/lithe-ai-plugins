@@ -23,6 +23,17 @@
 //! to do reaches it in developer messages or a fixed review template, so no
 //! title is reported.
 //!
+//! A subagent's file may start with what it inherited from the thread it
+//! forked from: Codex copies the parent's records into the child's file and
+//! names, in `session_meta.subagent_history_start_ordinal`, the first record
+//! ordinal (each record's `ordinal`) that is the child's own; the records
+//! before it "are inherited model context and stay out of child turn/item
+//! projection". A child that does not fork may still be given some of its
+//! parent's messages, each marked `metadata.inherited_user_message`. Both
+//! are the parent's own conversation, already recorded in the parent's file,
+//! so a subagent's scan skips them: the session's search would show them
+//! twice.
+//!
 //! Scanning never reads anything but the lines Core hands over, and the
 //! state it keeps between chunks holds only IDs, model settings, flags and
 //! the token counts of the open turn's call.
@@ -94,6 +105,8 @@ fn token_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 struct State {
     session: Option<String>,
     thread: Option<String>,
+    /// The first record ordinal a subagent's file holds of its own.
+    history_start: Option<u64>,
     started: bool,
     titled: bool,
     items: bool,
@@ -156,6 +169,7 @@ impl State {
         Self {
             session: id("session"),
             thread: id("thread"),
+            history_start: value["historyStart"].as_u64(),
             started: value["started"] == true,
             titled: value["titled"] == true,
             items: value["items"] == true,
@@ -189,6 +203,9 @@ impl State {
                 state[key] = value.as_str().into();
             }
         }
+        if let Some(start) = self.history_start {
+            state["historyStart"] = start.into();
+        }
         if !self.seen.is_empty() {
             state["seen"] = json!(self.seen);
         }
@@ -202,6 +219,19 @@ impl State {
     /// which this file does not describe.
     fn subagent(&self) -> bool {
         self.thread.is_some()
+    }
+
+    /// Whether `line` of a subagent's file is what it inherited from the
+    /// thread it forked from rather than its own.
+    fn inherited(&self, line: &Value) -> bool {
+        if !self.subagent() {
+            return false;
+        }
+        let before_start = self
+            .history_start
+            .zip(line["ordinal"].as_u64())
+            .is_some_and(|(start, ordinal)| ordinal < start);
+        before_start || line["metadata"]["inherited_user_message"] == true
     }
 }
 
@@ -256,6 +286,9 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
         else {
             continue;
         };
+        if state.inherited(&line) {
+            continue;
+        }
         let at = string(&line, "timestamp").and_then(timestamp_ms);
         scan_line(&mut state, &mut chunk, &line, at, range);
         if let (Some(at), Some(_)) = (at, &state.session) {
@@ -407,6 +440,7 @@ fn meta(state: &mut State, chunk: &mut Chunk, payload: &Value) {
     state.session = Some(session.to_string());
     state.thread = (thread != session).then(|| thread.to_string());
     state.provider = token_of(payload, "model_provider").map(str::to_string);
+    state.history_start = payload["subagent_history_start_ordinal"].as_u64();
     if state.subagent() {
         chunk.thread = subagent_thread(payload, session, thread);
         return;
@@ -1341,6 +1375,160 @@ mod tests {
                 "cwd": "/w/app", "cli_version": "0.173.0", "source": { "subagent": subagent },
                 "thread_source": "subagent", "base_instructions": { "text": "never-read" } }),
         )
+    }
+
+    /// `value` as a paginated record numbered `ordinal`.
+    fn ordered(ordinal: u64, mut value: Value) -> Value {
+        value["ordinal"] = ordinal.into();
+        value
+    }
+
+    /// A message response item; `inherited` marks it copied from the parent.
+    fn message(at: &str, role: &str, text: &str, inherited: bool) -> Value {
+        let mut value = line(
+            at,
+            "response_item",
+            json!({ "type": "message", "role": role,
+                "content": [{ "type": "output_text", "text": text }] }),
+        );
+        if inherited {
+            value["metadata"] = json!({ "client_authored": false, "inherited_user_message": true });
+        }
+        value
+    }
+
+    fn span_texts(answer: &Value) -> Vec<String> {
+        answer["spans"]
+            .as_array()
+            .expect("spans")
+            .iter()
+            .map(|span| span["text"].as_str().expect("text").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_forked_subagent_skips_the_history_it_inherited() {
+        // A forked agent's file the way Codex 0.173 writes it: its own
+        // session_meta names the first record of its own, and the parent's
+        // records come before it, with the parent's session_meta.
+        let mut meta = subagent_meta(
+            "2026-11-28T00:00:10.000Z",
+            SUB,
+            S,
+            json!({ "thread_spawn": { "parent_thread_id": S, "depth": 1, "agent_role": "worker" } }),
+        );
+        meta["payload"]["forked_from_id"] = S.into();
+        meta["payload"]["history_mode"] = "paginated".into();
+        meta["payload"]["subagent_history_start_ordinal"] = 5.into();
+        let file = [
+            ordered(0, meta),
+            ordered(
+                1,
+                line(
+                    "2026-11-28T00:00:10.000Z",
+                    "session_meta",
+                    json!({ "id": S, "session_id": S, "cwd": "/w/app" }),
+                ),
+            ),
+            ordered(
+                2,
+                message("2026-11-28T00:00:10.000Z", "user", "Parent prompt", true),
+            ),
+            ordered(
+                3,
+                message(
+                    "2026-11-28T00:00:10.000Z",
+                    "assistant",
+                    "Parent reply",
+                    true,
+                ),
+            ),
+            // Before the start, even without the mark, a record is the parent's.
+            ordered(
+                4,
+                line(
+                    "2026-11-28T00:00:10.000Z",
+                    "turn_context",
+                    json!({ "turn_id": "tp", "model": "gpt-parent" }),
+                ),
+            ),
+            ordered(
+                5,
+                line(
+                    "2026-11-28T00:00:11.000Z",
+                    "turn_context",
+                    json!({ "turn_id": "t1", "model": "gpt-5.5" }),
+                ),
+            ),
+            ordered(
+                6,
+                message("2026-11-28T00:00:12.000Z", "assistant", "Own reply", false),
+            ),
+            ordered(
+                7,
+                usage_record("2026-11-28T00:00:12.000Z", "resp_own", SUB, 50),
+            ),
+        ];
+        let whole = threads_of(chunk(0, &file), None);
+        assert_eq!(span_texts(&whole), ["Own reply"]);
+        assert_eq!(whole["calls"].as_array().map(Vec::len), Some(1));
+        assert_eq!(whole["calls"][0]["model"], "gpt-5.5");
+        assert_eq!(whole["threads"][0]["kind"], "worker");
+        assert_eq!(whole["threads"][0]["startedAtMs"], 1_795_824_010_000_i64);
+
+        // Split anywhere, the later chunk still knows where the file's own
+        // records start.
+        let first = threads_of(chunk(0, &file[..4]), None);
+        assert_eq!(span_texts(&first), Vec::<String>::new());
+        assert_eq!(first["state"]["historyStart"], 5);
+        let offset = chunk(0, &file[..4])
+            .last()
+            .map(|line| line["offset"].as_u64().unwrap() + line["length"].as_u64().unwrap())
+            .unwrap();
+        let later = threads_of(chunk(offset, &file[4..]), Some(first["state"].clone()));
+        assert_eq!(span_texts(&later), ["Own reply"]);
+
+        // A child that did not fork may still be given its parent's messages,
+        // marked as inherited.
+        let fresh = threads_of(
+            chunk(
+                0,
+                &[
+                    subagent_meta(
+                        "2026-11-28T00:00:20.000Z",
+                        SUB,
+                        S,
+                        json!({ "thread_spawn": { "parent_thread_id": S, "agent_role": "worker" } }),
+                    ),
+                    message("2026-11-28T00:00:20.000Z", "user", "Retained prompt", true),
+                    message("2026-11-28T00:00:21.000Z", "user", "Child task", false),
+                ],
+            ),
+            None,
+        );
+        assert_eq!(span_texts(&fresh), ["Child task"]);
+
+        // The session's own file keeps every message it holds.
+        let main = scan(&params(
+            "sessions",
+            chunk(
+                0,
+                &[
+                    line(
+                        "2026-11-28T00:00:00.000Z",
+                        "session_meta",
+                        json!({ "id": S, "session_id": S, "subagent_history_start_ordinal": 5 }),
+                    ),
+                    ordered(
+                        1,
+                        message("2026-11-28T00:00:01.000Z", "user", "Main prompt", true),
+                    ),
+                ],
+            ),
+            None,
+        ))
+        .expect("scan");
+        assert_eq!(span_texts(&main), ["Main prompt"]);
     }
 
     fn threads_of(lines: Vec<Value>, state: Option<Value>) -> Value {

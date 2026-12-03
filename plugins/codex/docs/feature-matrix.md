@@ -26,7 +26,7 @@
 | `codex-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答和思考摘要、工具调用、计划、审批、用量、额度、取消、继续、切换模型、推理强度、权限档案和审批人，提示带文件、文件夹和图片 | implemented / pending | implemented / pending | 2026-11-29 提示带附件的后端测试通过：图片按 `turn/start` 的 `localImage` 输入传，对照过 Codex 0.172.0 的协议 schema，文件和文件夹以链接写进正文（插件 0.6.0）；2026-11-28 macOS 本地后端测试通过，并用 Codex CLI 0.172.0 在空的 `CODEX_HOME` 下跑通了握手和打开线程（插件 0.1.0）；模型和推理强度的端到端测试通过（插件 0.4.0）；权限档案和审批人的端到端测试通过，按档案开一轮只对照过 Codex 0.172.0 的协议 schema（插件 0.5.0）；还没有在 Lithe 里运行过 |
 | `codex-cli-install` | 找不到 `codex` 时从插件管理用 npm 安装，装好的 `codex` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
 | `codex-terminal` | 在 Lithe 终端里运行 `codex`、`codex update`，用 `codex resume <会话 ID>` 继续已记录的会话 | implemented / pending | implemented / pending | 2026-12-04 带 `terminal.resumeArguments` 的清单通过 Core `53649830` 的校验（未发布工作区）；2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
-| `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索，Lithe 要线程时报出子代理线程 | implemented / pending | implemented / pending | 2026-12-04 macOS 用本机 181 个真实会话文件经 Core `53649830` 的会话缓存读取，0 个失败，记下 113 个子代理线程（未发布工作区）；2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；当时 Agent Hub（已退役）的宿主端到端测试装上插件 0.3.0 的包，用量、输出速度和额度和会话一致；原生窗口和 Windows 未验收 |
+| `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索，Lithe 要线程时报出子代理线程 | implemented / pending | implemented / pending | 2026-12-04 macOS 用本机 181 个真实会话文件经 Core `53649830` 的会话缓存读取，0 个失败，记下 113 个子代理线程；4 个分叉出来的子代理文件里从上级抄来的 57 条记录不再收录，搜索片段从 4399 降到 4396（未发布工作区）；2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；当时 Agent Hub（已退役）的宿主端到端测试装上插件 0.3.0 的包，用量、输出速度和额度和会话一致；原生窗口和 Windows 未验收 |
 | `codex-agent-library` | Lithe 的 Agent 资源库读到 Codex 的 MCP 服务器、Hooks 和 Codex 自己装的技能，用户要求时把资源库的 MCP 服务器和 Hook 写进 Codex 的配置 | implemented / pending | implemented / pending | 2026-11-29 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值（插件 0.7.0）；宿主的资源库界面还没合入，没有在 Lithe 里运行过 |
 | `codex-providers` | Lithe 的 AI 管理窗口读到 Codex 的默认模型、推理强度、速度、当前供应商、内置和自定义供应商、配置档，用 OpenAI 自己的接口时列出 Codex 的模型清单，用户要求时加、改、删自定义供应商（可带密钥，写进 `experimental_bearer_token`，只写不读回，只回答 `keySet`），换默认模型、推理强度、速度和当前供应商 | implemented / pending | implemented / pending | 2026-12-04 macOS 本地后端测试通过（未发布工作区，固定 Core `53649830`）；列出模型和换推理强度、速度的桌面端还没发布，没有在 Lithe 里运行过 |
 
@@ -176,7 +176,8 @@ Agent 工具窗口找不到 `codex` 时提示并打开插件管理里的本插�
   `memory_consolidation` 这类词，`{"other": 名字}` 的名字，或 `thread_spawn` 的 `agent_role`）、启动它的线程（`thread_spawn.parent_thread_id`，
   是会话主线程时不给）、开始和最后改动的时间；子代理的任务在开发者消息或固定的审查模板里，不给标题。不传时回答里没有 `threads`；
 - 一轮结束（`task_complete`）时，这一轮恰好调用一次模型且没有出错，就把这一轮的时长和首个令牌时间记成这次调用的计时，给 Lithe 的输出速度排行；调用在之前的块里时用同一个调用键再上报一次，Core 替换先前的记录；
-- 搜索用的文本片段；没有 `item_completed` 的较早文件按旧格式的事件读出对话，但不计用量。
+- 搜索用的文本片段；没有 `item_completed` 的较早文件按旧格式的事件读出对话，但不计用量；
+- 带着上级历史分叉的子代理文件只收录它自己的内容：`session_meta` 的 `subagent_history_start_ordinal` 之前的记录（按 `ordinal`）和标着 `metadata.inherited_user_message` 的消息是从上级抄来的，扫描时跳过，不计调用、不出搜索片段；这个序号随跨块状态交还 Core，文件分几块读也一样。会话主线程自己的文件不受影响。
 
 `codex.sessions.read` 按 Core 记下的位置读回标题或消息，给历史列表和继续对话用。
 
@@ -192,7 +193,7 @@ Core 传 `toolCalls: true` 时（历史分页），工具消息带上实时 `too
 - `backend/src/records.rs`：`scans_sessions_calls_spans_and_limits`、`a_subagent_file_adds_calls_to_its_session_as_a_thread`、
   `a_fork_names_the_session_it_came_from`、`older_files_record_the_conversation_as_events`、`refuses_other_sources_and_skips_bad_lines`、
   `reads_titles_and_messages`、`a_turn_of_one_call_times_the_call`、`a_turn_completed_in_a_later_chunk_reports_its_call_again`、
-  `only_a_completed_turn_of_one_call_is_timed`、`a_subagent_file_describes_its_thread_when_asked`；`backend/src/usage.rs` 的 `input_leaves_out_the_cache`、`a_turn_is_the_difference_of_two_totals`。
+  `only_a_completed_turn_of_one_call_is_timed`、`a_subagent_file_describes_its_thread_when_asked`、`a_forked_subagent_skips_the_history_it_inherited`（合成的分叉文件只留下自己的片段和调用，从中间分块后序号仍在状态里，没分叉但收到上级消息的子代理和会话主线程的文件各核对一次）；`backend/src/usage.rs` 的 `input_leaves_out_the_cache`、`a_turn_is_the_difference_of_two_totals`。
 - `backend/src/core_cache.rs`：`cores_cache_accepts_every_record` 经 Core 自己的会话缓存（`lithe-agent-sessions`）同步示例文件
   （含子代理、归档和旧格式文件），Core 对插件回答的检查原样运行，并核对 Core 记下的子代理线程（类别 `explorer`、没有上级、开始和最后改动的时间）；`a_turn_completed_after_a_sync_times_its_call_in_cores_cache` 先同步一轮的调用、再追加 `task_complete` 同步，Core 只留一条带计时的调用，`rank_speed` 算出 240 t/s；`real_sessions_pass_cores_checks`（默认忽略）对本机真实会话做同样的同步，只输出计数。
 - 2026-11-28 在 macOS 上对本机 `~/.codex` 运行 `real_sessions_pass_cores_checks`：129 个文件全部读入，0 个失败，0 行跳过，6468 次调用。
@@ -200,6 +201,8 @@ Core 传 `toolCalls: true` 时（历史分页），工具消息带上实时 `too
   这些会话都用自定义供应商，所以没有一次调用记下供应商。
 - 2026-12-04 未发布工作区（Core `53649830`）再运行一次：181 个文件全部读入，0 个失败，0 行跳过，8589 次调用，归成 68 个会话；
   Core 记下 113 个子代理线程，112 个有类别，0 个有上级（本机的子代理都由会话主线程启动）。
+- 2026-12-04 跳过继承历史后再运行一次：4 个子代理文件带 `subagent_history_start_ordinal`（1 个 `thread_spawn` 分叉，3 个 `source.subagent` 为 `{"other": 名字}` 的子代理），其中 57 条记录是从上级抄来的；
+  搜索片段从 4399 降到 4396，调用数不变（8589），其余计数不变。
 - 2026-11-28 插件 0.3.0 再运行一次：Core 存下 6459 次调用，418 次带时长和首个令牌时间（只调用一次模型的轮次），其中 123 次输出不少于 100 令牌，进入输出速度排行。
 
 **依赖的宿主能力**：Agent 能力（API-45）的会话记录（`sessionSources`、`agents.sessions.read`），同上；子代理线程要 `agents` 0 内的补充 `threads`
