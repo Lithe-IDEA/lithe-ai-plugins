@@ -13,6 +13,16 @@
 //! A `task_complete` event times the turn it ends: when the turn made only
 //! one model call, that is the call's time to first token and duration.
 //!
+//! When Core asks for `threads`, a subagent's file also describes its thread
+//! from its `session_meta`: `source.subagent` names what started it, either a
+//! word (`review`, `compact`, `memory_consolidation`), `{"other": <name>}`
+//! (such as `guardian`), or `{"thread_spawn": {parent_thread_id, agent_role,
+//! ...}}` for an agent another thread spawned. The word, the other name or the
+//! spawned agent's role is the thread's kind, and the spawning thread its
+//! parent unless that is the session's main thread. What the thread was asked
+//! to do reaches it in developer messages or a fixed review template, so no
+//! title is reported.
+//!
 //! Scanning never reads anything but the lines Core hands over, and the
 //! state it keeps between chunks holds only IDs, model settings, flags and
 //! the token counts of the open turn's call.
@@ -218,6 +228,8 @@ impl Range {
 #[derive(Default)]
 struct Chunk {
     record: Map<String, Value>,
+    /// What a subagent's `session_meta` says of its thread.
+    thread: Map<String, Value>,
     calls: BTreeMap<String, Value>,
     spans: Vec<Value>,
     compactions: Vec<String>,
@@ -273,13 +285,30 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
         }
     }
     let mut sessions = Vec::new();
-    if let (Some(session), false) = (&state.session, state.subagent()) {
-        if !chunk.record.is_empty() {
+    let mut threads = Vec::new();
+    match (&state.session, &state.thread) {
+        (Some(session), None) if !chunk.record.is_empty() => {
             chunk
                 .record
                 .insert("sessionID".into(), session.as_str().into());
             sessions.push(Value::Object(chunk.record));
         }
+        // A subagent's file describes its thread, with the times its lines
+        // carry, but only to a Core that asks: an older one refuses the field.
+        (Some(session), Some(thread)) if params["threads"] == true => {
+            let mut described = chunk.thread;
+            for key in ["startedAtMs", "updatedAtMs"] {
+                if let Some(at) = chunk.record.remove(key) {
+                    described.insert(key.into(), at);
+                }
+            }
+            if !described.is_empty() {
+                described.insert("sessionID".into(), session.as_str().into());
+                described.insert("threadID".into(), thread.as_str().into());
+                threads.push(Value::Object(described));
+            }
+        }
+        _ => {}
     }
     let mut answer = json!({
         "sessions": sessions,
@@ -287,6 +316,9 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
         "spans": chunk.spans,
         "state": state.save(),
     });
+    if params["threads"] == true {
+        answer["threads"] = threads.into();
+    }
     if let (Some(at), false) = (chunk.limits_at, chunk.windows.is_empty()) {
         let windows: Vec<Value> = chunk.windows.into_values().collect();
         let mut limits = json!({ "atMs": at, "windows": windows });
@@ -376,6 +408,7 @@ fn meta(state: &mut State, chunk: &mut Chunk, payload: &Value) {
     state.thread = (thread != session).then(|| thread.to_string());
     state.provider = token_of(payload, "model_provider").map(str::to_string);
     if state.subagent() {
+        chunk.thread = subagent_thread(payload, session, thread);
         return;
     }
     let record = &mut chunk.record;
@@ -390,6 +423,29 @@ fn meta(state: &mut State, chunk: &mut Chunk, payload: &Value) {
     if let Some(parent) = token_of(payload, "forked_from_id") {
         record.insert("parentSessionID".into(), parent.into());
     }
+}
+
+/// The parent and kind of a subagent's thread `thread` in session `session`,
+/// from its `session_meta` payload. A parent that is the session's main thread
+/// or the thread itself is left out, and so is a kind that is not a label.
+fn subagent_thread(payload: &Value, session: &str, thread: &str) -> Map<String, Value> {
+    let source = &payload["source"]["subagent"];
+    let spawn = &source["thread_spawn"];
+    let mut described = Map::new();
+    let kind = match source {
+        Value::String(kind) => Some(kind.as_str()),
+        Value::Object(_) => string(source, "other").or_else(|| string(spawn, "agent_role")),
+        _ => None,
+    };
+    if let Some(kind) = kind.filter(|kind| token(kind)) {
+        described.insert("kind".into(), kind.into());
+    }
+    let parent =
+        token_of(spawn, "parent_thread_id").or_else(|| token_of(payload, "parent_thread_id"));
+    if let Some(parent) = parent.filter(|parent| *parent != session && *parent != thread) {
+        described.insert("parentThreadID".into(), parent.into());
+    }
+    described
 }
 
 /// A prompt or a reply: searchable, and the first prompt of a session is its
@@ -1270,6 +1326,139 @@ mod tests {
         // A provider the user named is not a models.dev ID.
         assert!(call.get("provider").is_none());
         assert!(call.get("effort").is_none());
+        // Core did not ask for threads: an older Core refuses the field.
+        assert!(answer.get("threads").is_none());
+    }
+
+    /// A subagent's `session_meta` the way Codex 0.173 writes it, with
+    /// synthetic IDs: `id` is the subagent's thread, `session_id` the
+    /// conversation that started it, `source.subagent` what started it.
+    fn subagent_meta(at: &str, thread: &str, parent: &str, subagent: Value) -> Value {
+        line(
+            at,
+            "session_meta",
+            json!({ "id": thread, "session_id": S, "parent_thread_id": parent,
+                "cwd": "/w/app", "cli_version": "0.173.0", "source": { "subagent": subagent },
+                "thread_source": "subagent", "base_instructions": { "text": "never-read" } }),
+        )
+    }
+
+    fn threads_of(lines: Vec<Value>, state: Option<Value>) -> Value {
+        let mut params = params("sessions", lines, state);
+        params["threads"] = true.into();
+        scan(&params).expect("scan")
+    }
+
+    #[test]
+    fn a_subagent_file_describes_its_thread_when_asked() {
+        const NESTED: &str = "019ac8f2-0000-7000-8000-000000000009";
+        // A spawned agent: its role is the kind, the spawning thread its
+        // parent. Codex appends the parent's own session_meta after it.
+        let spawned = threads_of(
+            chunk(
+                0,
+                &[
+                    subagent_meta(
+                        "2026-11-28T00:00:00.000Z",
+                        NESTED,
+                        SUB,
+                        json!({ "thread_spawn": { "parent_thread_id": SUB, "depth": 2,
+                            "agent_nickname": "Synthetic", "agent_path": "/root/worker",
+                            "agent_role": "worker" } }),
+                    ),
+                    line(
+                        "2026-11-28T00:00:00.000Z",
+                        "session_meta",
+                        json!({ "id": S, "session_id": S, "cwd": "/w/app" }),
+                    ),
+                    usage_record("2026-11-28T00:00:03.000Z", "resp_n", NESTED, 5),
+                ],
+            ),
+            None,
+        );
+        assert_eq!(spawned["sessions"], json!([]));
+        assert_eq!(
+            spawned["threads"],
+            json!([{ "sessionID": S, "threadID": NESTED, "parentThreadID": SUB,
+                "kind": "worker", "startedAtMs": 1_795_824_000_000_i64,
+                "updatedAtMs": 1_795_824_003_000_i64 }])
+        );
+        assert_eq!(spawned["calls"][0]["threadID"], NESTED);
+        assert!(!spawned.to_string().contains("never-read"));
+        assert!(!spawned.to_string().contains("Synthetic"));
+
+        // A later chunk only moves the thread's change time.
+        let later = threads_of(
+            chunk(
+                9000,
+                &[usage_record(
+                    "2026-11-28T00:01:00.000Z",
+                    "resp_m",
+                    NESTED,
+                    5,
+                )],
+            ),
+            Some(spawned["state"].clone()),
+        );
+        assert_eq!(
+            later["threads"],
+            json!([{ "sessionID": S, "threadID": NESTED,
+                "updatedAtMs": 1_795_824_060_000_i64 }])
+        );
+
+        // A reviewer Codex started: `{"other": "guardian"}`. The main thread
+        // started it, so it names no parent.
+        let guardian = threads_of(
+            chunk(
+                0,
+                &[subagent_meta(
+                    "2026-11-28T00:00:00.000Z",
+                    SUB,
+                    S,
+                    json!({ "other": "guardian" }),
+                )],
+            ),
+            None,
+        );
+        assert_eq!(
+            guardian["threads"],
+            json!([{ "sessionID": S, "threadID": SUB, "kind": "guardian",
+                "startedAtMs": 1_795_824_000_000_i64, "updatedAtMs": 1_795_824_000_000_i64 }])
+        );
+
+        // A word names the kind itself; a role that is no label is left out.
+        let review = threads_of(
+            chunk(
+                0,
+                &[subagent_meta(
+                    "2026-11-28T00:00:00.000Z",
+                    SUB,
+                    S,
+                    json!("review"),
+                )],
+            ),
+            None,
+        );
+        assert_eq!(review["threads"][0]["kind"], "review");
+        let unnamed = threads_of(
+            chunk(
+                0,
+                &[subagent_meta(
+                    "2026-11-28T00:00:00.000Z",
+                    SUB,
+                    S,
+                    json!({ "thread_spawn": { "parent_thread_id": S, "agent_role": "two words" } }),
+                )],
+            ),
+            None,
+        );
+        assert!(unnamed["threads"][0].get("kind").is_none());
+        assert!(unnamed["threads"][0].get("parentThreadID").is_none());
+
+        // The main thread's file describes no thread.
+        let main = threads_of(chunk(0, &session_lines()), None);
+        assert_eq!(main["threads"], json!([]));
+        assert_eq!(main["sessions"][0]["sessionID"], S);
     }
 
     fn task_complete(at: &str, turn: &str, duration: u64, first: Option<u64>) -> Value {

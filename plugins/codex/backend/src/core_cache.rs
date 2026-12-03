@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use crate::{launch::AGENT, records};
 
 /// Core's call of the scan function, as `agent-runtime` makes it: the file's
-/// source is the session directory it is in.
+/// source is the session directory it is in, and it asks for threads.
 struct Parser {
     routes: Vec<(PathBuf, &'static str)>,
 }
@@ -62,6 +62,7 @@ impl SessionParser for Parser {
             "sourceID": source,
             "path": chunk.path.to_string_lossy(),
             "lines": chunk_lines(chunk.offset, chunk.bytes),
+            "threads": true,
         });
         if let Some(state) = chunk.state {
             params["state"] = state.clone();
@@ -158,7 +159,9 @@ fn cores_cache_accepts_every_record() {
             line(
                 "2026-11-28T00:00:05.000Z",
                 "session_meta",
-                json!({ "id": SUB, "session_id": S, "parent_thread_id": S, "cwd": "/w/app" }),
+                json!({ "id": SUB, "session_id": S, "parent_thread_id": S, "cwd": "/w/app",
+                    "source": { "subagent": { "thread_spawn": { "parent_thread_id": S,
+                        "depth": 1, "agent_role": "explorer" } } } }),
             ),
             line(
                 "2026-11-28T00:00:05.000Z",
@@ -252,6 +255,16 @@ fn cores_cache_accepts_every_record() {
     assert!(calls
         .iter()
         .all(|call| call.tokens.input == Some(40) && call.tokens.cache_read == Some(60)));
+
+    // The subagent's file describes its thread: started by the main thread,
+    // as an explorer.
+    let threads = store.threads(AGENT, S).expect("threads");
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].thread_id, SUB);
+    assert_eq!(threads[0].parent_thread_id, None);
+    assert_eq!(threads[0].kind.as_deref(), Some("explorer"));
+    assert_eq!(threads[0].started_at_ms, Some(1_795_824_005_000));
+    assert_eq!(threads[0].updated_at_ms, Some(1_795_824_006_000));
 
     // Unchanged files are not read again.
     assert_eq!(sync(&mut store, &home).files_unchanged, 3);
@@ -389,10 +402,35 @@ fn real_sessions_pass_cores_checks() {
         })
         .expect("calls");
     let ranked: u64 = ranker.finish().iter().map(|rank| rank.calls).sum();
+    // How many sessions' subagent files describe their threads, and with
+    // which fields.
+    let (mut described, mut parent, mut kind) = (0, 0, 0);
+    let mut offset = 0;
+    loop {
+        let page = store
+            .sessions(&SessionFilter {
+                offset,
+                limit: MAX_SESSIONS_PAGE,
+                ..SessionFilter::default()
+            })
+            .expect("sessions");
+        for session in &page {
+            for thread in store.threads(AGENT, &session.session_id).expect("threads") {
+                described += 1;
+                parent += u32::from(thread.parent_thread_id.is_some());
+                kind += u32::from(thread.kind.is_some());
+            }
+        }
+        if page.len() < MAX_SESSIONS_PAGE {
+            break;
+        }
+        offset += page.len() as u64;
+    }
     println!(
         "sessions {sessions}: cwd {cwd} title {title} version {version} forked {forked}; \
          calls {calls}: model {model} provider {provider} output tokens {output} sub-agent {threads} \
-         timed {timed} first token {first_token} ranked {ranked}"
+         timed {timed} first token {first_token} ranked {ranked}; \
+         threads {described}: parent {parent} kind {kind}"
     );
     assert!(sessions > 0);
 }

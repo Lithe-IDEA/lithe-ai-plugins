@@ -18,6 +18,7 @@ mod configuration;
 mod core_cache;
 mod images;
 mod launch;
+mod models;
 mod providers;
 mod records;
 mod session;
@@ -118,6 +119,15 @@ mod tests {
         assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
         assert_eq!(manifest["agents"][0]["id"], launch::AGENT);
         assert_eq!(manifest["agents"][0]["tool"], launch::TOOL);
+        // `claude --resume <session-id>` continues a recorded session in the
+        // terminal; Core refuses resume arguments that do not name the session.
+        assert_eq!(
+            manifest["agents"][0]["terminal"]["resumeArguments"],
+            json!(["--resume", "${sessionID}"])
+        );
+        let mut unnamed = manifest.clone();
+        unnamed["agents"][0]["terminal"]["resumeArguments"] = json!(["--resume"]);
+        assert!(lithe_plugin_manifest::validate_manifest_value(unnamed).is_err());
         assert_eq!(
             manifest["agents"][0]["sessionSources"][0]["id"],
             records::SOURCE

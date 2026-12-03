@@ -8,8 +8,25 @@
 //! message's ID and its usage so far, so the last line of a message is its
 //! call. A subagent's calls belong to the session that ran it, as a thread.
 //!
+//! When Core asks for `threads`, the files describe the subagents too
+//! (Claude Code 2.1.335):
+//!
+//! - Every line of a subagent's file carries its `agentId`. The file's times
+//!   are the thread's, and its first prompt, before any reply, is what the
+//!   thread was asked to do: the `prompt` of the `Agent` call that started
+//!   it. A forked agent starts from a `fork-context-ref` line instead and has
+//!   no prompt of its own, so no title.
+//! - The tool result of the call that started a subagent is a `user` line
+//!   whose `toolUseResult.agentId` names it. In a subagent's file that line
+//!   also carries the running agent's `agentId`, which is then the new
+//!   thread's parent. The kind is `toolUseResult.agentType` when the CLI
+//!   wrote it, else the `subagent_type` the `Agent` (formerly `Task`) call
+//!   asked for. Without either the kind is left out: the CLI's default type
+//!   depends on its version.
+//!
 //! Scanning never reads anything but the lines Core hands over, and the
-//! state it keeps between chunks holds only session IDs.
+//! state it keeps between chunks holds only session, thread and tool call
+//! IDs and subagent types.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -30,6 +47,12 @@ const MAX_STATE_SESSIONS: usize = 128;
 /// Longest session ID the state remembers. Claude Code's are 36-byte UUIDs;
 /// four full lists of the longest stay well under Core's 64 KiB of state.
 const MAX_STATE_ID: usize = 64;
+/// `Agent` calls whose result the state still waits for, to learn the
+/// subagent type of the agent it names. With the four lists above, a full
+/// list of the longest IDs and types stays under Core's 64 KiB of state.
+const MAX_PENDING_KINDS: usize = 64;
+/// The tools that start a subagent: `Agent`, called `Task` before.
+const AGENT_TOOLS: &[&str] = &["Agent", "Task"];
 /// Searchable text of one span.
 const MAX_SPAN: usize = 256 * 1024;
 /// Longest working directory Core accepts.
@@ -127,12 +150,18 @@ fn assistant_text(line: &Value) -> String {
 /// sessions whose start and title were already reported, those the user
 /// named, whose name no generated title replaces, and those whose working
 /// directory is the project Claude Code keeps the file in.
+///
+/// In a subagent's file, `started` and `titled` hold the file's thread: its
+/// start was reported, and its title was reported or can no longer come.
+/// `kinds` holds the `Agent` calls of either kind of file whose result has
+/// not come yet, with the subagent type each asked for.
 #[derive(Default)]
 struct State {
     started: BTreeSet<String>,
     titled: BTreeSet<String>,
     named: BTreeSet<String>,
     homed: BTreeSet<String>,
+    kinds: Vec<(String, String)>,
 }
 
 impl State {
@@ -152,17 +181,55 @@ impl State {
         if value["v"] != 1 {
             return Self::default();
         }
+        let kinds = value["kinds"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|pair| match pair.as_array().map(Vec::as_slice) {
+                Some([Value::String(call), Value::String(kind)])
+                    if Self::fits(call) && Self::fits(kind) =>
+                {
+                    Some((call.clone(), kind.clone()))
+                }
+                _ => None,
+            })
+            .take(MAX_PENDING_KINDS)
+            .collect();
         Self {
             started: list("started"),
             titled: list("titled"),
             named: list("named"),
             homed: list("homed"),
+            kinds,
         }
     }
 
     fn save(&self) -> Value {
-        json!({ "v": 1, "started": self.started, "titled": self.titled,
-            "named": self.named, "homed": self.homed })
+        let mut state = json!({ "v": 1, "started": self.started, "titled": self.titled,
+            "named": self.named, "homed": self.homed });
+        if !self.kinds.is_empty() {
+            state["kinds"] = json!(self.kinds);
+        }
+        state
+    }
+
+    /// Waits for the result of `Agent` call `call`, which asked for subagent
+    /// type `kind`; the oldest call waited for gives way when the list is full.
+    fn expect_kind(&mut self, call: &str, kind: &str) {
+        if !Self::fits(call) || !Self::fits(kind) || self.kinds.iter().any(|(id, _)| id == call) {
+            return;
+        }
+        if self.kinds.len() >= MAX_PENDING_KINDS {
+            self.kinds.remove(0);
+        }
+        self.kinds.push((call.to_string(), kind.to_string()));
+    }
+
+    /// The subagent type `Agent` call `call` asked for, no longer waited for.
+    fn take_kind(&mut self, call: &str) -> Option<String> {
+        let index = self.kinds.iter().position(|(id, _)| id == call)?;
+        Some(self.kinds.remove(index).1)
     }
 
     /// Whether the state keeps `id`; longer IDs could take the state past
@@ -210,7 +277,10 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
         .and_then(Path::file_name)
         .and_then(|name| name.to_str());
     let mut state = params.get("state").map(State::load).unwrap_or_default();
+    // Only a Core that asks takes threads: an older one refuses the field.
+    let asked = params["threads"] == true;
     let mut sessions: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    let mut threads: BTreeMap<(String, String), Map<String, Value>> = BTreeMap::new();
     let mut calls: BTreeMap<String, Value> = BTreeMap::new();
     let mut spans = Vec::new();
     let lines = params["lines"]
@@ -231,9 +301,22 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
         };
         let at = string(&line, "timestamp").and_then(timestamp_ms);
         let kind = string(&line, "type").unwrap_or_default();
+        let place = Place { project, at, range };
         if !subagent {
-            let place = Place { project, at, range };
             describe(&mut sessions, &mut state, session, &line, kind, place);
+        } else if let (true, Some(thread)) = (asked, token_of(&line, "agentId")) {
+            describe_thread(
+                &mut threads,
+                &mut state,
+                session,
+                thread,
+                &line,
+                kind,
+                place,
+            );
+        }
+        if asked {
+            started_threads(&mut threads, &mut state, session, &line, kind);
         }
         match kind {
             "assistant" => {
@@ -255,12 +338,117 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
         }
     }
     let sessions: Vec<Value> = sessions.into_values().map(Value::Object).collect();
-    Ok(json!({
+    let mut answer = json!({
         "sessions": sessions,
         "calls": calls.into_values().collect::<Vec<_>>(),
         "spans": spans,
         "state": state.save(),
-    }))
+    });
+    if asked {
+        answer["threads"] = threads.into_values().map(Value::Object).collect();
+    }
+    Ok(answer)
+}
+
+/// The description of thread `thread` of `session` that this chunk builds.
+fn thread_entry<'a>(
+    threads: &'a mut BTreeMap<(String, String), Map<String, Value>>,
+    session: &str,
+    thread: &str,
+) -> &'a mut Map<String, Value> {
+    threads
+        .entry((session.to_string(), thread.to_string()))
+        .or_insert_with(|| {
+            let mut entry = Map::new();
+            entry.insert("sessionID".into(), session.into());
+            entry.insert("threadID".into(), thread.into());
+            entry
+        })
+}
+
+/// Adds what a line of a subagent's file says about its thread: its times,
+/// and the first prompt before any reply as what it was asked to do.
+fn describe_thread(
+    threads: &mut BTreeMap<(String, String), Map<String, Value>>,
+    state: &mut State,
+    session: &str,
+    thread: &str,
+    line: &Value,
+    kind: &str,
+    place: Place<'_>,
+) {
+    let entry = thread_entry(threads, session, thread);
+    if let Some(at) = place.at {
+        if State::remember(&mut state.started, thread) {
+            entry.insert("startedAtMs".into(), at.into());
+        }
+        entry.insert("updatedAtMs".into(), at.into());
+    }
+    match kind {
+        "user" if prompt_text(line).is_some() => {
+            if State::remember(&mut state.titled, thread) {
+                entry.insert("titleRange".into(), place.range.json());
+            }
+        }
+        // A prompt after the first reply is a later message, not the task.
+        "assistant" => {
+            State::remember(&mut state.titled, thread);
+        }
+        _ => {}
+    }
+}
+
+/// Notes the subagent types `Agent` calls ask for, and describes the
+/// subagent a tool result names: its kind, and the agent that started it
+/// when that was a subagent too.
+fn started_threads(
+    threads: &mut BTreeMap<(String, String), Map<String, Value>>,
+    state: &mut State,
+    session: &str,
+    line: &Value,
+    kind: &str,
+) {
+    let blocks = line["message"]["content"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    match kind {
+        "assistant" => {
+            for block in blocks {
+                if block["type"] == "tool_use"
+                    && string(block, "name").is_some_and(|name| AGENT_TOOLS.contains(&name))
+                {
+                    if let (Some(call), Some(kind)) = (
+                        token_of(block, "id"),
+                        token_of(&block["input"], "subagent_type"),
+                    ) {
+                        state.expect_kind(call, kind);
+                    }
+                }
+            }
+        }
+        "user" => {
+            let Some(started) = token_of(&line["toolUseResult"], "agentId") else {
+                return;
+            };
+            let call = blocks
+                .iter()
+                .find(|block| block["type"] == "tool_result")
+                .and_then(|block| token_of(block, "tool_use_id"));
+            let asked_for = call.and_then(|call| state.take_kind(call));
+            let entry = thread_entry(threads, session, started);
+            if let Some(kind) = token_of(&line["toolUseResult"], "agentType")
+                .map(str::to_string)
+                .or(asked_for)
+            {
+                entry.insert("kind".into(), kind.into());
+            }
+            if let Some(parent) = token_of(line, "agentId").filter(|parent| *parent != started) {
+                entry.insert("parentThreadID".into(), parent.into());
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Where a line is: the project directory of its file, when known, and the
@@ -852,6 +1040,179 @@ mod tests {
         assert_eq!(answer["sessions"], json!([]));
         assert_eq!(answer["calls"][0]["threadID"], "a1b2");
         assert_eq!(answer["calls"][0]["sessionID"], S);
+        // Core did not ask for threads: an older Core refuses the field.
+        assert!(answer.get("threads").is_none());
+    }
+
+    fn threads_of(path: &str, lines: Vec<Value>, state: Option<Value>) -> Value {
+        let mut params = params(path, lines, state);
+        params["threads"] = true.into();
+        scan(&params).expect("scan")
+    }
+
+    /// An `Agent` call the way Claude Code 2.1.335 writes it, with synthetic
+    /// text.
+    fn agent_call(call: &str, kind: Option<&str>, agent: Option<&str>) -> Value {
+        let mut input = json!({ "description": "Check", "prompt": "Check the diff" });
+        if let Some(kind) = kind {
+            input["subagent_type"] = kind.into();
+        }
+        let mut line = json!({ "type": "assistant", "sessionId": S,
+            "timestamp": "2026-11-28T00:00:01.000Z",
+            "message": { "id": format!("msg_{call}"), "model": "claude-opus-5-5",
+                "content": [{ "type": "tool_use", "id": call, "name": "Agent", "input": input }],
+                "usage": { "input_tokens": 1, "output_tokens": 1 } } });
+        if let Some(agent) = agent {
+            line["agentId"] = agent.into();
+        }
+        line
+    }
+
+    /// The result of `Agent` call `call`, which started agent `started`.
+    fn agent_result(call: &str, started: &str, kind: Option<&str>, agent: Option<&str>) -> Value {
+        let mut result = json!({ "agentId": started, "status": "async_launched" });
+        if let Some(kind) = kind {
+            result["agentType"] = kind.into();
+        }
+        let mut line = json!({ "type": "user", "sessionId": S,
+            "timestamp": "2026-11-28T00:00:02.000Z", "toolUseResult": result,
+            "message": { "role": "user", "content": [{ "type": "tool_result",
+                "tool_use_id": call, "content": "Started." }] } });
+        if let Some(agent) = agent {
+            line["agentId"] = agent.into();
+        }
+        line
+    }
+
+    #[test]
+    fn the_session_file_names_the_kind_of_each_subagent() {
+        let path = "/h/.claude/projects/-w-app/s.jsonl";
+        let values = [
+            json!({ "type": "user", "sessionId": S, "timestamp": "2026-11-28T00:00:00.000Z",
+                "message": { "role": "user", "content": "Review it" } }),
+            agent_call("toolu_1", Some("code-reviewer"), None),
+            agent_call("toolu_2", None, None),
+            agent_result("toolu_2", "a2", None, None),
+        ];
+        let first = threads_of(path, chunk(0, &values), None);
+        // The CLI's default type depends on its version: no kind.
+        assert_eq!(
+            first["threads"],
+            json!([{ "sessionID": S, "threadID": "a2" }])
+        );
+        assert_eq!(
+            first["state"]["kinds"],
+            json!([["toolu_1", "code-reviewer"]])
+        );
+
+        // The result comes in a later chunk: the state remembers the type.
+        let next = threads_of(
+            path,
+            chunk(9000, &[agent_result("toolu_1", "a1", None, None)]),
+            Some(first["state"].clone()),
+        );
+        assert_eq!(
+            next["threads"],
+            json!([{ "sessionID": S, "threadID": "a1", "kind": "code-reviewer" }])
+        );
+        assert!(next["state"].get("kinds").is_none());
+        // The type the result names wins.
+        let named = threads_of(
+            path,
+            chunk(
+                0,
+                &[
+                    agent_call("toolu_3", Some("general-purpose"), None),
+                    agent_result("toolu_3", "a3", Some("Explore"), None),
+                ],
+            ),
+            None,
+        );
+        assert_eq!(named["threads"][0]["kind"], "Explore");
+        assert!(!named.to_string().contains("Check the diff"));
+    }
+
+    #[test]
+    fn a_subagent_file_describes_its_thread_and_the_agents_it_started() {
+        let path = "/h/.claude/projects/-w-app/s/subagents/agent-a1.jsonl";
+        let values = [
+            json!({ "type": "user", "sessionId": S, "agentId": "a1", "isSidechain": true,
+                "timestamp": "2026-11-28T00:00:03.000Z",
+                "message": { "role": "user", "content": "Check the diff" } }),
+            agent_call("toolu_4", Some("Explore"), Some("a1")),
+            agent_result("toolu_4", "a4", None, Some("a1")),
+            json!({ "type": "user", "sessionId": S, "agentId": "a1", "isSidechain": true,
+                "timestamp": "2026-11-28T00:00:09.000Z",
+                "message": { "role": "user", "content": "A later message" } }),
+        ];
+        let lines = chunk(0, &values);
+        let answer = threads_of(path, lines.clone(), None);
+        assert_eq!(answer["sessions"], json!([]));
+        assert_eq!(
+            answer["threads"],
+            json!([
+                { "sessionID": S, "threadID": "a1", "startedAtMs": 1_795_824_003_000_i64,
+                  "updatedAtMs": 1_795_824_009_000_i64,
+                  "titleRange": { "start": 0, "end": lines[0]["length"] } },
+                { "sessionID": S, "threadID": "a4", "kind": "Explore", "parentThreadID": "a1" }
+            ])
+        );
+        // A later chunk only moves the thread's change time.
+        let next = threads_of(
+            path,
+            chunk(
+                9000,
+                &[json!({ "type": "user", "sessionId": S, "agentId": "a1",
+                    "timestamp": "2026-11-28T00:01:00.000Z",
+                    "message": { "role": "user", "content": "More" } })],
+            ),
+            Some(answer["state"].clone()),
+        );
+        assert_eq!(
+            next["threads"],
+            json!([{ "sessionID": S, "threadID": "a1", "updatedAtMs": 1_795_824_060_000_i64 }])
+        );
+
+        // A forked agent has no prompt of its own before its first reply.
+        let forked = threads_of(
+            path,
+            chunk(
+                0,
+                &[
+                    json!({ "type": "fork-context-ref", "sessionId": S, "agentId": "a1" }),
+                    json!({ "type": "assistant", "sessionId": S, "agentId": "a1",
+                        "timestamp": "2026-11-28T00:00:03.000Z",
+                        "message": { "id": "m", "model": "claude-opus-5-5", "content": [],
+                            "usage": { "input_tokens": 1, "output_tokens": 1 } } }),
+                    json!({ "type": "user", "sessionId": S, "agentId": "a1",
+                        "message": { "role": "user", "content": "Not the task" } }),
+                ],
+            ),
+            None,
+        );
+        assert!(forked["threads"][0].get("titleRange").is_none());
+    }
+
+    #[test]
+    fn the_state_waits_for_a_bounded_number_of_agent_calls() {
+        let values: Vec<Value> = (0..200)
+            .map(|index| agent_call(&format!("toolu_{index:058}"), Some("general-purpose"), None))
+            .collect();
+        let answer = threads_of(
+            "/h/.claude/projects/-w-app/s.jsonl",
+            chunk(0, &values),
+            None,
+        );
+        let kinds = answer["state"]["kinds"].as_array().expect("kinds");
+        assert_eq!(kinds.len(), MAX_PENDING_KINDS);
+        // The oldest give way.
+        assert_eq!(
+            kinds[0][0],
+            format!("toolu_{:058}", 200 - MAX_PENDING_KINDS)
+        );
+        assert!(answer["state"].to_string().len() < 64 * 1024);
+        let reloaded = State::load(&answer["state"]);
+        assert_eq!(reloaded.kinds.len(), MAX_PENDING_KINDS);
     }
 
     #[test]

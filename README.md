@@ -23,6 +23,9 @@ Lithe 的 AI 管理界面（用量、请求、会话、资源库、模型与供�
   Core 把配置文件复制一份交给插件的 `edit` 函数修改，确认改动生效、原文件没被别人改过，才替换原文件。
 - 模型与供应商由插件在 `agents[].configuration.providers` 里声明读、改函数和支持的修改，读、改都按 CLI 自己的配置格式，
   改动同样走上面的暂存副本流程。地址只在不带凭据时交出，密钥、令牌、请求头和查询参数只交出名称。
+  CLI 提供的模型、推理强度和速度也由 `read` 列出：先用 CLI 自己的清单（本机缓存、配置或预设），CLI 没有能读的清单时用插件维护的一份，
+  来源和更新方法写在各插件的 README 里。插件不联网取清单。
+- 会话里的子代理线程由解析函数从会话文件里认出来交给 Core；在终端里继续已记录的会话，用清单 `agents[].terminal.resumeArguments` 声明的参数。
 
 插件只读写清单里声明的配置文件，拿不到真实路径以外的位置；环境变量和请求头只交出名称，不交出值。
 契约见 Core 仓库的
@@ -30,9 +33,19 @@ Lithe 的 AI 管理界面（用量、请求、会话、资源库、模型与供�
 
 ## 兼容性
 
-两个插件都按插件契约 v0 编写，需要 Core 支持 Agent 配置声明（`agents[].configuration`，
-[Lithe-core-rust#223](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/223)）的桌面端；早于它的 Core 会拒绝这份清单。
-桌面端 main 已经固定到包含它的 Core，但还没有发布的桌面端版本包含它。模型与供应商（`configuration.providers`）还需要 [Lithe-core-rust#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248)，它还没合入，两个后端暂时固定它的提交 `60fdeb7c`。各插件需要的其余 Core 改动写在各自 README 的“兼容性”里。
+Codex 和 Claude Code 都按插件契约 v0 编写，后端固定 Core main 的提交 `53649830a5d395076542772cd4f5db574769984e`。
+main 上的这两个插件用到其中的：
+
+- Agent 配置声明（`agents[].configuration`，[Lithe-core-rust#223](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/223)）
+  和模型与供应商（`configuration.providers`，[#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248)；密钥只写不读和 `listKeptBy`，
+  [#249](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/249)），Lithe 桌面端 0.8.25 起包含；
+- 在终端里继续已记录的会话（`terminal.resumeArguments`）和子代理线程（`scan` 的 `threads`），
+  [#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)；
+- 列出的模型、推理强度和速度（`models`、`efforts`、`speeds`，修改 `setEffort`、`setSpeed`、`setModelMenu`），
+  [#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)。
+
+#262 和 #263 已经合入 Core main，但还没有发布的桌面端版本包含它们（0.8.26 固定的 Core 是 `362cb813`），
+要用这个 Core 提交或更新的 Core 构建的桌面端。各插件需要的其余 Core 改动写在各自 README 的“兼容性”里。
 
 ## 构建和测试
 

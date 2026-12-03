@@ -16,6 +16,7 @@ mod configuration;
 #[cfg(test)]
 mod core_cache;
 mod launch;
+mod models;
 mod providers;
 mod records;
 mod session;
@@ -118,6 +119,15 @@ mod tests {
         assert_eq!(agent["id"], launch::AGENT);
         assert_eq!(agent["tool"], launch::TOOL);
         assert_eq!(agent["native"]["function"], "codex.launch");
+        // `codex resume <SESSION_ID>` continues a recorded session in the
+        // terminal; Core refuses resume arguments that do not name the session.
+        assert_eq!(
+            agent["terminal"]["resumeArguments"],
+            json!(["resume", "${sessionID}"])
+        );
+        let mut unnamed = manifest.clone();
+        unnamed["agents"][0]["terminal"]["resumeArguments"] = json!(["resume"]);
+        assert!(lithe_plugin_manifest::validate_manifest_value(unnamed).is_err());
         let sources = agent["sessionSources"].as_array().expect("sources");
         assert_eq!(sources.len(), records::SOURCES.len());
         for (source, id) in sources.iter().zip(records::SOURCES) {

@@ -79,7 +79,9 @@ const MAX_LABEL: usize = 1024;
 pub const MAX_PAGES: usize = 8;
 /// Codex's efforts from least to most; an effort it adds later is listed
 /// after them, in Codex's order.
-const EFFORT_ORDER: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORT_ORDER: &[&str] = &[
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
 
 /// A reasoning effort a model supports.
 #[derive(Debug, Clone, PartialEq)]
@@ -109,7 +111,8 @@ fn value(text: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-fn rank(effort: &str) -> usize {
+/// Where `effort` falls in Codex's order; an effort it adds later comes last.
+pub(crate) fn effort_rank(effort: &str) -> usize {
     EFFORT_ORDER
         .iter()
         .position(|known| *known == effort)
@@ -117,7 +120,7 @@ fn rank(effort: &str) -> usize {
 }
 
 /// The name shown for an effort.
-fn effort_name(effort: &str) -> String {
+pub(crate) fn effort_name(effort: &str) -> String {
     match effort {
         "none" => "None",
         "minimal" => "Minimal",
@@ -126,6 +129,7 @@ fn effort_name(effort: &str) -> String {
         "high" => "High",
         "xhigh" => "Extra high",
         "max" => "Max",
+        "ultra" => "Ultra",
         other => other,
     }
     .to_string()
@@ -155,7 +159,7 @@ fn model(item: &Value) -> Option<Model> {
                 .and_then(|text| label(text, MAX_LABEL)),
         });
     }
-    efforts.sort_by_key(|effort| rank(&effort.value));
+    efforts.sort_by_key(|effort| effort_rank(&effort.value));
     efforts.truncate(MAX_VALUES);
     Some(Model {
         name: item["displayName"]

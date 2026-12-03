@@ -17,6 +17,15 @@
 //!   `[profiles.x]` 已被忽略。所以只列出配置档，不回答当前配置档，也不声明
 //!   `setProfile`。
 //!
+//! - 推理强度是顶层的 `model_reasoning_effort`，速度是顶层的 `service_tier`
+//!   （Codex 0.173 `codex app-server generate-json-schema` 里的 `Config`；
+//!   标准速度写 `default`）。没写时用所选模型的默认值，那是模型清单里的
+//!   `default_reasoning_level` 和 `default_service_tier`。
+//! - 模型清单见 `models.rs`。清单是 OpenAI 的，只在用 `openai` 供应商、
+//!   也没有用 `openai_base_url` 换地址时列出；用别的供应商时不列，Core 就
+//!   不限制设哪个模型，也不按清单核对推理强度和速度。Codex 没有能配置的
+//!   模型菜单，所以不回答 `modelMenu`，也不声明 `setModelMenu`。
+//!
 //! - 用户在 Lithe 里给的密钥写进供应商表的 `experimental_bearer_token`
 //!   （`codex-rs/model-provider-info/src/lib.rs`：作为
 //!   `Authorization: Bearer` 请求头发送；`env_key` 优先于它）。密钥只写不读：
@@ -40,19 +49,26 @@ use crate::configuration::{
     read_text, refusal, toml_doc, unknown_file, unreadable_file, user_config, write_failed,
     Failure, Places, CONFIG, HOOKS, MAX_FILE,
 };
+use crate::models::{level_id, Catalog};
 
 pub const READ: &str = "codex.providers.read";
 pub const EDIT: &str = "codex.providers.edit";
 
 /// 清单里声明的修改，也是 `edit` 接受的全部修改；测试用它核对清单。
 #[cfg(test)]
-pub const OPERATIONS: [&str; 5] = [
+pub const OPERATIONS: [&str; 7] = [
     "addProvider",
     "updateProvider",
     "removeProvider",
     "setModel",
+    "setEffort",
+    "setSpeed",
     "setProvider",
 ];
+
+/// 推理强度和速度在 `config.toml` 里的键。
+const EFFORT: &str = "model_reasoning_effort";
+const SPEED: &str = "service_tier";
 
 /// 供应商表里直接写密钥的键：Codex 把它的值作为 `Authorization: Bearer`
 /// 请求头发送（`codex-rs/model-provider-info/src/lib.rs`）。`env_key` 优先于
@@ -398,7 +414,8 @@ pub fn read(params: &Value, places: &Places) -> Result<Value, FunctionError> {
     let mut answer = Map::new();
     answer.insert("format".into(), "litheAgentProviders".into());
     answer.insert("version".into(), 0.into());
-    if let Some(model) = config["model"].as_str().filter(|model| name_ok(model)) {
+    let model = config["model"].as_str().filter(|model| name_ok(model));
+    if let Some(model) = model {
         answer.insert("model".into(), json!({ "id": model, "source": user }));
     }
     match config.get("model_provider") {
@@ -432,6 +449,35 @@ pub fn read(params: &Value, places: &Places) -> Result<Value, FunctionError> {
             .collect::<Vec<_>>()
             .into(),
     );
+
+    // 清单是 OpenAI 的模型：只在用 OpenAI 自己的接口时列出。
+    let catalog = Catalog::load(places.codex.as_deref());
+    let official = config
+        .get("model_provider")
+        .map_or(Some(DEFAULT_PROVIDER), Value::as_str)
+        == Some(DEFAULT_PROVIDER)
+        && config.get("openai_base_url").is_none();
+    let listed = model
+        .filter(|_| official)
+        .and_then(|model| catalog.find(model));
+    let level = |key: &str, default: &str| match config[key].as_str().filter(|id| level_id(id)) {
+        Some(id) => Some(json!({ "id": id, "source": user })),
+        None => listed
+            .and_then(|model| model[default].as_str())
+            .map(|id| json!({ "id": id, "source": { "layer": "default" } })),
+    };
+    let effort = level(EFFORT, "defaultEffort");
+    let speed = level(SPEED, "defaultSpeed");
+    if let Some(effort) = effort {
+        answer.insert("effort".into(), effort);
+    }
+    if let Some(speed) = speed {
+        answer.insert("speed".into(), speed);
+    }
+    let models = if official { catalog.models } else { Vec::new() };
+    answer.insert("models".into(), models.into());
+    answer.insert("efforts".into(), catalog.efforts.into());
+    answer.insert("speeds".into(), catalog.speeds.into());
     let mut targets = Map::new();
     if config_file.is_some() {
         for kind in ["providers", "model", "provider"] {
@@ -517,7 +563,14 @@ enum Change {
     Add(Provider, Key),
     Update(Provider, Key),
     Remove(String),
-    Model(String),
+    /// 换模型，可以同时换推理强度和速度。
+    Model {
+        model: String,
+        effort: Option<String>,
+        speed: Option<String>,
+    },
+    Effort(String),
+    Speed(String),
     Use(String),
 }
 
@@ -540,6 +593,11 @@ impl Change {
                 .filter(|id| provider_id(id))
                 .map(str::to_string)
                 .ok_or_else(invalid_params)
+        };
+        let level = |key: &str| match &change[key] {
+            Value::Null => Ok(None),
+            Value::String(id) if level_id(id) => Ok(Some(id.clone())),
+            _ => Err(invalid_params()),
         };
         let key = || match (&change["key"], &change["clearKey"]) {
             (Value::Null, Value::Null | Value::Bool(false)) => Ok(Key::Keep),
@@ -567,12 +625,26 @@ impl Change {
                 id().map(Self::Remove)
             }
             Some("setModel") => {
-                only(&["model"])?;
-                change["model"]
+                only(&["model", "effort", "speed"])?;
+                let model = change["model"]
                     .as_str()
                     .filter(|model| name_ok(model))
-                    .map(|model| Self::Model(model.to_string()))
+                    .ok_or_else(invalid_params)?;
+                Ok(Self::Model {
+                    model: model.to_string(),
+                    effort: level("effort")?,
+                    speed: level("speed")?,
+                })
+            }
+            Some("setEffort") => {
+                only(&["effort"])?;
+                level("effort")?
+                    .map(Self::Effort)
                     .ok_or_else(invalid_params)
+            }
+            Some("setSpeed") => {
+                only(&["speed"])?;
+                level("speed")?.map(Self::Speed).ok_or_else(invalid_params)
             }
             Some("setProvider") => {
                 only(&["id"])?;
@@ -652,7 +724,22 @@ fn apply(text: &str, change: &Change) -> Result<String, FunctionError> {
                 .and_then(|providers| providers.remove(id))
                 .ok_or_else(not_found)?;
         }
-        Change::Model(model) => set(doc.as_table_mut(), "model", model),
+        Change::Model {
+            model,
+            effort,
+            speed,
+        } => {
+            let root = doc.as_table_mut();
+            set(root, "model", model);
+            if let Some(effort) = effort {
+                set(root, EFFORT, effort);
+            }
+            if let Some(speed) = speed {
+                set(root, SPEED, speed);
+            }
+        }
+        Change::Effort(effort) => set(doc.as_table_mut(), EFFORT, effort),
+        Change::Speed(speed) => set(doc.as_table_mut(), SPEED, speed),
         Change::Use(id) => {
             // 不写 `model_provider` 时就是 `openai`，不必为此改文件。
             let current = doc.get("model_provider").map(|item| item.as_str());
@@ -880,6 +967,12 @@ mod tests {
                 "profile",
                 "account",
                 "environmentNames",
+                "models",
+                "efforts",
+                "speeds",
+                "effort",
+                "speed",
+                "modelMenu",
                 "targets",
             ],
         );
@@ -941,12 +1034,88 @@ mod tests {
         for name in answer["environmentNames"].as_array().expect("names") {
             assert!(environment_name(name.as_str().expect("name")));
         }
+        check_models(answer, &ids);
         known(
             &answer["targets"],
-            &["providers", "model", "provider", "profile"],
+            &["providers", "model", "provider", "profile", "modelMenu"],
         );
         for (_, file) in answer["targets"].as_object().expect("targets") {
             assert!(files.contains(&file.as_str().expect("file")));
+        }
+    }
+
+    /// Core `ProvidersSnapshot::check_models`：推理强度和速度的 ID 合乎规则、
+    /// 不重复，每个模型用的都是提供的，默认值在其中，上下文窗口和说明在
+    /// 界限内，供应商是列出的。
+    fn check_models(answer: &Value, providers: &BTreeSet<String>) {
+        let levels = |field: &str| -> BTreeSet<String> {
+            let mut ids = BTreeSet::new();
+            let levels = answer[field].as_array().expect(field);
+            assert!(levels.len() <= 16);
+            for level in levels {
+                for key in level.as_object().expect("level").keys() {
+                    assert!(["id", "name"].contains(&key.as_str()), "{key}");
+                }
+                let id = level["id"].as_str().expect("id");
+                assert!(level_id(id) && ids.insert(id.to_string()), "{id}");
+                if let Some(name) = level["name"].as_str() {
+                    assert!(name_ok(name));
+                }
+            }
+            ids
+        };
+        let efforts = levels("efforts");
+        let speeds = levels("speeds");
+        for current in ["effort", "speed"] {
+            if !answer[current].is_null() {
+                assert!(level_id(answer[current]["id"].as_str().expect("id")));
+            }
+        }
+        let models = answer["models"].as_array().expect("models");
+        assert!(models.len() <= 512);
+        let mut ids = BTreeSet::new();
+        for model in models {
+            for key in model.as_object().expect("model").keys() {
+                assert!(
+                    [
+                        "id",
+                        "name",
+                        "provider",
+                        "efforts",
+                        "defaultEffort",
+                        "speeds",
+                        "defaultSpeed",
+                        "contextWindow",
+                        "description"
+                    ]
+                    .contains(&key.as_str()),
+                    "unknown field {key}"
+                );
+            }
+            let id = model["id"].as_str().expect("id");
+            assert!(name_ok(id) && ids.insert(id.to_string()), "{id}");
+            if let Some(provider) = model["provider"].as_str() {
+                assert!(providers.contains(provider));
+            }
+            for (takes, default, offered) in [
+                ("efforts", "defaultEffort", &efforts),
+                ("speeds", "defaultSpeed", &speeds),
+            ] {
+                let mut seen = BTreeSet::new();
+                for id in model[takes].as_array().into_iter().flatten() {
+                    let id = id.as_str().expect("id");
+                    assert!(offered.contains(id) && seen.insert(id), "{id}");
+                }
+                if let Some(default) = model[default].as_str() {
+                    assert!(seen.contains(default), "{default}");
+                }
+            }
+            if let Some(tokens) = model["contextWindow"].as_u64() {
+                assert!((1..=1_000_000_000).contains(&tokens));
+            }
+            if let Some(text) = model["description"].as_str() {
+                assert!(text.chars().count() <= 1024 && !text.contains('\0'));
+            }
         }
     }
 
@@ -971,7 +1140,13 @@ mod tests {
                         && (change["clearKey"] != true || found["keySet"] != true)
                 }),
             "removeProvider" => find(answer, change["id"].as_str().expect("id")).is_none(),
-            "setModel" => answer["model"]["id"] == change["model"],
+            "setModel" => {
+                answer["model"]["id"] == change["model"]
+                    && (change["effort"].is_null() || answer["effort"]["id"] == change["effort"])
+                    && (change["speed"].is_null() || answer["speed"]["id"] == change["speed"])
+            }
+            "setEffort" => answer["effort"]["id"] == change["effort"],
+            "setSpeed" => answer["speed"]["id"] == change["speed"],
             "setProvider" => answer["provider"]["id"] == change["id"],
             op => panic!("{op}"),
         }
@@ -1328,10 +1503,142 @@ base_url = "https://bedrock.example.test/v1"
                     json!({ "op": op, "provider": { "id": "a", "name": "A" } })
                 }
                 "removeProvider" | "setProvider" => json!({ "op": op, "id": "a" }),
-                "setModel" => json!({ "op": op, "model": "m" }),
+                "setModel" => {
+                    json!({ "op": op, "model": "m", "effort": "low", "speed": "default" })
+                }
+                "setEffort" => json!({ "op": op, "effort": "low" }),
+                "setSpeed" => json!({ "op": op, "speed": "priority" }),
                 _ => panic!("{op}"),
             };
             assert!(Change::of(&change).is_ok(), "{op}");
         }
+    }
+
+    #[test]
+    fn openai_lists_its_models_with_the_effort_and_speed_in_use() {
+        let scratch = Scratch::new();
+        scratch.write(
+            "config.toml",
+            "model = \"gpt-5.5\"\nmodel_reasoning_effort = \"high\"\nservice_tier = \"default\"\n",
+        );
+        let answer = scratch.read();
+        let models = answer["models"].as_array().expect("models");
+        assert_eq!(models[0]["id"], "gpt-6.2-sol");
+        assert!(models.iter().all(|model| model["provider"] == "openai"));
+        assert_eq!(
+            answer["effort"],
+            json!({ "id": "high", "source": { "layer": "user", "file": "config" } })
+        );
+        assert_eq!(
+            answer["speed"],
+            json!({ "id": "default", "source": { "layer": "user", "file": "config" } })
+        );
+        assert_eq!(
+            answer["speeds"][0],
+            json!({ "id": "default", "name": "Standard" })
+        );
+        assert!(answer.get("modelMenu").is_none());
+
+        // 没写推理强度和速度：用所选模型的默认值。
+        scratch.write("config.toml", "model = \"gpt-6-sol\"\n");
+        let answer = scratch.read();
+        assert_eq!(
+            answer["effort"],
+            json!({ "id": "medium", "source": { "layer": "default" } })
+        );
+        assert_eq!(
+            answer["speed"],
+            json!({ "id": "priority", "source": { "layer": "default" } })
+        );
+
+        // 没写模型：不知道 Codex 选哪个，也就不知道默认值。
+        scratch.write("config.toml", "service_tier = \"priority\"\n");
+        let answer = scratch.read();
+        assert!(answer.get("effort").is_none());
+        assert_eq!(answer["speed"]["id"], "priority");
+
+        // 别的供应商或换了地址的 OpenAI 接口：不列清单，Core 就不限制模型。
+        for config in [
+            "model = \"glm-5\"\nmodel_provider = \"team\"\nmodel_reasoning_effort = \"low\"\n\n[model_providers.team]\nname = \"Team\"\nbase_url = \"https://gateway.example.test/v1\"\n",
+            "model = \"gpt-6-sol\"\nopenai_base_url = \"https://proxy.example.test/v1\"\n",
+        ] {
+            scratch.write("config.toml", config);
+            let answer = scratch.read();
+            assert_eq!(answer["models"], json!([]));
+            assert!(!answer["efforts"].as_array().expect("efforts").is_empty());
+            assert!(answer.get("speed").is_none());
+        }
+        assert_eq!(
+            scratch.read()["model"]["id"],
+            "gpt-6-sol",
+            "the model in use is still reported"
+        );
+    }
+
+    #[test]
+    fn effort_and_speed_edits_keep_the_rest_of_config_toml() {
+        let scratch = Scratch::new();
+        scratch.write(
+            "config.toml",
+            "# 我的 Codex 配置。\nmodel = \"gpt-5.5\" # 平时用的模型\nmodel_reasoning_effort = \"high\" # 想得深一点\n\n[model_providers.team]\nname = \"Team\"\n",
+        );
+        assert_eq!(
+            scratch.edit(json!({ "op": "setEffort", "effort": "xhigh" })),
+            Ok(true)
+        );
+        assert_eq!(
+            scratch.edit(json!({ "op": "setEffort", "effort": "xhigh" })),
+            Ok(false)
+        );
+        // 第一次设速度就加上 `service_tier`，放在顶层的键后面。
+        assert_eq!(
+            scratch.edit(json!({ "op": "setSpeed", "speed": "priority" })),
+            Ok(true)
+        );
+        assert_eq!(
+            scratch.text(),
+            "# 我的 Codex 配置。\nmodel = \"gpt-5.5\" # 平时用的模型\nmodel_reasoning_effort = \"xhigh\" # 想得深一点\nservice_tier = \"priority\"\n\n[model_providers.team]\nname = \"Team\"\n"
+        );
+        // 换模型时一起换推理强度和速度。
+        assert_eq!(
+            scratch.edit(json!({ "op": "setModel", "model": "gpt-6-luna",
+                "effort": "max", "speed": "default" })),
+            Ok(true)
+        );
+        assert_eq!(
+            scratch.text(),
+            "# 我的 Codex 配置。\nmodel = \"gpt-6-luna\" # 平时用的模型\nmodel_reasoning_effort = \"max\" # 想得深一点\nservice_tier = \"default\"\n\n[model_providers.team]\nname = \"Team\"\n"
+        );
+        // 只换模型：推理强度和速度不动。
+        assert_eq!(
+            scratch.edit(json!({ "op": "setModel", "model": "gpt-5.5" })),
+            Ok(true)
+        );
+        let answer = scratch.read();
+        assert_eq!(answer["effort"]["id"], "max");
+        assert_eq!(answer["speed"]["id"], "default");
+
+        let before = scratch.text();
+        let refused = |change: Value| {
+            edit(&json!({ "agentID": "codex",
+                "file": { "id": CONFIG, "staging": scratch.config(), "exists": true },
+                "change": change }))
+            .map(|_| ())
+            .map_err(|error| code(&error))
+        };
+        for change in [
+            json!({ "op": "setEffort", "effort": "two words" }),
+            json!({ "op": "setEffort" }),
+            json!({ "op": "setSpeed", "speed": 1 }),
+            json!({ "op": "setSpeed", "speed": "fast", "effort": "low" }),
+            json!({ "op": "setModel", "model": "gpt-5.5", "effort": "" }),
+        ] {
+            assert_eq!(
+                refused(change.clone()),
+                Err("codex.configuration.invalidParams".into()),
+                "{change}"
+            );
+        }
+        assert_eq!(scratch.text(), before);
     }
 }

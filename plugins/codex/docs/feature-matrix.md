@@ -25,10 +25,10 @@
 | `codex-turn-interaction` | 运行中立即补充、Core 队列、停止暂停和结构化问答 | implemented / pending | implemented / pending | 2026-11-30 本地 Core / SDK 工作区：协议翻译定向 16 项通过，含 `turn/steer` 确认、问答原始标签及写入失败重试；SDK 已固定到 Core a38b3fc（#239）；Lithe 原生流程尚未验收 |
 | `codex-native-session` | 原生会话：在 Agent 工具窗口里对话、流式回答和思考摘要、工具调用、计划、审批、用量、额度、取消、继续、切换模型、推理强度、权限档案和审批人，提示带文件、文件夹和图片 | implemented / pending | implemented / pending | 2026-11-29 提示带附件的后端测试通过：图片按 `turn/start` 的 `localImage` 输入传，对照过 Codex 0.172.0 的协议 schema，文件和文件夹以链接写进正文（插件 0.6.0）；2026-11-28 macOS 本地后端测试通过，并用 Codex CLI 0.172.0 在空的 `CODEX_HOME` 下跑通了握手和打开线程（插件 0.1.0）；模型和推理强度的端到端测试通过（插件 0.4.0）；权限档案和审批人的端到端测试通过，按档案开一轮只对照过 Codex 0.172.0 的协议 schema（插件 0.5.0）；还没有在 Lithe 里运行过 |
 | `codex-cli-install` | 找不到 `codex` 时从插件管理用 npm 安装，装好的 `codex` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
-| `codex-terminal` | 在 Lithe 终端里运行 `codex`、`codex update` | implemented / pending | implemented / pending | 2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
-| `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索 | implemented / pending | implemented / pending | 2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；当时 Agent Hub（已退役）的宿主端到端测试装上插件 0.3.0 的包，用量、输出速度和额度和会话一致；原生窗口和 Windows 未验收 |
+| `codex-terminal` | 在 Lithe 终端里运行 `codex`、`codex update`，用 `codex resume <会话 ID>` 继续已记录的会话 | implemented / pending | implemented / pending | 2026-12-04 带 `terminal.resumeArguments` 的清单通过 Core `53649830` 的校验（未发布工作区）；2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
+| `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索，Lithe 要线程时报出子代理线程 | implemented / pending | implemented / pending | 2026-12-04 macOS 用本机 181 个真实会话文件经 Core `53649830` 的会话缓存读取，0 个失败，记下 113 个子代理线程（未发布工作区）；2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；当时 Agent Hub（已退役）的宿主端到端测试装上插件 0.3.0 的包，用量、输出速度和额度和会话一致；原生窗口和 Windows 未验收 |
 | `codex-agent-library` | Lithe 的 Agent 资源库读到 Codex 的 MCP 服务器、Hooks 和 Codex 自己装的技能，用户要求时把资源库的 MCP 服务器和 Hook 写进 Codex 的配置 | implemented / pending | implemented / pending | 2026-11-29 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值（插件 0.7.0）；宿主的资源库界面还没合入，没有在 Lithe 里运行过 |
-| `codex-providers` | Lithe 的 AI 管理窗口读到 Codex 的默认模型、当前供应商、内置和自定义供应商、配置档，用户要求时加、改、删自定义供应商（可带密钥，写进 `experimental_bearer_token`，只写不读回，只回答 `keySet`），换默认模型和当前供应商 | implemented / pending | implemented / pending | 2026-12-02 macOS 本地后端测试通过（未发布工作区，换成本地 Core #248 的清单校验跑；固定的 `60fdeb7c` 不认识 `keySet`、`key`，#248 合入后升级）；宿主的模型与供应商界面还没合入，没有在 Lithe 里运行过 |
+| `codex-providers` | Lithe 的 AI 管理窗口读到 Codex 的默认模型、推理强度、速度、当前供应商、内置和自定义供应商、配置档，用 OpenAI 自己的接口时列出 Codex 的模型清单，用户要求时加、改、删自定义供应商（可带密钥，写进 `experimental_bearer_token`，只写不读回，只回答 `keySet`），换默认模型、推理强度、速度和当前供应商 | implemented / pending | implemented / pending | 2026-12-04 macOS 本地后端测试通过（未发布工作区，固定 Core `53649830`）；列出模型和换推理强度、速度的桌面端还没发布，没有在 Lithe 里运行过 |
 
 ## codex-native-session
 
@@ -99,7 +99,7 @@
 `steering_targets_the_active_cli_turn_and_keeps_its_acknowledgement`、
 `structured_answers_use_original_labels_and_remain_retryable_until_delivered` 覆盖确认、拒绝、标签映射、取消及交付失败重试。
 
-**依赖与最近验证**：2026-11-30，macOS，当前未发布工作区。本地 Core / SDK 的协议翻译定向测试 16 项通过；2026-12-01 使用固定的远端 SDK 再次运行同一范围，16 项通过。依赖 API-45 的 `agents` 0 内交互扩展；SDK 与测试依赖已固定到 [`a38b3fc3867a85cb9aa27fb53bcd0541708db497`](https://github.com/Lithe-IDEA/Lithe-core-rust/commit/a38b3fc3867a85cb9aa27fb53bcd0541708db497)（[Core PR #239](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/239)，尚未合入）。需要配套的宿主交互改动与该 Core 修订；现有稳定宿主不能交付此扩展，本次不发布插件。没有在 Lithe 原生窗口或 Windows 上验收，状态保持 `pending`。
+**依赖与最近验证**：2026-11-30，macOS，当前未发布工作区。本地 Core / SDK 的协议翻译定向测试 16 项通过；2026-12-01 使用固定的远端 SDK 再次运行同一范围，16 项通过。依赖 API-45 的 `agents` 0 内交互扩展；SDK 与测试依赖已固定到 [`a38b3fc3867a85cb9aa27fb53bcd0541708db497`](https://github.com/Lithe-IDEA/Lithe-core-rust/commit/a38b3fc3867a85cb9aa27fb53bcd0541708db497)（[Core PR #239](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/239)，当时尚未合入；它已合入 Core main，现在固定的提交见 README 的“兼容性”）。需要配套的宿主交互改动与该 Core 修订；现有稳定宿主不能交付此扩展，本次不发布插件。没有在 Lithe 原生窗口或 Windows 上验收，状态保持 `pending`。
 
 **日志接线**：补充由 CLI 接受时仅通过报告更新状态；CLI 拒绝或补充处理失败由 Core 记录一次终态。回答处理失败由 SDK 记录一次，Core 保留问题；主动取消不记错误。高频输出继续不记录成功，日志不带用户输入或 CLI 消息正文。
 
@@ -114,11 +114,14 @@
 
 **能力**：Agent 工具窗口的“在终端中打开”在 Lithe 终端里运行 `codex`；“更新”运行 `codex update`。Core 用 `toolDefinitions` 找到用户安装的 `codex`
 （Homebrew、`/usr/local` 或 `PATH`），版本按 `codex-cli X.Y.Z` 识别。
+在终端里继续一个已记录的会话时，Core 按清单的 `terminal.resumeArguments`（`["resume", "${sessionID}"]`）运行 `codex resume <会话 ID>`。
 
 **证据**：`plugin.json` 的 `agents[].terminal`、`agents[].update`、`toolDefinitions`；`the_manifest_passes_cores_validation` 交给 Core 的清单校验。
 2026-11-28 核对 Codex CLI 0.172.0 的 `--help` 有 `update` 子命令，`--version` 输出 `codex-cli 0.172.0`。
+2026-12-04 核对 Codex CLI 0.173.0 的 `codex resume --help`：`codex resume [SESSION_ID]` 按会话 ID 继续；清单测试确认没有 `${sessionID}` 的 `resumeArguments` 被 Core 的校验拒绝。
 
-**依赖的宿主能力**：Agent 能力（API-45）的终端会话（`agents.run`）和工具定义（`toolDefinitions` 0），同上。
+**依赖的宿主能力**：Agent 能力（API-45）的终端会话（`agents.run`）和工具定义（`toolDefinitions` 0），同上；继续已记录的会话要 `agents` 0 内的补充 `terminal.resumeArguments`
+（[Lithe-core-rust#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)），还没有发布的桌面端包含它。
 
 **最近验证**：同 `codex-native-session`。
 
@@ -127,6 +130,7 @@
 1. 在 **设置 → 工具** 里能看到 Codex 和它的版本；没装时提示安装。Windows 上用 npm 安装的 `codex.cmd` 也要能找到。
 2. 在终端中打开：Lithe 的终端里出现 Codex 的界面，工作目录是当前项目。
 3. 点“更新”：终端里运行 `codex update`，结束后版本号刷新。
+4. 用包含 #262 的桌面端，在历史里选一个 Codex 会话在终端中继续：终端里运行 `codex resume <会话 ID>`，接着那个会话的对话。
 
 ## codex-cli-install
 
@@ -168,6 +172,9 @@ Agent 工具窗口找不到 `codex` 时提示并打开插件管理里的本插�
   供应商只在它是内置的 `openai`、`ollama`、`lmstudio` 时记下；
 - 会话：标题（第一句提示词）、工作目录、CLI 版本、开始和最后活动时间、从哪个会话分叉；
 - 子代理线程的文件里的调用归到启动它的会话，带线程 ID；
+- Core 传 `threads: true` 时，子代理文件另报它的线程：线程 ID、类别（`session_meta` 的 `source.subagent`：`review`、`compact`、
+  `memory_consolidation` 这类词，`{"other": 名字}` 的名字，或 `thread_spawn` 的 `agent_role`）、启动它的线程（`thread_spawn.parent_thread_id`，
+  是会话主线程时不给）、开始和最后改动的时间；子代理的任务在开发者消息或固定的审查模板里，不给标题。不传时回答里没有 `threads`；
 - 一轮结束（`task_complete`）时，这一轮恰好调用一次模型且没有出错，就把这一轮的时长和首个令牌时间记成这次调用的计时，给 Lithe 的输出速度排行；调用在之前的块里时用同一个调用键再上报一次，Core 替换先前的记录；
 - 搜索用的文本片段；没有 `item_completed` 的较早文件按旧格式的事件读出对话，但不计用量。
 
@@ -185,15 +192,18 @@ Core 传 `toolCalls: true` 时（历史分页），工具消息带上实时 `too
 - `backend/src/records.rs`：`scans_sessions_calls_spans_and_limits`、`a_subagent_file_adds_calls_to_its_session_as_a_thread`、
   `a_fork_names_the_session_it_came_from`、`older_files_record_the_conversation_as_events`、`refuses_other_sources_and_skips_bad_lines`、
   `reads_titles_and_messages`、`a_turn_of_one_call_times_the_call`、`a_turn_completed_in_a_later_chunk_reports_its_call_again`、
-  `only_a_completed_turn_of_one_call_is_timed`；`backend/src/usage.rs` 的 `input_leaves_out_the_cache`、`a_turn_is_the_difference_of_two_totals`。
+  `only_a_completed_turn_of_one_call_is_timed`、`a_subagent_file_describes_its_thread_when_asked`；`backend/src/usage.rs` 的 `input_leaves_out_the_cache`、`a_turn_is_the_difference_of_two_totals`。
 - `backend/src/core_cache.rs`：`cores_cache_accepts_every_record` 经 Core 自己的会话缓存（`lithe-agent-sessions`）同步示例文件
-  （含子代理、归档和旧格式文件），Core 对插件回答的检查原样运行；`a_turn_completed_after_a_sync_times_its_call_in_cores_cache` 先同步一轮的调用、再追加 `task_complete` 同步，Core 只留一条带计时的调用，`rank_speed` 算出 240 t/s；`real_sessions_pass_cores_checks`（默认忽略）对本机真实会话做同样的同步，只输出计数。
+  （含子代理、归档和旧格式文件），Core 对插件回答的检查原样运行，并核对 Core 记下的子代理线程（类别 `explorer`、没有上级、开始和最后改动的时间）；`a_turn_completed_after_a_sync_times_its_call_in_cores_cache` 先同步一轮的调用、再追加 `task_complete` 同步，Core 只留一条带计时的调用，`rank_speed` 算出 240 t/s；`real_sessions_pass_cores_checks`（默认忽略）对本机真实会话做同样的同步，只输出计数。
 - 2026-11-28 在 macOS 上对本机 `~/.codex` 运行 `real_sessions_pass_cores_checks`：129 个文件全部读入，0 个失败，0 行跳过，6468 次调用。
   归成 57 个会话，57 个有工作目录、54 个有标题、57 个有 CLI 版本、4 个是分叉出来的；调用全部有模型，515 次来自子代理。
   这些会话都用自定义供应商，所以没有一次调用记下供应商。
+- 2026-12-04 未发布工作区（Core `53649830`）再运行一次：181 个文件全部读入，0 个失败，0 行跳过，8589 次调用，归成 68 个会话；
+  Core 记下 113 个子代理线程，112 个有类别，0 个有上级（本机的子代理都由会话主线程启动）。
 - 2026-11-28 插件 0.3.0 再运行一次：Core 存下 6459 次调用，418 次带时长和首个令牌时间（只调用一次模型的轮次），其中 123 次输出不少于 100 令牌，进入输出速度排行。
 
-**依赖的宿主能力**：Agent 能力（API-45）的会话记录（`sessionSources`、`agents.sessions.read`），同上。
+**依赖的宿主能力**：Agent 能力（API-45）的会话记录（`sessionSources`、`agents.sessions.read`），同上；子代理线程要 `agents` 0 内的补充 `threads`
+（[Lithe-core-rust#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)），还没有发布的桌面端包含它。
 
 **最近验证**：同 `codex-native-session`，另加上面的真实会话同步。宿主端到端测试（Agent Hub 已退役，这个测试随它删除，下面是当时的记录）：Agent Hub 仓库的 `node scripts/e2e-host.mjs` 按它的 `lithe-host.json` 取桌面端 f26ae47c3（[1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，Core b801e8f），把 Agent Hub 0.1.0、Claude Code 0.2.0、Codex 0.3.0 的 macOS 包装进 Lithe 的无头窗口和真实 Core，在隔离的 `CODEX_HOME` 里写一份会话，由本插件的 `codex.sessions.scan` 解析；Agent Hub 用量页上 `gpt-5.5` 的调用、Token 和缓存命中率，输出速度 240.0 t/s（一轮只调用一次模型，带时长和首个令牌时间），额度页 Codex 的 5 小时窗口已用 42%、套餐和重置时间，都与会话里的数字一致，结束时插件包逐字节不变。这是无头窗口里的自动化测试，不算验收。
 
@@ -204,7 +214,8 @@ Core 传 `toolCalls: true` 时（历史分页），工具消息带上实时 `too
    打开长会话双向滚动，旧格式与新格式混合时问答和工具记录都能读回；从历史恢复后先显示旧消息，再沿原会话继续提问，重复恢复不新开会话。
 3. Lithe 的 AI 管理窗口里，用量页按日、按模型的调用次数和 Token 与 Codex 的统计对得上；有子代理的会话，子代理的调用也算在内；
    输出速度排行列出用过的模型，只调用一次模型就回答的提问计入其中。
-4. 关掉“读取会话文件”后，历史和用量里不再有 Codex 的记录。
+4. 用包含 #262 的桌面端打开一个启动过子代理的会话：子代理线程列出来，类别和 Codex 里看到的一致。
+5. 关掉“读取会话文件”后，历史和用量里不再有 Codex 的记录。
 
 ## codex-agent-library
 
@@ -263,29 +274,39 @@ Core 传 `toolCalls: true` 时（历史分页），工具消息带上实时 `too
 ## codex-providers
 
 **能力**：清单的 `agents[].configuration.providers` 声明 `codex.providers.read`、`codex.providers.edit` 和支持的修改
-`addProvider`、`updateProvider`、`removeProvider`、`setModel`、`setProvider`。按 Codex 0.173 的源码：
+`addProvider`、`updateProvider`、`removeProvider`、`setModel`、`setEffort`、`setSpeed`、`setProvider`。按 Codex 0.173 的源码：
 
 - `codex.providers.read`：`config.toml` 顶层的 `model`（来源 `user`）和 `model_provider`（没写时是内置的 `openai`，来源 `default`）；
   Codex 内置的 `openai`、`amazon-bedrock`、`gcp`、`amazon-bedrock-runtime`、`ollama`、`lmstudio`（`builtIn`，协议 `responses`）；
   `[model_providers.<ID>]` 里用户定义的供应商：名称（没写时用 ID）、`base_url`（不带凭据时才给）、`env_key`、`wire_api`，
   `http_headers` 和 `env_http_headers` 的请求头名、`query_params` 的参数名，`env_http_headers` 引用的变量名进 `environmentNames`；
   `$CODEX_HOME/<名字>.config.toml` 配置档的模型和供应商（来源 `profile`，带路径，最多 64 个，只显示）；`targets` 指向 `config`；
-- `codex.providers.edit`：在 Core 的暂存副本上加、改、删一个自定义供应商，或换 `model`、`model_provider`，其余内容、注释和格式不变；
+- 推理强度 `model_reasoning_effort` 和速度 `service_tier`（来源 `user`；没写时是所选模型在清单里的默认值，来源 `default`）；
+  用 OpenAI 自己的接口（`model_provider` 是 `openai`、没有 `openai_base_url`）时列出模型清单 `models`：先用 `$CODEX_HOME/models_cache.json`
+  （写它的 Codex 不比快照旧时），否则用插件的快照 `backend/src/model-catalog.json`（Codex 0.173.0 `codex debug models --bundled` 里
+  `visibility: "list"` 的 11 个模型，由 `scripts/model-catalog.mjs` 生成）；`efforts` 按 none 到 ultra 排，`speeds` 是标准速度 `default` 加上模型的
+  `service_tiers`（如 `priority`，Codex 叫 Fast）。用别的供应商时 `models` 为空。Codex 没有能配置的模型菜单，不回答 `modelMenu`；
+- `codex.providers.edit`：在 Core 的暂存副本上加、改、删一个自定义供应商，或换 `model`（可带推理强度和速度）、`model_reasoning_effort`、
+  `service_tier`、`model_provider`，其余内容、注释和格式不变；
   改供应商只写 `name`、`base_url`、`env_key`、`wire_api`，带 `key` 时写 `experimental_bearer_token`、带 `clearKey` 时删掉它
   （[openai/codex `350d8a47`](https://github.com/openai/codex/blob/350d8a47/codex-rs/model-provider-info/src/lib.rs#L177-L180)），
   别的键和原来不能显示的地址都留着；
 - 每个非内置供应商回答 `keySet`（`experimental_bearer_token` 非空）；
-- 请求头、查询参数、环境变量和密钥的值、带凭据的地址都不输出，密钥只写不读回；不打开 `auth.json`，不读进程环境，不运行 `codex`。
+- 请求头、查询参数、环境变量和密钥的值、带凭据的地址都不输出，密钥只写不读回；不打开 `auth.json`，不读进程环境，不运行 `codex`，不联网。
 
-**证据**：`plugin.json` 的 `agents[].configuration.providers`；`the_manifest_passes_cores_validation` 交给 Core `60fdeb7c` 的清单校验，
+**证据**：`plugin.json` 的 `agents[].configuration.providers`；`the_manifest_passes_cores_validation` 交给 Core `53649830` 的清单校验，
 核对函数名和修改名单与代码一致，并确认不认识的修改会被拒。`backend/src/providers.rs`：`read_reports_models_and_providers_and_no_value`、
 `an_absent_config_reports_the_defaults`、`edits_keep_the_rest_of_config_toml`、`changes_codex_cannot_hold_are_refused`、
-`a_key_is_written_into_config_toml_and_never_read_back`、`every_declared_operation_is_handled`；每个回答先过一遍照抄 Core
-`ProvidersSnapshot::check` 的检查，每次修改后再读一遍，像 Core 那样核对改动显示出来；密钥只用合成的 `test-key-not-real`，
+`a_key_is_written_into_config_toml_and_never_read_back`、`every_declared_operation_is_handled`、
+`openai_lists_its_models_with_the_effort_and_speed_in_use`、`effort_and_speed_edits_keep_the_rest_of_config_toml`；
+`backend/src/models.rs`：`the_snapshot_lists_codex_0_173_models_in_its_order`、`a_cache_of_this_codex_or_a_newer_one_wins`、
+`an_older_or_unreadable_cache_falls_back_to_the_snapshot`；每个回答先过一遍照抄 Core
+`ProvidersSnapshot::check` 的检查（含 #263 的模型、推理强度和速度），每次修改后再读一遍，像 Core 那样核对改动显示出来；密钥只用合成的 `test-key-not-real`，
 核对回答和错误都不含它。
 
 **依赖的宿主能力**：Agent 资源库的模型与供应商（`agents` 0 内的补充 `configuration.providers`，
-[Lithe-core-rust#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248)，未合入）和画它的桌面端界面；都还没有发布。
+[Lithe-core-rust#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248)，密钥和 `listKeptBy` 是 [#249](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/249)，Lithe 桌面端 0.8.25 起包含）；模型清单、推理强度和速度
+（[#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)，已合入 Core main，还没有发布的桌面端包含它）。
 
 **已知限制**：
 
@@ -297,10 +318,12 @@ Core 传 `toolCalls: true` 时（历史分页），工具消息带上实时 `too
 - Codex 先用 `env_key`：同一个供应商带 `env_key` 又写密钥时拒绝（`codex.providers.keyWithVariable`）；用 `auth`、`aws` 登录的供应商不能写密钥
   （`codex.providers.keyNotAllowed`）。用户自己已同时写了两者时，不涉及密钥的修改不拒。
 - 密钥明文写在 `config.toml`，插件不改文件权限；Core 改文件前的备份也会含密钥。
+- 模型清单只在用 OpenAI 自己的接口时列出；用别的供应商或换了 `openai_base_url` 时不列，Lithe 不限制设哪个模型。
+- 不读 `model_catalog_json` 指向的自定义清单；`models_cache.json` 比快照旧时不用。Codex 升级后要用 `scripts/model-catalog.mjs` 更新快照。
+- Codex 没有能配置的模型菜单，不声明 `setModelMenu`；Lithe 里隐藏模型只影响 Lithe 自己的选择器。
 
-**最近验证**：2026-12-02，macOS（Apple Silicon），未发布工作区。`cargo test`、`cargo clippy --all-targets -- -D warnings` 把
-`lithe-plugin-manifest` 换成本地 #248 检出（`--config 'patch."https://github.com/Lithe-IDEA/Lithe-core-rust".lithe-plugin-manifest.path=…'`）后通过；
-#248 合入后升级固定提交再跑 `--locked`。`cargo fmt --check` 通过。还没有装进 Lithe 运行，也没有在 Windows 上运行。
+**最近验证**：2026-12-04，macOS（Apple Silicon），未发布工作区，固定 Core `53649830`。`cargo test --locked`、
+`cargo clippy --all-targets --locked -- -D warnings`、`cargo fmt --check` 通过。还没有装进 Lithe 运行，也没有在 Windows 上运行。
 
 **验证方法**（macOS 和 Windows 各一遍）：
 
@@ -310,4 +333,6 @@ Core 传 `toolCalls: true` 时（历史分页），工具消息带上实时 `too
 3. 在 Lithe 里加一个供应商、改它的地址、换成它、换默认模型：`config.toml` 里出现对应的改动，其余内容和注释不变；
    `codex` 新会话用的是新模型和供应商。删掉正在用的供应商被拒，换回 `openai` 后再删成功。
 4. 给一个没有 `env_key` 的供应商填密钥：`config.toml` 出现 `experimental_bearer_token`，界面只显示“已设置”；清除后这一行消失。
-5. Lithe 的日志里没有地址、变量值、密钥或请求头值。安装目录的文件不变。
+5. 用包含 #263 的桌面端：用 `openai` 时模型清单和 Codex 的 `/model` 一致，换推理强度、速度后 `config.toml` 的 `model_reasoning_effort`、
+   `service_tier` 跟着变，`codex` 新会话用的是它们；换成自定义供应商后不再列模型。
+6. Lithe 的日志里没有地址、变量值、密钥或请求头值。安装目录的文件不变。
