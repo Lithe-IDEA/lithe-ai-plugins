@@ -1,0 +1,24 @@
+name: Pi
+
+on:
+  pull_request:
+    paths:
+      - plugins/pi/**
+      - .github/workflows/pi.yml
+      - .github/workflows/plugin.yml
+  push:
+    branches: [main]
+    paths:
+      - plugins/pi/**
+      - .github/workflows/pi.yml
+      - .github/workflows/plugin.yml
+
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    uses: ./.github/workflows/plugin.yml
+    with:
+      directory: pi
+      package: io.github.lithe-idea.pi

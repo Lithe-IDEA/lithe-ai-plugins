@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>Pi</title>
+  <rect width="64" height="64" rx="14" fill="#141414"/>
+  <path d="M15 21h34v6H42v22h-7V27h-6v22h-7V27h-7z" fill="#f7f4ee"/>
+  <circle cx="49" cy="15" r="4" fill="#f26a3d"/>
+</svg>
