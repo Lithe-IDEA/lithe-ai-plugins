@@ -34,7 +34,7 @@ Core 启动和回收进程，用户自己的提示、对话框回答和设置选
 | 回合中补充输入 | 支持 | 回合进行中发送的内容交给 Pi 的 `steer`；Pi 接受后才显示为已接受 |
 | 执行命令 | 支持 | Core 支持时，`bash`、`powershell`、`shell` 等执行类工具的命令行随工具调用显示 |
 | 模型与思考等级 | 支持 | 模型列表来自 `get_available_models`，思考等级来自 `get_available_thinking_levels` |
-| 模型与供应商 | 支持 | 读写 `models.json` 里的自定义供应商，以及 `settings.json` 里的默认模型和默认供应商；密钥只写入，不回显 |
+| 模型与供应商 | 支持 | 读写 `models.json` 里的自定义供应商，以及 `settings.json` 里的默认模型和默认供应商；密钥只写入，不回显。`models.json` 的 `//` 注释和尾逗号照 Pi 的规则读取，修改时保留（见“配置文件的写法”） |
 | 模型列表 | 部分 | 默认供应商是 `models.json` 里的自定义供应商时，列出它的模型、各自可用的思考等级和上下文长度；内置供应商不列（见“已知限制”） |
 | 默认思考等级 | 支持 | 读写 `settings.json` 的 `defaultThinkingLevel`，模型有自己的 `modelThinkingLevels` 条目时读写该条目 |
 | 速度 | 不适用 | Pi 没有速度设置 |
@@ -66,7 +66,7 @@ Core 启动和回收进程，用户自己的提示、对话框回答和设置选
   `models.json` 里的自定义供应商（不是内置供应商 ID、没有 `oauth` 登录）时列出它的模型，那正是
   Pi 对这个供应商的完整列表；其余情况列表为空，Lithe 不限制可设的模型。同 ID 的后一个模型替换
   前一个，`modelOverrides` 叠加在上面；任一模型缺 `api` 或 `baseUrl`、或长度不是正数时，Pi 不加载
-  这个供应商，Lithe 也不列。`models.json` 里写了 JSON 注释时插件读不了这个文件，和以前一样。
+  这个供应商，Lithe 也不列。
 - **思考等级写到决定它的那个设置。** Pi 启动时取 `modelThinkingLevels["<供应商>/<模型>"]`，
   没有就取 `defaultThinkingLevel`，再没有就用 `medium`，然后按模型能用的等级就近调整。Lithe 显示
   的是存下来的值，不是调整后的值；修改时模型有自己的条目就改那一条，否则改
@@ -86,6 +86,9 @@ Core 启动和回收进程，用户自己的提示、对话框回答和设置选
   所以没有启用和停用。
 - **扩展对话框的超时不单独计时。** Pi 可能按请求里的 `timeout` 自己选用默认值；
   此时再回答，Pi 会忽略，Lithe 的授权卡片会留到本回合结束。
+- **带注释的 `models.json` 个别修改会被拒绝。** 插件改完后按 Pi 的方式重新读一遍，结果不完全
+  符合这次修改、或会丢掉别处的注释时不写文件，返回 `pi.providers.commentsNotKept`，需要直接编辑
+  文件；详见“配置文件的写法”。
 - **删除供应商不会改默认供应商。** 删除 `models.json` 里的供应商时，`settings.json` 的
   `defaultProvider` 不会同步修改，因为一次变更只写一个文件。若删的是默认供应商，默认项会继续指向
   已删除的 ID，需要重新设置默认供应商。
@@ -138,6 +141,29 @@ Lithe 只读取服务器名、命令、参数、URL，以及环境变量和请�
 编辑时原样保留，新增的变量或请求头写成空字符串。`description`、`exposure`、
 `toolExposure`、`oauth` 等 Pi 自己的键也原样保留，但不在资源库里显示。
 
+## 配置文件的写法
+
+插件按 Pi 1.8.0 读取每个文件的方式读取：Pi 读不了的内容，插件也报 `invalidFile`（空文件按空配置处理）。
+
+| 文件 | Pi 接受的写法 | 插件修改时 |
+| --- | --- | --- |
+| `models.json` | JSON 加 `//` 行注释和 `}`、`]` 前的尾逗号；不接受 `/* */` 块注释 | 严格 JSON 的文件整体重写；用了注释或尾逗号的文件只改动这次修改涉及的值，其余文本原样保留 |
+| `settings.json` | 严格 JSON | 整体重写 |
+| `mcp.json` | 严格 JSON | 整体重写 |
+
+三个文件开头的 UTF-8 BOM 都被 Pi 忽略，插件读取时同样跳过，写回时保留。整体重写沿用原文件空格缩进的
+宽度、换行符（`\n` 或 `\r\n`）、有无末尾换行和键的顺序。
+
+带注释或尾逗号的 `models.json` 这样修改：
+
+- 改值时只换掉那个值，同一行的注释留在原处；新增的供应商、字段和模型沿用文件的缩进和尾逗号习惯。
+- 删除供应商，或清除 `baseUrl`、`api`、`apiKey` 时，写在被删属性里面和它那一行末尾的注释随它删除；
+  其他注释原样保留。
+- 设置供应商的模型会把新模型插到 `models` 最前面；紧跟在 `[` 后面同一行的注释会落到新模型之后，
+  文字不变。
+- 改完后插件按 Pi 的方式重新解析：结果与这次修改不完全一致（例如文件里有重复的键，Pi 只认最后一个），
+  或别处的注释会丢失时，不写文件，返回 `pi.providers.commentsNotKept`。
+
 ## 兼容性
 
 - 插件契约 v0（`schemaVersion 0`、`pluginAPIVersion 0`）。后端固定 Core main 的提交
@@ -148,7 +174,9 @@ Lithe 只读取服务器名、命令、参数、URL，以及环境变量和请�
 - Pi 1.7.0 的 RPC 协议。插件使用 `get_state`、`get_available_models`、`set_model`、
   `get_available_thinking_levels`、`set_thinking_level`、`prompt`、`steer`、`abort` 和扩展 UI 响应。
 - Pi 1.8.0 的 `models.json` 和 `settings.json`：模型列表、思考等级的取值和优先级、内置供应商 ID
-  都按 1.8.0 的文档和实际运行核对。
+  都按 1.8.0 的文档和实际运行核对。三个配置文件接受的写法按 1.8.0 发行包的 `utils/json.js`
+  （`stripJsonComments`）、`core/model-config.js`、`core/settings-manager.js` 和
+  `extensions/mcp/config.js` 核对，Pi 升级后按这几个文件重新核对。
 - 会话文件格式版本 3；扫描器按 `type` 分派，不依赖字段顺序，也接受字符串形式的用户消息
   （Pi 的 user content 可以是字符串，PiG 是数组）。
 
@@ -166,17 +194,20 @@ node --test --test-timeout=60000 scripts/package/*.test.mjs  # 核对 dist/ 里�
 
 后端测试包含一个端到端的原生会话：模拟 Core 启动会话、回答 `get_state` / 模型 / 思考等级，
 发提示，收到文本增量、工具事件和扩展 UI 对话框，回答权限请求，然后结束回合、切换模型。
-另有两个被忽略的测试读取本机的真实数据。`real_sessions_pass_cores_checks` 读取真实 Pi 会话，
+另有三个被忽略的测试读取本机的真实数据。`real_sessions_pass_cores_checks` 读取真实 Pi 会话；
 `real_configuration_lists_models_and_levels_and_changes_nothing` 读取真实的 `models.json` 和
 `settings.json`，按 Core 的规则核对模型列表和思考等级，确认密钥和请求头的值不会出现在回答里，
-原样写回的文本与原文件逐字节相同，文件本身也没被改动：
+原样写回的文本与原文件逐字节相同（带注释和尾逗号的 `models.json` 也一样），文件本身也没被改动；
+`real_mcp_configuration_reads_and_changes_nothing` 对 `mcp.json` 做同样的读取和写回核对：
 
 ```bash
 PI_CODING_AGENT_DIR=~/.pi/agent cargo test real_sessions -- --ignored --nocapture
 cargo test real_configuration -- --ignored --nocapture   # 未设 PI_CODING_AGENT_DIR 时读 ~/.pi/agent
+cargo test real_mcp -- --ignored --nocapture
 ```
 
-两者打印的只有文件数、会话数、调用数、线程数、模型数和失败码，不含路径、正文和配置值。
+它们打印的只有文件数、会话数、调用数、线程数、模型数、服务器数、注释和尾逗号的个数和失败码，
+不含路径、正文和配置值。
 
 Pi 发布新版本后，内置供应商列表（`models.rs` 的 `BUILT_IN`）按下面的方法重新生成，再加上
 Pi 自带 llama 扩展注册的 `llama.cpp`：

@@ -16,6 +16,7 @@ mod configuration;
 #[cfg(test)]
 mod core_cache;
 mod images;
+mod jsonc;
 mod launch;
 mod models;
 mod providers;

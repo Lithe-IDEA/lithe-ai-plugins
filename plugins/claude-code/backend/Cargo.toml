@@ -5,7 +5,7 @@ description = "The Claude Code plugin's backend: translates the CLI's stream-jso
 version = "0.0.3"
 edition = "2021"
 license = "MIT"
-rust-version = "1.87"
+rust-version = "1.88"
 publish = false
 
 [[bin]]

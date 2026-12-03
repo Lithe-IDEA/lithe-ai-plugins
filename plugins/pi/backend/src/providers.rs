@@ -17,6 +17,10 @@
 //! The models of a custom provider in use, the thinking levels Pi offers and
 //! the one it starts with are reported, and the level set in
 //! `settings.json`, as `models.rs` describes.
+//!
+//! Each file is read the way Pi reads it, `//` comments and trailing commas
+//! of `models.json` included, and a change keeps the comments, as `jsonc.rs`
+//! describes; a change that cannot keep them is refused and writes nothing.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,8 +29,9 @@ use lithe_plugin_sdk::{FunctionError, PluginError};
 use serde_json::{json, Map, Value};
 
 use crate::configuration::{
-    check_agent, declared_file, invalid_params, json_text, MAX_FILE, MODELS, SETTINGS,
+    check_agent, declared_file, invalid_params, MAX_FILE, MODELS, SETTINGS,
 };
+use crate::jsonc::{self, json_text, Syntax};
 use crate::models;
 use crate::settings::known_level;
 
@@ -83,6 +88,14 @@ fn write_failed() -> FunctionError {
     refusal(
         "pi.providers.writeFailed",
         "The staged file could not be written.",
+    )
+}
+
+fn comments_not_kept() -> FunctionError {
+    refusal(
+        "pi.providers.commentsNotKept",
+        "models.json has comments or trailing commas that this change cannot keep; \
+         make the change in the file itself.",
     )
 }
 
@@ -198,16 +211,21 @@ fn classify(value: &str) -> (Option<&str>, bool) {
 // ---------------------------------------------------------------------------
 // Files.
 
-/// A declared file's contents as a JSON object: empty when it has no text,
-/// refused when it is not an object.
-fn object_text(text: &str) -> Result<Map<String, Value>, FunctionError> {
-    if text.trim().is_empty() {
-        return Ok(Map::new());
+/// How Pi reads the file with this ID: `models.json` takes `//` comments
+/// and trailing commas, `settings.json` is strict JSON.
+fn syntax_of(id: &str) -> Syntax {
+    if id == MODELS {
+        Syntax::Models
+    } else {
+        Syntax::Json
     }
-    match serde_json::from_str::<Value>(text) {
-        Ok(Value::Object(root)) => Ok(root),
-        _ => Err(invalid_file()),
-    }
+}
+
+/// A declared file's contents as a JSON object, read the way Pi reads the
+/// file: empty when it has no text, refused when Pi refuses it or it is not
+/// an object.
+fn object_text(text: &str, syntax: Syntax) -> Result<Map<String, Value>, FunctionError> {
+    jsonc::object(text, syntax).ok_or_else(invalid_file)
 }
 
 /// A file's text, empty when it does not exist.
@@ -229,7 +247,7 @@ fn object_of(params: &Value, id: &str) -> Result<Option<Map<String, Value>>, Fun
     if !exists {
         return Ok(Some(Map::new()));
     }
-    Ok(Some(object_text(&read_file(&path)?)?))
+    Ok(Some(object_text(&read_file(&path)?, syntax_of(id))?))
 }
 
 // ---------------------------------------------------------------------------
@@ -379,7 +397,9 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
     } else {
         String::new()
     };
-    let mut root = object_text(&text)?;
+    let mut root = object_text(&text, syntax_of(target))?;
+    // What Pi read, for a models.json that is changed in place.
+    let before = (target == MODELS).then(|| root.clone());
     let changed = match op {
         "addProvider" => add_provider(&mut root, change)?,
         "updateProvider" => update_provider(&mut root, change)?,
@@ -409,7 +429,13 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
         }
     };
     if changed {
-        fs::write(&staging, json_text(Value::Object(root), &text)).map_err(|_| write_failed())?;
+        let new = match before {
+            Some(before) => {
+                jsonc::models_text(&text, &before, root).ok_or_else(comments_not_kept)?
+            }
+            None => json_text(Value::Object(root), &text),
+        };
+        fs::write(&staging, new).map_err(|_| write_failed())?;
     }
     Ok(json!({
         "format": "litheAgentProvidersEdit",
@@ -481,7 +507,7 @@ fn set_endpoint(
         }
         Some(_) => return Err(invalid_change()),
         None => {
-            entry.remove("baseUrl");
+            entry.shift_remove("baseUrl");
         }
     }
     match provider.get("protocol") {
@@ -490,7 +516,7 @@ fn set_endpoint(
         }
         Some(_) => return Err(invalid_change()),
         None => {
-            entry.remove("api");
+            entry.shift_remove("api");
         }
     }
     Ok(())
@@ -509,7 +535,7 @@ fn set_key(
         return Ok(());
     }
     if change["clearKey"] == Value::Bool(true) {
-        entry.remove("apiKey");
+        entry.shift_remove("apiKey");
         return Ok(());
     }
     match provider.get("keyVariable") {
@@ -520,7 +546,7 @@ fn set_key(
         None => {
             let stored = entry.get("apiKey").and_then(Value::as_str).unwrap_or("");
             if variable_reference(stored).is_some() {
-                entry.remove("apiKey");
+                entry.shift_remove("apiKey");
             }
         }
     }
@@ -585,7 +611,7 @@ fn remove_provider(root: &mut Map<String, Value>, change: &Value) -> Result<bool
         .as_str()
         .filter(|id| identifier(id))
         .ok_or_else(invalid_change)?;
-    Ok(providers_mut(root)?.remove(id).is_some())
+    Ok(providers_mut(root)?.shift_remove(id).is_some())
 }
 
 #[cfg(test)]
@@ -1159,9 +1185,191 @@ mod tests {
         );
     }
 
+    /// A `models.json` written by hand, with comments and trailing commas,
+    /// which Pi reads.
+    const COMMENTED: &str = r#"{
+  // Providers I run myself.
+  "providers": {
+    "lab": {
+      "baseUrl": "https://lab.example.test/v1", // the lab proxy
+      "api": "openai-completions",
+      "apiKey": "$LAB_KEY",
+      "models": [
+        // fast first
+        { "id": "plain" },
+        { "id": "thinker", "reasoning": true }, // slow
+      ],
+    },
+    "old": { "baseUrl": "https://old.example.test/v1", "api": "openai-completions" }, // retired soon
+  },
+}
+"#;
+
+    fn error_code(result: Result<Value, FunctionError>) -> String {
+        match result {
+            Err(FunctionError::Plugin(error)) => error.code().to_string(),
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_commented_models_json_lists_its_providers_and_models() {
+        let scratch = Scratch::new();
+        fs::write(scratch.models(), COMMENTED).expect("models");
+        fs::write(
+            scratch.settings(),
+            r#"{"defaultProvider":"lab","defaultModel":"thinker"}"#,
+        )
+        .expect("settings");
+        let answer = read(&scratch.params()).expect("read");
+        check_snapshot(&answer);
+        let ids = |key: &str| -> Vec<Value> {
+            answer[key]
+                .as_array()
+                .expect("list")
+                .iter()
+                .map(|item| item["id"].clone())
+                .collect()
+        };
+        assert_eq!(ids("providers"), vec![json!("lab"), json!("old")]);
+        assert_eq!(ids("models"), vec![json!("plain"), json!("thinker")]);
+        assert_eq!(provider(&answer, "lab")["keyVariable"], "LAB_KEY");
+    }
+
+    #[test]
+    fn changes_to_a_commented_models_json_keep_its_comments() {
+        let scratch = Scratch::new();
+        fs::write(scratch.models(), COMMENTED).expect("models");
+        let change = |change: Value| {
+            scratch
+                .edit(MODELS, &scratch.models(), change)
+                .expect("change")["changed"]
+                == true
+        };
+        assert!(change(json!({ "op": "addProvider",
+            "provider": { "id": "gw", "baseUrl": "https://gw.example.test/v1",
+                          "protocol": "openai-completions", "model": "g1" },
+            "key": "k-new" })));
+        assert!(change(json!({ "op": "updateProvider",
+            "provider": { "id": "lab", "baseUrl": "https://lab2.example.test/v1",
+                          "protocol": "openai-completions", "keyVariable": "LAB_KEY",
+                          "model": "deep" } })));
+        // The comment beside the removed provider goes with it.
+        assert!(change(json!({ "op": "removeProvider", "id": "old" })));
+        assert_eq!(
+            fs::read_to_string(scratch.models()).expect("models"),
+            r#"{
+  // Providers I run myself.
+  "providers": {
+    "lab": {
+      "baseUrl": "https://lab2.example.test/v1", // the lab proxy
+      "api": "openai-completions",
+      "apiKey": "$LAB_KEY",
+      "models": [
+        {
+          "id": "deep",
+        },
+        // fast first
+        { "id": "plain" },
+        { "id": "thinker", "reasoning": true }, // slow
+      ],
+    },
+    "gw": {
+      "baseUrl": "https://gw.example.test/v1",
+      "api": "openai-completions",
+      "apiKey": "k-new",
+      "models": [
+        {
+          "id": "g1",
+        },
+      ],
+    },
+  },
+}
+"#
+        );
+    }
+
+    #[test]
+    fn a_change_a_commented_models_json_cannot_take_is_refused_and_nothing_is_written() {
+        let scratch = Scratch::new();
+        // Pi reads the last of two equal keys, so the copy above is dead text
+        // the change cannot be written into.
+        let text = r#"{
+  "providers": { "lab": { "baseUrl": "https://a.example.test/v1" } },
+  // pasted again
+  "providers": { "lab": { "baseUrl": "https://b.example.test/v1" } },
+}
+"#;
+        fs::write(scratch.models(), text).expect("models");
+        let refused = scratch.edit(
+            MODELS,
+            &scratch.models(),
+            json!({ "op": "updateProvider",
+                    "provider": { "id": "lab", "baseUrl": "https://c.example.test/v1" } }),
+        );
+        assert_eq!(error_code(refused), "pi.providers.commentsNotKept");
+        assert_eq!(fs::read_to_string(scratch.models()).expect("models"), text);
+    }
+
+    #[test]
+    fn settings_json_is_strict_json_with_or_without_a_byte_order_mark() {
+        let scratch = Scratch::new();
+        // Pi refuses a comment in settings.json, so the plugin does too.
+        fs::write(
+            scratch.settings(),
+            "{\n  // mine\n  \"defaultModel\": \"m\"\n}\n",
+        )
+        .expect("settings");
+        assert_eq!(
+            error_code(read(&scratch.params())),
+            "pi.providers.invalidFile"
+        );
+        // A byte order mark is read past and kept.
+        fs::write(
+            scratch.settings(),
+            "\u{feff}{\n  \"defaultModel\": \"m\"\n}",
+        )
+        .expect("settings");
+        assert_eq!(read(&scratch.params()).expect("read")["model"]["id"], "m");
+        scratch
+            .edit(
+                SETTINGS,
+                &scratch.settings(),
+                json!({ "op": "setModel", "model": "n" }),
+            )
+            .expect("model");
+        assert_eq!(
+            fs::read_to_string(scratch.settings()).expect("settings"),
+            "\u{feff}{\n  \"defaultModel\": \"n\"\n}"
+        );
+    }
+
+    #[test]
+    fn removing_a_provider_keeps_the_others_in_their_order() {
+        let scratch = Scratch::new();
+        fs::write(
+            scratch.models(),
+            "{\n  \"providers\": {\n    \"a\": {},\n    \"b\": {},\n    \"c\": {}\n  }\n}\n",
+        )
+        .expect("models");
+        scratch
+            .edit(
+                MODELS,
+                &scratch.models(),
+                json!({ "op": "removeProvider", "id": "a" }),
+            )
+            .expect("remove");
+        assert_eq!(
+            fs::read_to_string(scratch.models()).expect("models"),
+            "{\n  \"providers\": {\n    \"b\": {},\n    \"c\": {}\n  }\n}\n"
+        );
+    }
+
     /// Reads this computer's Pi configuration and prints only counts: the
     /// answer passes Core's checks and leaks no key or header value, an edit
-    /// would write each file back byte for byte, and reading changed no byte.
+    /// would write each file back byte for byte, comments and trailing
+    /// commas included, and reading changed no byte.
     ///
     /// `cargo test real_configuration -- --ignored --nocapture`, with
     /// `PI_CODING_AGENT_DIR` set when Pi's agent directory is not
@@ -1189,7 +1397,8 @@ mod tests {
         let file: Value = before
             .0
             .as_deref()
-            .and_then(|bytes| serde_json::from_slice(bytes).ok())
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| jsonc::parse(text, Syntax::Models))
             .unwrap_or(Value::Null);
         let mut secrets = 0;
         for (_, provider) in file["providers"].as_object().into_iter().flatten() {
@@ -1205,11 +1414,23 @@ mod tests {
         // An edit writes everything it does not change back as it was.
         let mut identical = 0;
         let mut present = 0;
-        for text in [&before.0, &before.1].into_iter().flatten() {
+        let (mut comments, mut commas) = (0, 0);
+        for (id, bytes) in [(MODELS, &before.0), (SETTINGS, &before.1)] {
+            let Some(bytes) = bytes else {
+                continue;
+            };
             present += 1;
-            let text = String::from_utf8(text.clone()).expect("UTF-8");
-            let root = object_text(&text).expect("a JSON object");
-            if json_text(Value::Object(root), &text) == text {
+            let text = String::from_utf8(bytes.clone()).expect("UTF-8");
+            let root = object_text(&text, syntax_of(id)).expect("a JSON object");
+            let written = if id == MODELS {
+                let (file_comments, file_commas) = jsonc::extras(&text);
+                comments += file_comments;
+                commas += file_commas;
+                jsonc::models_text(&text, &root, root.clone())
+            } else {
+                Some(json_text(Value::Object(root), &text))
+            };
+            if written.as_deref() == Some(text.as_str()) {
                 identical += 1;
             }
         }
@@ -1228,7 +1449,8 @@ mod tests {
             .count();
         println!(
             "providers {}, models {} ({listed_levels} take levels), efforts {}, effort in use {}, \
-             model set {}, provider set {}, values checked {secrets}, files rewritten identically {identical}/{present}",
+             model set {}, provider set {}, values checked {secrets}, files rewritten identically {identical}/{present}, \
+             models.json comments {comments}, trailing commas {commas}",
             count("providers"),
             count("models"),
             count("efforts"),

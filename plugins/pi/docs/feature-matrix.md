@@ -21,6 +21,8 @@
 | 模型列表（设置） | 部分 | 默认供应商是 `models.json` 的自定义供应商时列出它的模型、可用等级和上下文长度；内置供应商不列 |
 | 思考等级 | 支持 | `get_available_thinking_levels` / `set_thinking_level` |
 | 默认思考等级（设置） | 支持 | `modelThinkingLevels` 的模型条目，否则 `defaultThinkingLevel`；其他内容原样保留 |
+| 带注释的 `models.json` | 支持 | 照 Pi 读取 `//` 注释和尾逗号；修改只改动涉及的值，注释原样保留，保不住时拒绝（`pi.providers.commentsNotKept`） |
+| 配置文件的 BOM、缩进与换行 | 支持 | 读取跳过 BOM；写回保留 BOM、空格缩进宽度、`\n`/`\r\n` 和键的顺序；`settings.json`、`mcp.json` 与 Pi 一样只认严格 JSON |
 | 速度 | 不适用 | Pi 没有速度设置 |
 | 模型菜单 | 不支持 | 不写 `enabledModels`，它是对所有供应商生效的模式 |
 | 用量 | 支持 | assistant 消息的 usage 汇总 |

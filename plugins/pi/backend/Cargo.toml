@@ -5,7 +5,7 @@ description = "The Pi plugin's backend: translates the CLI's RPC sessions for Li
 version = "0.0.1"
 edition = "2021"
 license = "MIT"
-rust-version = "1.87"
+rust-version = "1.88"
 publish = false
 
 [[bin]]
@@ -18,6 +18,11 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 # A prompt's images go to the RPC prompt as base64.
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# A models.json with comments or trailing commas is changed in place through
+# its concrete syntax tree, so the user's comments stay. Only the tree is
+# used: reading follows Pi's own comment stripping (jsonc.rs), which accepts
+# less than JSONC does.
+jsonc-parser = { version = "0.34", default-features = false, features = ["cst"] }
 # The Rust plugin SDK has no release tag yet. Pin a commit of Lithe-core-rust
 # main that has the resume arguments of PR #262 and the listed models and
 # reasoning efforts of PR #263; codex and claude-code pin it too. No released

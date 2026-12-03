@@ -5,7 +5,7 @@ description = "The Codex plugin's backend: translates the CLI's app-server sessi
 version = "0.0.3"
 edition = "2021"
 license = "MIT"
-rust-version = "1.87"
+rust-version = "1.88"
 publish = false
 
 [[bin]]

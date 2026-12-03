@@ -5,7 +5,8 @@
 //! streamable HTTP, and the legacy SSE transport is rejected. Lithe owns the
 //! file only through this backend: `read` reports names, commands and the
 //! names of environment variables and headers, never their values; `edit`
-//! changes a staged copy and keeps every other key, secret included.
+//! changes a staged copy and keeps every other key, secret included. Like
+//! Pi, the file is read as strict JSON after a byte order mark (`jsonc.rs`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 use lithe_plugin_sdk::{FunctionError, PluginError};
 use serde_json::{json, Map, Value};
 
+use crate::jsonc::{self, json_text, Syntax};
 use crate::launch::AGENT;
 
 pub const READ: &str = "pi.configuration.read";
@@ -302,17 +304,10 @@ pub fn read(params: &Value) -> Result<Snapshot, FunctionError> {
     check_agent(params)?;
     let (path, exists) = given_file(params)?;
     let mut skipped = 0;
-    let root = if exists {
-        match read_text(&path)? {
-            Some(text) if text.trim().is_empty() => Map::new(),
-            Some(text) => match serde_json::from_str::<Value>(&text) {
-                Ok(Value::Object(root)) => root,
-                _ => return Err(invalid_file()),
-            },
-            None => Map::new(),
-        }
-    } else {
-        Map::new()
+    let text = if exists { read_text(&path)? } else { None };
+    let root = match text {
+        Some(text) => jsonc::object(&text, Syntax::Json).ok_or_else(invalid_file)?,
+        None => Map::new(),
     };
     let mut servers = Vec::new();
     match root.get("mcpServers") {
@@ -477,14 +472,7 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
     } else {
         String::new()
     };
-    let mut root = if text.trim().is_empty() {
-        Map::new()
-    } else {
-        match serde_json::from_str::<Value>(&text) {
-            Ok(Value::Object(root)) => root,
-            _ => return Err(invalid_file()),
-        }
-    };
+    let mut root = jsonc::object(&text, Syntax::Json).ok_or_else(invalid_file)?;
     let edited = match change {
         Change::Put(server) => put_server(&mut root, server)?,
         Change::Remove(name) => remove_server(&mut root, &name)?,
@@ -526,16 +514,19 @@ fn put_server(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    entry.remove("command");
-    entry.remove("args");
-    entry.remove("url");
-    entry.remove("type");
+    // A key the entry keeps stays where the user put it.
+    entry.shift_remove("type");
     if let Some(command) = server.command {
+        entry.shift_remove("url");
         entry.insert("command".into(), command.into());
-        if !server.args.is_empty() {
+        if server.args.is_empty() {
+            entry.shift_remove("args");
+        } else {
             entry.insert("args".into(), json!(server.args));
         }
     } else if let Some(url) = server.url {
+        entry.shift_remove("command");
+        entry.shift_remove("args");
         entry.insert("url".into(), url.into());
     }
     // Names travel; values stay in the file when the user already set them.
@@ -546,7 +537,7 @@ fn put_server(
         match names {
             Some(names) => {
                 if names.is_empty() {
-                    entry.remove(key);
+                    entry.shift_remove(key);
                     continue;
                 }
                 let old = entry.get(key).and_then(Value::as_object);
@@ -588,50 +579,10 @@ fn remove_server(
     name: &str,
 ) -> Result<Option<Map<String, Value>>, FunctionError> {
     let servers = servers_mut(root)?;
-    if servers.remove(name).is_none() {
+    if servers.shift_remove(name).is_none() {
         return Err(not_found());
     }
     Ok(Some(root.clone()))
-}
-
-/// The file's indentation, so a rewrite keeps the layout the user had.
-fn indent_of(text: &str) -> usize {
-    text.lines()
-        .skip(1)
-        .find_map(|line| {
-            let spaces = line.len() - line.trim_start_matches(' ').len();
-            (spaces > 0).then_some(spaces)
-        })
-        .unwrap_or(2)
-}
-
-/// `root` as the text of a file that held `original`: pretty JSON with the
-/// file's indentation, its keys in their order, and a final line break when
-/// the file had one. Pi writes `settings.json` without one; a new file gets
-/// one.
-pub(crate) fn json_text(root: Value, original: &str) -> String {
-    let mut text = serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string());
-    let indent = indent_of(original).clamp(1, 8);
-    if indent != 2 {
-        let mut adjusted = String::with_capacity(text.len());
-        for (index, line) in text.split('\n').enumerate() {
-            if index > 0 {
-                adjusted.push('\n');
-            }
-            let spaces = line.len() - line.trim_start_matches(' ').len();
-            if spaces > 0 {
-                adjusted.push_str(&" ".repeat(spaces / 2 * indent));
-                adjusted.push_str(&line[spaces..]);
-            } else {
-                adjusted.push_str(line);
-            }
-        }
-        text = adjusted;
-    }
-    if original.trim().is_empty() || original.ends_with('\n') {
-        text.push('\n');
-    }
-    text
 }
 
 #[cfg(test)]
@@ -771,5 +722,106 @@ mod tests {
             "id": "mcp", "path": scratch.file(), "exists": true,
         }] }))
         .is_err());
+    }
+
+    #[test]
+    fn mcp_json_is_strict_json_with_or_without_a_byte_order_mark() {
+        let scratch = Scratch::new();
+        let read_file = || {
+            read(&json!({ "agentID": AGENT, "files": [{
+                "id": "mcp", "path": scratch.file(), "exists": true,
+            }] }))
+        };
+        // Pi refuses comments and trailing commas in mcp.json.
+        for text in [
+            "{\"mcpServers\": {\"a\": {\"command\": \"a\"}}, // mine\n}",
+            "{\"mcpServers\": {\"a\": {\"command\": \"a\"},}}",
+        ] {
+            fs::write(scratch.file(), text).expect("write");
+            match read_file() {
+                Err(FunctionError::Plugin(error)) => {
+                    assert_eq!(error.code(), "pi.configuration.invalidFile")
+                }
+                _ => panic!("not refused: {text:?}"),
+            }
+        }
+        // A byte order mark is read past and kept; removing a server keeps
+        // the others in their order.
+        fs::write(
+            scratch.file(),
+            "\u{feff}{\n  \"mcpServers\": {\n    \"a\": { \"command\": \"a\" },\n    \"b\": { \"command\": \"b\" },\n    \"c\": { \"command\": \"c\" }\n  }\n}\n",
+        )
+        .expect("write");
+        assert_eq!(
+            scratch.read().answer["mcpServers"].as_array().map(Vec::len),
+            Some(3)
+        );
+        scratch.edit(json!({ "category": "mcpServers", "op": "remove", "name": "a" }));
+        assert_eq!(
+            fs::read_to_string(scratch.file()).expect("read"),
+            "\u{feff}{\n  \"mcpServers\": {\n    \"b\": {\n      \"command\": \"b\"\n    },\n    \"c\": {\n      \"command\": \"c\"\n    }\n  }\n}\n"
+        );
+    }
+
+    #[test]
+    fn an_edited_server_keeps_its_keys_where_they_were() {
+        let scratch = Scratch::new();
+        fs::write(
+            scratch.file(),
+            r#"{"mcpServers":{"files":{"description":"d","command":"npx","args":["a"],"env":{"T":"v"},"exposure":"x"}}}"#,
+        )
+        .expect("write");
+        scratch.edit(json!({ "category": "mcpServers", "op": "put",
+            "server": { "name": "files", "transport": "stdio", "command": "npx",
+                "args": ["a", "b"], "environmentNames": ["T"] } }));
+        let file: Value =
+            serde_json::from_str(&fs::read_to_string(scratch.file()).expect("read")).expect("JSON");
+        let keys: Vec<&String> = file["mcpServers"]["files"]
+            .as_object()
+            .expect("server")
+            .keys()
+            .collect();
+        assert_eq!(keys, ["description", "command", "args", "env", "exposure"]);
+        assert_eq!(file["mcpServers"]["files"]["args"], json!(["a", "b"]));
+    }
+
+    /// Reads this computer's `mcp.json` and prints only counts: the servers
+    /// the library shows, and that a rewrite with no change would give the
+    /// same bytes and reading changed none.
+    ///
+    /// `cargo test real_mcp -- --ignored --nocapture`, with
+    /// `PI_CODING_AGENT_DIR` set when Pi's agent directory is not
+    /// `~/.pi/agent`.
+    #[test]
+    #[ignore = "reads the Pi configuration of this computer"]
+    fn real_mcp_configuration_reads_and_changes_nothing() {
+        let directory = std::env::var_os("PI_CODING_AGENT_DIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".pi/agent")))
+            .expect("an agent directory");
+        let path = directory.join("mcp.json");
+        let before = fs::read(&path).ok();
+        let snapshot = read(&json!({ "agentID": AGENT, "files": [{
+            "id": MCP, "path": path, "exists": path.exists(),
+        }] }))
+        .unwrap_or_else(|error| panic!("{error:?}"));
+        let identical = before.as_deref().map(|bytes| {
+            let text = std::str::from_utf8(bytes).expect("UTF-8");
+            let root = jsonc::object(text, Syntax::Json).expect("a JSON object");
+            json_text(Value::Object(root), text) == text
+        });
+        assert_ne!(
+            identical,
+            Some(false),
+            "mcp.json would not be written back as it was"
+        );
+        assert_eq!(fs::read(&path).ok(), before, "mcp.json changed");
+        println!(
+            "mcp.json present {}, servers {}, skipped {}, rewritten identically {}",
+            u8::from(before.is_some()),
+            snapshot.answer["mcpServers"].as_array().map_or(0, Vec::len),
+            snapshot.skipped,
+            u8::from(identical == Some(true)),
+        );
     }
 }
