@@ -244,12 +244,15 @@ fn real_sessions_pass_cores_checks() {
     println!("threads {threads} in the first {} sessions", sessions.len());
     assert_eq!(threads, 0);
     let (mut calls, mut prompted) = (0, 0);
+    let (mut cancelled, mut tool_calls) = (0, 0);
     store
         .for_each_call(&CallFilter::default(), |entry| {
             calls += 1;
             prompted += u32::from(entry.call.prompt_range.is_some());
+            cancelled += u32::from(entry.call.cancelled);
+            tool_calls += entry.call.tool_uses.map_or(0, |uses| u32::from(uses > 0));
             Ok(())
         })
         .expect("calls");
-    println!("calls {calls}: prompt {prompted}");
+    println!("calls {calls}: prompt {prompted} cancelled {cancelled} with tool calls {tool_calls}");
 }

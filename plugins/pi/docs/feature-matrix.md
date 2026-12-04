@@ -31,6 +31,7 @@
 | 会话列表 / 标题 | 支持 | 会话头 + `session_info` + 首条用户消息 |
 | 会话搜索 | 支持 | 用户、assistant 文本、思考和扩展消息片段 |
 | 请求的提示位置 | 支持 | Lithe 要提示范围（`promptRanges`，Core #276）时，每次调用（压缩除外）报它之前最近一句用户提示所在的行；2026-12-04 macOS 用本机 11 个真实会话文件经 Core `485e3fba` 读取，0 个失败，442 次调用里 440 次带提示范围 |
+| 工具调用与已取消 | 支持 | 每次调用报回复里的工具调用数（`toolUses`），`stopReason` 为 `aborted` 的报为已取消（`cancelled`）；2026-12-05 macOS 用本机 11 个真实会话文件经 Core `b6957ad6` 读取，0 个失败，442 次调用里 395 次有工具调用、3 次已取消（`records.rs` 的 `scan_counts_tool_calls_and_marks_a_stopped_reply_cancelled`） |
 | 会话详情 | 支持 | 用户、assistant、思考、工具调用与工具结果 |
 | MCP 服务器读 | 支持 | 用户级 `mcp.json` |
 | MCP 服务器增删 | 支持 | stdio 与 streamable HTTP；SSE 拒绝 |
