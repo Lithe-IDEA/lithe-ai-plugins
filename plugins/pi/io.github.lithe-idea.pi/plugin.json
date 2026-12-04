@@ -62,6 +62,12 @@
           "update"
         ]
       },
+      "latestVersion": {
+        "function": "pi.latestVersion"
+      },
+      "install": {
+        "url": "https://pi.dev"
+      },
       "sessionSources": [
         {
           "id": "sessions",

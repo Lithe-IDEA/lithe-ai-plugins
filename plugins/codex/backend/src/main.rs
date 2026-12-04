@@ -15,8 +15,10 @@
 mod configuration;
 #[cfg(test)]
 mod core_cache;
+mod latest_version;
 mod launch;
 mod models;
+mod network;
 mod providers;
 mod records;
 mod session;
@@ -70,6 +72,15 @@ fn backend() -> Result<Backend, SdkError> {
             providers::read(&params, &configuration::Places::of_this_user())
         })?
         .function(providers::EDIT, |params, _| providers::edit(&params))?
+        // Core asks at most every six hours, or when the user checks.
+        .function(latest_version::FUNCTION, |params, context| {
+            context.check_cancelled()?;
+            latest_version::latest_version(
+                &params,
+                &|name| std::env::var(name).ok(),
+                &latest_version::Places::published(),
+            )
+        })?
         .on_agent_sessions(move |start, handle| {
             CodexSession::start(start, handle, diagnostics.clone())
         });
@@ -155,6 +166,20 @@ mod tests {
             providers["operations"],
             serde_json::json!(providers::OPERATIONS)
         );
+        // The newest version is looked up by the function the backend
+        // serves, and the install page is one Core takes.
+        assert_eq!(agent["latestVersion"]["function"], latest_version::FUNCTION);
+        assert!(lithe_plugin_agents::is_page_url(
+            agent["install"]["url"].as_str().expect("install page")
+        ));
+        // This Core knows the function and the install page: a page that is
+        // not HTTPS and a function ID that is not one are refused.
+        let mut insecure = manifest.clone();
+        insecure["agents"][0]["install"]["url"] = json!("http://github.com/openai/codex");
+        assert!(lithe_plugin_manifest::validate_manifest_value(insecure).is_err());
+        let mut unnamed = manifest.clone();
+        unnamed["agents"][0]["latestVersion"]["function"] = json!("Latest Version");
+        assert!(lithe_plugin_manifest::validate_manifest_value(unnamed).is_err());
         // The icon's files are in the package.
         let package = concat!(env!("CARGO_MANIFEST_DIR"), "/../io.github.lithe-idea.codex");
         for key in ["path", "darkPath"] {
@@ -360,6 +385,17 @@ mod tests {
         assert_eq!(
             refused["error"]["data"]["code"],
             "codex.configuration.unknownAgent"
+        );
+
+        // So does the latest-version function, before it reaches the network.
+        let refused = core.call(
+            latest_version::FUNCTION,
+            json!({ "agentID": "claude", "timeoutMilliseconds": 20000,
+                "maximumResponseBytes": 1048576 }),
+        );
+        assert_eq!(
+            refused["error"]["data"]["code"],
+            "codex.latestVersion.unknownAgent"
         );
     }
 

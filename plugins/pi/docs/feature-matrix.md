@@ -3,6 +3,7 @@
 | 能力 | 状态 | 备注 |
 | --- | --- | --- |
 | 在 Agent 窗口运行 Pi | 支持 | `pi --mode rpc` |
+| 最新版本检查 | 支持 | `pi.latestVersion` 问 `https://pi.dev/api/latest-version`，走 `HTTPS_PROXY`、settings.json 的 `httpProxy` 和 `NODE_EXTRA_CA_CERTS`；设了 `PI_OFFLINE` 时不问；清单带安装说明页 `install.url`（2026-12-04 本地后端测试通过，桌面端未发布） |
 | 文本提示 | 支持 | 每回合一条 `prompt` |
 | 图片提示 | 支持 | base64 图片块；超过 5 MB 或 8000 像素边长时缩放 |
 | 文件 / 文件夹提示 | 支持 | 以 `[@名称](file:///…)` 链接写进正文 |

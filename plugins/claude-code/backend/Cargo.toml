@@ -15,15 +15,26 @@ path = "src/main.rs"
 [dependencies]
 # Session files time every line in RFC 3339.
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-# The SDK has no release tag yet. Pin a commit of Lithe-core-rust main that has
-# the session threads and resume arguments of PR #262 and the listed models,
-# efforts and speeds of PR #263. No released Lithe desktop has them yet:
-# requires a host built with this Core revision or a later one.
-lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "53649830a5d395076542772cd4f5db574769984e" }
+# The SDK has no release tag yet. Pin the head of Lithe-core-rust PR #268
+# (branch feat/agent-cli-versions, not merged yet), which has the latestVersion
+# function and install page of agents on top of main 53649830: the session
+# threads and resume arguments of PR #262 and the listed models, efforts and
+# speeds of PR #263. Once #268 merges, pin its merge commit on main instead.
+# No released Lithe desktop has them yet: requires a host built with this Core
+# revision or a later one.
+lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "78e2c8d25a3ef5919769f17543884695458f8eff" }
 # The images of a prompt go to the CLI in base64, scaled down when the
 # Messages API takes them smaller.
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# latestVersion asks where Claude Code is published (npm, Homebrew or
+# Anthropic's release channel) for its newest version: one bounded HTTPS GET.
+# native-tls uses the system's TLS and trust store on macOS and Windows, so no
+# C toolchain is needed for the Windows ARM64 cross build.
+ureq = { version = "3.5", default-features = false, features = ["native-tls"] }
+# Mozilla's roots, trusted with the extra certificates of NODE_EXTRA_CA_CERTS,
+# as Claude Code does. The same crate ureq links for native-tls.
+webpki-root-certs = "1"
 # .claude.json and settings.json are rewritten with their keys where they
 # were, in the indent they had, and every number as it was: without
 # float_roundtrip a number of 17 digits can come back one digit shorter.
@@ -33,11 +44,13 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 [dev-dependencies]
 # Core's own check of the manifest, the one every host runs before installing
 # the plugin; a test passes plugin.json through it. Same commit as the SDK.
-lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "53649830a5d395076542772cd4f5db574769984e" }
+lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "78e2c8d25a3ef5919769f17543884695458f8eff" }
 # Core's session cache, which checks and stores what the scan function
 # answers; a test reads session files through it the way Lithe does.
-lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "53649830a5d395076542772cd4f5db574769984e" }
-lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "53649830a5d395076542772cd4f5db574769984e" }
+lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "78e2c8d25a3ef5919769f17543884695458f8eff" }
+# Core's rule for a page URL, which releaseNotesUrl and install.url follow.
+lithe-plugin-agents = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "78e2c8d25a3ef5919769f17543884695458f8eff" }
+lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "78e2c8d25a3ef5919769f17543884695458f8eff" }
 
 [profile.release]
 strip = true

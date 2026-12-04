@@ -59,6 +59,12 @@
           "update"
         ]
       },
+      "latestVersion": {
+        "function": "claude.latestVersion"
+      },
+      "install": {
+        "url": "https://code.claude.com/docs/en/setup"
+      },
       "sessionSources": [
         {
           "id": "projects",
