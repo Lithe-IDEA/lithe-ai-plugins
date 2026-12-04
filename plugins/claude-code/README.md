@@ -30,14 +30,15 @@
 > 0.0.2 需要 Lithe 桌面端 0.8.23 或更新版本：对话中排进下一轮、回答提问和按实时样式回显历史里的工具调用，用到 0.8.23 在 `agents` 0 内新增的请求和事件；
 > 清单的 `toolDefinitions` 1（`npm` 归到“包管理器”一组）需要 0.8.22。
 > 0.0.3 在 Lithe 桌面端 0.8.24 或更新版本上把命令类工具调用的命令行单独发给 Lithe（`agents` 0 内的 `toolCommands`）；更早的桌面端不声明它，工具调用照旧只有标题。
-> 下一版（未发布）的后端固定 Core main `78e2c8d25a3ef5919769f17543884695458f8eff`，用到其中四项 `agents` 0 内的补充：
+> 下一版（未发布）的后端固定 Core main `485e3fbadb70a7ddf28e84e8b08a4bcfc7226e26`，用到其中五项 `agents` 0 内的补充：
 > [Lithe-core-rust#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248) 和 [#249](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/249)
 > （给 AI 管理窗口回答模型与供应商，`configuration.providers`，清单声明 `listKeptBy: "lithe"`，并新增 `credentials.store` 权限存供应商密钥；
 > Lithe 桌面端 0.8.25 起包含）、
 > [#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)（清单的 `terminal.resumeArguments`，`scan` 回答子代理线程 `threads`）和
 > [#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)（`providers.read` 列出模型、推理强度、速度和 `/model` 菜单，修改 `setEffort`、`setSpeed`、`setModelMenu`，`setModel` 带上推理强度和速度）。
 > [#268](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/268)（清单的 `latestVersion.function` 回答 CLI 的最新版本，`install.url` 给出安装说明页；插件按 CLI 自己的更新来源去问，走用户的代理设置）。
-> #262、#263 和 #268 还没有发布的桌面端版本包含（0.8.26 固定的 Core 是 `362cb813`），要用这个 Core 提交或更新的 Core 构建的桌面端。
+> [#272](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/272)（清单的 `configuration.hooks` 声明资源库的通用 Hook 事件在 Claude Code 里的事件名和匹配条件）。
+> #262、#263、#268 和 #272 还没有发布的桌面端版本包含（0.8.26 固定的 Core 是 `362cb813`），要用这个 Core 提交或更新的 Core 构建的桌面端。
 > 按 Claude Code 2.1.332 的真实输出核对过，模型与供应商按 2.1.333 核对；子代理线程、继续会话的参数、模型清单、订阅的额外模型、推理强度、速度和 `/model` 菜单
 > 按本机 Claude Code 2.1.335 的会话文件、`claude --help` 和程序里的设置说明核对。
 
@@ -52,7 +53,7 @@
 | 终端 | 在 Lithe 的终端里直接运行 `claude`；“更新”运行 `claude update`；在终端里继续一个已记录的会话时运行 `claude --resume <会话 ID>`（清单的 `terminal.resumeArguments`） |
 | 安装 CLI | 找不到 `claude` 时，Lithe 提示并打开插件管理，在 Claude Code 的 Agent 卡片上用 npm 安装 `@anthropic-ai/claude-code`：装进 Lithe 为插件管理的目录，或装到 npm 的全局目录；运行前显示完整命令行、会联网和安装位置，用户确认后才运行 |
 | 会话记录 | 读 `~/.claude/projects/**/*.jsonl`（设置了 `CLAUDE_CONFIG_DIR` 时也读 `$CLAUDE_CONFIG_DIR/projects`），给 Lithe 的用量统计、历史列表和全文搜索：每次模型调用的模型、输入、输出、缓存读取和 5 分钟、1 小时缓存写入；会话标题、工作目录和 CLI 版本；子代理的调用归到它所在的会话，Lithe 要线程时（`threads`）另报每个子代理线程：线程 ID（`agentId`）、类别（CLI 记下的 `agentType`，没有时取启动它的 `Agent` 调用的 `subagent_type`）、启动它的线程（子代理里再启动的子代理）、开始和最后改动的时间，以及标题（启动它时给的任务，即子代理文件里第一句回答之前的提示词；从上下文分叉出来的子代理没有自己的任务，不给标题） |
-| 资源库 | Lithe 的 Agent 资源库（指令、技能、MCP 服务器、Hooks）读到 Claude Code 现在的用户配置：`~/.claude.json`（设置了 `CLAUDE_CONFIG_DIR` 时是它下面的 `.claude.json`）顶层 `mcpServers` 里的 MCP 服务器，用户 `settings.json` 的 `hooks` 里的命令 Hook，以及 `enabledPlugins` 打开的 Claude Code 插件带来的 MCP 服务器、Hook 和技能（标出来自哪个插件，只显示，不修改）。用户在资源库里给 Claude Code 加上或删掉一个 MCP 服务器或 Hook 时，插件改 Claude Code 自己的配置文件，其余内容、键的顺序、缩进和数字的写法原样保留。指令写进 `CLAUDE.md`、读用户自己的技能和把资源库的技能链接进 `~/.claude/skills` 由 Core 完成，不经后端 |
+| 资源库 | Lithe 的 Agent 资源库（指令、技能、MCP 服务器、Hooks）读到 Claude Code 现在的用户配置：`~/.claude.json`（设置了 `CLAUDE_CONFIG_DIR` 时是它下面的 `.claude.json`）顶层 `mcpServers` 里的 MCP 服务器，用户 `settings.json` 的 `hooks` 里的命令 Hook，以及 `enabledPlugins` 打开的 Claude Code 插件带来的 MCP 服务器、Hook 和技能（标出来自哪个插件，只显示，不修改）。用户在资源库里给 Claude Code 加上或删掉一个 MCP 服务器或 Hook 时，插件改 Claude Code 自己的配置文件，其余内容、键的顺序、缩进和数字的写法原样保留。资源库里用通用事件写的 Hook（答完一轮、工具调用前后、发出提示时、会话开始时）按清单的 `configuration.hooks` 写成 Claude Code 的 `Stop`、`PostToolUse`、`PreToolUse`、`UserPromptSubmit`、`SessionStart`，“运行命令”匹配 `Bash`，“修改文件”匹配 `Edit|Write`，会话开始的五种方式（`startup`、`resume`、`clear`、`compact`、`fork`）同名；翻译由 Core 按声明完成，后端收到的就是 Claude Code 的写法。指令写进 `CLAUDE.md`、读用户自己的技能和把资源库的技能链接进 `~/.claude/skills` 由 Core 完成，不经后端 |
 | 模型与供应商 | Lithe 的 AI 管理窗口读到 Claude Code 用户 `settings.json` 里的模型（`env` 块的 `ANTHROPIC_MODEL` 优先于 `model`）、当前供应商（`env` 块里按 Claude Code 的顺序第一个打开的 `CLAUDE_CODE_USE_*`，都没有时是 Anthropic 自己的接口，`ANTHROPIC_BASE_URL` 把它换成自定义接口）、Claude Code 的 7 个内置供应商（Anthropic、Amazon Bedrock、Microsoft Foundry、Claude Platform on AWS、Claude Platform on Google Cloud、Amazon Bedrock (Mantle)、Google Vertex AI，块里设了它们的接口地址变量时带上地址）和 `ANTHROPIC_BASE_URL` 这个自定义接口（地址、有没有密钥、`ANTHROPIC_CUSTOM_HEADERS` 里的请求头名），以及用 Anthropic 账号登录时的邮箱。Claude Code 只认一个自定义接口，所以用户保存的自定义供应商列表（名字、地址、模型）由 Lithe 记，密钥由插件存进系统凭据（只写不读回）；用户在 Lithe 里加、改、删保存的供应商，切换到其中一个或切回 Anthropic，或换模型、推理强度和速度时，插件改 `settings.json` 的 `env` 块、`model`、`modelSettings` 和 `fastMode`，其余内容、键的顺序和缩进原样保留 |
 | 模型清单、推理强度、速度和菜单 | 用 Anthropic 自己的接口（`env` 块没有打开 `CLAUDE_CODE_USE_*`，也没有 `ANTHROPIC_BASE_URL`）时，AI 管理窗口列出 Claude Code 的系列别名 `opus`、`sonnet`、`haiku`、`fable`，订阅带来的额外模型（`.claude.json` 的 `additionalModelOptionsCache`，供应商标成 `firstParty`），和用户在 `modelPicker.options` 里自己加的行，别名带推理强度（Low、Medium、High、Extra high）、速度（Standard，Opus 和 Fable 另有 Fast）和上下文窗口；当前推理强度来自 `modelSettings.<模型>.effortLevel`，旧模型和不是 Claude 模型名的模型没存时用顶层的 `effortLevel`（和 CLI 一样），速度来自 `fastMode`。用别的供应商时别名指向别的版本，不列模型，Lithe 就不限制设哪个模型。用户在 Lithe 里隐藏、显示模型时，插件改 `modelPicker`，让 Claude Code 自己的 `/model` 菜单也只列显示的模型 |
 

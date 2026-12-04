@@ -28,7 +28,7 @@
 | `codex-terminal` | 在 Lithe 终端里运行 `codex`、`codex update`，用 `codex resume <会话 ID>` 继续已记录的会话 | implemented / pending | implemented / pending | 2026-12-04 带 `terminal.resumeArguments` 的清单通过 Core `53649830` 的校验（未发布工作区）；2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
 | `codex-latest-version` | AI 管理窗口的 Agent 页问 Codex CLI 的最新版本（按 Codex 自己的更新来源，走 `HTTPS_PROXY`、`NO_PROXY` 和 `CODEX_CA_CERTIFICATE`），给出发布说明；清单带安装说明页 `install.url` | implemented / pending | implemented / pending | 2026-12-04 macOS 本地后端测试通过（未发布工作区，固定 Core `78e2c8d2`，含 #268）；桌面端还没发布，没有在 Lithe 里运行过 |
 | `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索，Lithe 要线程时报出子代理线程 | implemented / pending | implemented / pending | 2026-12-04 macOS 用本机 181 个真实会话文件经 Core `53649830` 的会话缓存读取，0 个失败，记下 113 个子代理线程；4 个分叉出来的子代理文件里从上级抄来的 57 条记录不再收录，搜索片段从 4399 降到 4396（未发布工作区）；2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；当时 Agent Hub（已退役）的宿主端到端测试装上插件 0.3.0 的包，用量、输出速度和额度和会话一致；原生窗口和 Windows 未验收 |
-| `codex-agent-library` | Lithe 的 Agent 资源库读到 Codex 的 MCP 服务器、Hooks 和 Codex 自己装的技能，用户要求时把资源库的 MCP 服务器和 Hook 写进 Codex 的配置 | implemented / pending | implemented / pending | 2026-11-29 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值（插件 0.7.0）；宿主的资源库界面还没合入，没有在 Lithe 里运行过 |
+| `codex-agent-library` | Lithe 的 Agent 资源库读到 Codex 的 MCP 服务器、Hooks 和 Codex 自己装的技能，用户要求时把资源库的 MCP 服务器和 Hook 写进 Codex 的配置 | implemented / pending | implemented / pending | 2026-12-04 清单的 `configuration.hooks` 通过 Core `485e3fba`（含 #272 和 #279）的清单校验，声明的事件都在 `hookEvents` 里（未发布工作区）；2026-11-29 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值（插件 0.7.0）；宿主的资源库界面还没合入，没有在 Lithe 里运行过 |
 | `codex-providers` | Lithe 的 AI 管理窗口读到 Codex 的默认模型、推理强度、速度、当前供应商、内置和自定义供应商、配置档，用 OpenAI 自己的接口时列出 Codex 的模型清单，用户要求时加、改、删自定义供应商（可带密钥，写进 `experimental_bearer_token`，只写不读回，只回答 `keySet`），换默认模型、推理强度、速度和当前供应商 | implemented / pending | implemented / pending | 2026-12-04 macOS 本地后端测试通过（未发布工作区，固定 Core `53649830`）；列出模型和换推理强度、速度的桌面端还没发布，没有在 Lithe 里运行过 |
 
 ## codex-native-session
@@ -235,11 +235,12 @@ Core 传 `toolCalls: true` 时（历史分页），工具消息带上实时 `too
 - `codex.configuration.edit`：在 Core 的暂存副本上加入或删除一个 MCP 服务器或 Hook，保留文件的其余内容、注释和格式；
   不写 `[hooks.state]`，新的 Hook 作为新的一组加在末尾，别的 Hook 的组序号不变，它们在 Codex 里的信任和开关不受影响；
 - 令牌、请求头、环境变量的值和 `projects` 的受信任目录都不输出；不打开 `auth.json`。
+- 清单的 `configuration.hooks` 声明资源库通用 Hook 事件在 Codex 里的叫法：`turn-end` 是 `Stop`，`after-tool`、`before-tool` 是 `PostToolUse`、`PreToolUse`（`shell` 匹配 `Bash`，`edit` 匹配 `apply_patch`），`prompt-submit` 是 `UserPromptSubmit`，`session-start` 是 `SessionStart`（五种开始方式同名）。Core 按声明把通用事件翻译成 Codex 的写法再交给 `codex.configuration.edit`，读回时把符合声明的 Hook 标成通用事件；后端代码不变。依据是 Codex 的 `HookToolName`（openai/codex main，`codex-rs/core/src/tools/hook_names.rs`：改文件的工具在 Hook 里叫 `apply_patch`，`Write`、`Edit` 只是匹配时的别名）和 `codex-rs/hooks/src/events/session_start.rs`（五种开始方式）。
 
 **证据**：
 
 - `plugin.json` 的 `agents[].configuration`，权限 `agents.configuration`；`the_manifest_passes_cores_validation` 交给 Core 的清单校验，
-  并核对文件 ID 和函数名与代码一致。
+  并核对文件 ID 和函数名与代码一致；`configuration.hooks` 声明的每个事件都在后端的 `EVENTS`（`hookEvents`）里，Core 不认识的通用事件过不了校验。
 - `backend/src/configuration.rs`：`read_reports_what_codex_runs_and_no_value`（示例配置里放了令牌、请求头、环境变量值和受信任目录，
   回答里只有名字；停用的服务器、技能和插件不列；Codex 插件读版本号最大的那份，带来的条目标出来源）、`hooks_go_where_the_user_keeps_them`、
   `a_server_edit_keeps_the_rest_of_config_toml`、`a_server_put_creates_config_toml`、`hooks_json_edits_keep_the_index_of_other_hooks`、
@@ -251,7 +252,7 @@ Core 传 `toolCalls: true` 时（历史分页），工具消息带上实时 `too
   `targets` 为 MCP 服务器写进 `config`、Hook 写进 `hooks`，0 个文件读不了，0 个条目跳过，没有值出现在回答里。
 
 **依赖的宿主能力**：Agent 资源库（`agents` 0 内的补充 `configuration`、`agents.configuration`、`agentLibrary.*`，
-[Lithe-core-rust#223](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/223)）和画资源库的桌面端界面；桌面端界面还没合入。
+[Lithe-core-rust#223](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/223)）和画资源库的桌面端界面；桌面端界面还没合入。通用 Hook 事件（`configuration.hooks`）需要 [Lithe-core-rust#272](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/272) 和画通用事件的桌面端（1lck/Lithe-IDEA#2682），都还没有发布。
 
 **已知限制**：
 
@@ -260,6 +261,7 @@ Core 传 `toolCalls: true` 时（历史分页），工具消息带上实时 `too
 - Hook 同时放在 `config.toml` 和 `hooks.json` 里时，只能删除目标文件里的；另一个文件里的只显示。
 - Codex 优先读 `AGENTS.override.md`，有这个文件时 Lithe 写进 `AGENTS.md` 的指令不生效。
 - Codex 不支持 SSE 的 MCP 服务器，资源库里的 SSE 服务器写不进 Codex（`codex.configuration.unsupportedTransport`）。
+- 用户自己写成 `Edit|Write`（Codex 认的别名）的 Hook 读回时不算“修改文件”，按 Codex 的原样显示；只有 `apply_patch` 算。
 
 **最近验证**：2026-11-29，macOS（Apple Silicon），插件 0.7.0。`cargo test --locked` 通过，`cargo clippy --all-targets -- -D warnings` 无警告，
 另加上面的真实配置核对。还没有装进 Lithe 运行，也没有在 Windows 上运行。
