@@ -4,8 +4,10 @@
 //! (`message`, `usage`, `compaction`, `session_info`, ...). The header names
 //! the CLI's session ID, working directory and parent session; an assistant
 //! message carries the model, provider, usage and stop reason of one model
-//! call. Scanning never reads anything but the lines Core hands over, and the
-//! scan state Core stores between chunks is a small JSON object.
+//! call. When Core asks for `promptRanges`, each call but a compaction also
+//! names the line of the user's latest prompt before it. Scanning never reads
+//! anything but the lines Core hands over, and the scan state Core stores
+//! between chunks is a small JSON object of IDs, times and offsets.
 
 use std::collections::BTreeMap;
 
@@ -61,6 +63,8 @@ struct State {
     parent: Option<String>,
     title: Option<Range>,
     first_user: Option<Range>,
+    /// The user's latest prompt.
+    prompt: Option<Range>,
 }
 
 impl State {
@@ -79,6 +83,7 @@ impl State {
             parent: value["parent"].as_str().map(str::to_string),
             title: range("titleStart", "titleEnd"),
             first_user: range("firstStart", "firstEnd"),
+            prompt: range("promptStart", "promptEnd").filter(|prompt| prompt.start < prompt.end),
         }
     }
 
@@ -107,7 +112,19 @@ impl State {
             state["firstStart"] = json!(first.start);
             state["firstEnd"] = json!(first.end);
         }
+        if let Some(prompt) = self.prompt {
+            state["promptStart"] = json!(prompt.start);
+            state["promptEnd"] = json!(prompt.end);
+        }
         state
+    }
+
+    /// Names in `call`, the model call at `range`, the user's latest prompt
+    /// before it.
+    fn name_prompt(&self, call: &mut Value, range: Range) {
+        if let Some(prompt) = self.prompt.filter(|prompt| prompt.end <= range.end) {
+            call["promptRange"] = prompt.json();
+        }
     }
 
     fn title_range(&self) -> Option<Range> {
@@ -160,6 +177,14 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
         };
         let at = string(&value, "timestamp").and_then(|time| timestamp_ms(&time));
         scan_line(&mut state, &mut chunk, &value, at, range);
+    }
+    // Only a Core that asks takes the prompts: an older one refuses the field.
+    if params["promptRanges"] != true {
+        for call in chunk.calls.values_mut() {
+            if let Some(call) = call.as_object_mut() {
+                call.remove("promptRange");
+            }
+        }
     }
     let mut sessions = Vec::new();
     if !state.session.is_empty() {
@@ -215,6 +240,7 @@ fn scan_line(state: &mut State, chunk: &mut Chunk, value: &Value, at: Option<i64
                 .or_else(|| value["parentSessionID"].as_str().map(str::to_string));
             state.title = None;
             state.first_user = None;
+            state.prompt = None;
         }
         "message" => {
             let Some(message) = value.get("message").filter(|message| message.is_object()) else {
@@ -229,6 +255,7 @@ fn scan_line(state: &mut State, chunk: &mut Chunk, value: &Value, at: Option<i64
                     if state.first_user.is_none() {
                         state.first_user = Some(range);
                     }
+                    state.prompt = Some(range);
                     span(chunk, state, range, at, &text);
                 }
                 "assistant" => {
@@ -370,6 +397,9 @@ fn call_of(
     if message["stopReason"] == "error" {
         call["errorCategory"] = json!("provider");
     }
+    if !compaction {
+        state.name_prompt(&mut call, range);
+    }
     Some(call)
 }
 
@@ -403,6 +433,9 @@ fn usage_call(
     }
     if let Some(at) = at {
         call["startedAtMs"] = json!(at);
+    }
+    if !compaction {
+        state.name_prompt(&mut call, range);
     }
     Some(call)
 }
@@ -671,6 +704,52 @@ mod tests {
             params["state"] = state;
         }
         params
+    }
+
+    #[test]
+    fn scan_names_the_prompt_of_each_call_only_when_asked() {
+        let lines = session();
+        let prompt = json!({ "start": 100, "end": 100 + lines[1]["length"].as_u64().unwrap() });
+        let mut asked = params(lines.clone(), None);
+        asked["promptRanges"] = true.into();
+        let answer = scan(&asked).expect("scan");
+        assert_eq!(answer["calls"][0]["promptRange"], prompt);
+        assert!(!answer["state"].to_string().contains("Fix the build"));
+        // An older Core does not ask, and refuses the field.
+        let plain = scan(&params(lines, None)).expect("plain");
+        assert!(plain["calls"][0].get("promptRange").is_none());
+
+        // A later chunk's call names the prompt the state kept; a compaction
+        // names none.
+        let later = vec![
+            line(
+                1000,
+                json!({ "type": "message", "id": "a2",
+                "timestamp": "2026-11-28T00:01:00.000Z",
+                "message": { "role": "assistant", "content": [],
+                    "usage": { "input": 4, "output": 1 }, "stopReason": "stop" } }),
+            ),
+            line(
+                1200,
+                json!({ "type": "compaction", "id": "c1",
+                "timestamp": "2026-11-28T00:02:00.000Z", "summary": "Earlier work",
+                "usage": { "input": 40, "output": 8 } }),
+            ),
+        ];
+        let mut next = params(later, Some(answer["state"].clone()));
+        next["promptRanges"] = true.into();
+        let next = scan(&next).expect("next");
+        let call = |key: &str| {
+            next["calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|call| call["key"] == key)
+                .cloned()
+                .expect("call")
+        };
+        assert_eq!(call("a2")["promptRange"], prompt);
+        assert!(call("c1").get("promptRange").is_none());
     }
 
     #[test]

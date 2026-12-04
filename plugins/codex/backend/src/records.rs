@@ -34,9 +34,15 @@
 //! so a subagent's scan skips them: the session's search would show them
 //! twice.
 //!
+//! When Core asks for `promptRanges`, each call also names the line of the
+//! user's prompt that began its turn: the latest prompt the user typed (the
+//! context Codex adds as user messages is not one), until the turn completes
+//! or is aborted. A turn that started without a prompt, such as a subagent's
+//! inherited one, names none.
+//!
 //! Scanning never reads anything but the lines Core hands over, and the
-//! state it keeps between chunks holds only IDs, model settings, flags and
-//! the token counts of the open turn's call.
+//! state it keeps between chunks holds only IDs, model settings, flags, the
+//! token counts of the open turn's call and the offsets of its prompt.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -99,8 +105,8 @@ fn token_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 /// What a file's scans remember, so a later chunk, which has no
 /// `session_meta`, still knows the file: its session, its thread when it is a
 /// subagent's, the model settings of the latest turn, whether the start and
-/// the title were reported, whether the file records items and the turn whose
-/// calls it saw last.
+/// the title were reported, whether the file records items, the turn whose
+/// calls it saw last and where the prompt of the open turn is.
 #[derive(Default)]
 struct State {
     session: Option<String>,
@@ -115,6 +121,7 @@ struct State {
     effort: Option<String>,
     provider: Option<String>,
     turn: Option<Turn>,
+    prompt: Option<Range>,
 }
 
 /// The turn a file's latest model calls belong to. Codex times a turn when it
@@ -186,6 +193,7 @@ impl State {
             effort: id("effort"),
             provider: id("provider"),
             turn: Turn::load(&value["turn"]),
+            prompt: Range::load(&value["prompt"]),
         }
     }
 
@@ -211,6 +219,9 @@ impl State {
         }
         if let Some(turn) = &self.turn {
             state["turn"] = turn.save();
+        }
+        if let Some(prompt) = self.prompt {
+            state["prompt"] = prompt.json();
         }
         state
     }
@@ -251,6 +262,13 @@ impl Range {
 
     fn json(self) -> Value {
         json!({ "start": self.start, "end": self.end })
+    }
+
+    /// A range the state kept.
+    fn load(value: &Value) -> Option<Self> {
+        let start = value["start"].as_u64()?;
+        let end = value["end"].as_u64()?;
+        (start < end).then_some(Self { start, end })
     }
 }
 
@@ -303,6 +321,14 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
     for key in &chunk.compactions {
         if let Some(call) = chunk.calls.get_mut(key) {
             call["compaction"] = true.into();
+        }
+    }
+    // Only a Core that asks takes the prompts: an older one refuses the field.
+    if params["promptRanges"] != true {
+        for call in chunk.calls.values_mut() {
+            if let Some(call) = call.as_object_mut() {
+                call.remove("promptRange");
+            }
         }
     }
     // An open turn remembers its call as this chunk reports it.
@@ -387,7 +413,10 @@ fn scan_line(state: &mut State, chunk: &mut Chunk, line: &Value, at: Option<i64>
             }
         }
         (Some("event_msg"), Some("task_complete")) => complete(state, chunk, payload, range),
-        (Some("event_msg"), Some("turn_aborted")) => state.turn = None,
+        (Some("event_msg"), Some("turn_aborted")) => {
+            state.turn = None;
+            state.prompt = None;
+        }
         (Some("compacted"), _) => {
             if let Some(key) = token_of(payload, "compaction_response_id") {
                 chunk.compactions.push(key.to_string());
@@ -505,6 +534,9 @@ fn conversation(
         span["atMs"] = at.into();
     }
     chunk.spans.push(span);
+    if user {
+        state.prompt = Some(range);
+    }
     if user && !state.titled && !state.subagent() {
         state.titled = true;
         chunk.record.insert("titleRange".into(), range.json());
@@ -536,6 +568,9 @@ fn call(state: &State, payload: &Value, at: Option<i64>, range: Range) -> Option
     {
         call["provider"] = provider.into();
     }
+    if let Some(prompt) = state.prompt.filter(|prompt| prompt.end <= range.end) {
+        call["promptRange"] = prompt.json();
+    }
     Some((key.to_string(), call))
 }
 
@@ -566,6 +601,8 @@ fn count_call(state: &mut State, turn: Option<&str>, call: Option<&(String, Valu
 /// when the turn made one call and did not fail. A time to first token that
 /// is not shorter than the turn tells nothing and is left out.
 fn complete(state: &mut State, chunk: &mut Chunk, payload: &Value, range: Range) {
+    // The next turn begins with a prompt of its own, or with none.
+    state.prompt = None;
     let Some(turn) = state.turn.take() else {
         return;
     };
@@ -1258,6 +1295,85 @@ mod tests {
                     "secondary": null } }),
             ),
         ]
+    }
+
+    /// `params` with Core asking for the prompt of each call.
+    fn asking(mut params: Value) -> Value {
+        params["promptRanges"] = true.into();
+        params
+    }
+
+    #[test]
+    fn names_the_prompt_of_each_call_only_when_asked() {
+        let lines = chunk(100, &session_lines());
+        let answer = scan(&asking(params("sessions", lines.clone(), None))).expect("scan");
+        assert_eq!(answer["calls"][0]["promptRange"], range_of(&lines[2]));
+        assert!(!answer["state"].to_string().contains("Fix the build"));
+        // An older Core does not ask, and refuses the field.
+        let plain = scan(&params("sessions", lines.clone(), None)).expect("plain");
+        assert!(plain["calls"][0].get("promptRange").is_none());
+
+        // A later call of the turn names the prompt an earlier chunk held.
+        let later = chunk(
+            9000,
+            &[usage_record("2026-11-28T00:00:05.000Z", "resp_2", S, 80)],
+        );
+        let next = scan(&asking(params(
+            "sessions",
+            later,
+            Some(answer["state"].clone()),
+        )))
+        .expect("next");
+        assert_eq!(next["calls"][0]["promptRange"], range_of(&lines[2]));
+
+        // The turn completes; the context Codex adds as a user message is no
+        // prompt, so the call after it names none.
+        let context = line(
+            "2026-11-28T00:00:07.000Z",
+            "response_item",
+            json!({ "type": "message", "role": "user", "content": [
+                { "type": "input_text", "text": "<environment_context>cwd</environment_context>" }] }),
+        );
+        let after = scan(&asking(params(
+            "sessions",
+            chunk(
+                12000,
+                &[
+                    task_complete("2026-11-28T00:00:06.000Z", "t1", 4000, None),
+                    context,
+                    usage_record("2026-11-28T00:00:08.000Z", "resp_3", S, 50),
+                ],
+            ),
+            Some(next["state"].clone()),
+        )))
+        .expect("after");
+        let resp_3 = after["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|call| call["key"] == "resp_3")
+            .expect("resp_3");
+        assert!(resp_3.get("promptRange").is_none());
+        assert!(after["state"].get("prompt").is_none());
+
+        // An aborted turn ends its prompt too.
+        let aborted = scan(&asking(params(
+            "sessions",
+            chunk(
+                15000,
+                &[
+                    line(
+                        "2026-11-28T00:00:09.000Z",
+                        "event_msg",
+                        json!({ "type": "turn_aborted", "turn_id": "t1" }),
+                    ),
+                    usage_record("2026-11-28T00:00:10.000Z", "resp_4", S, 50),
+                ],
+            ),
+            Some(answer["state"].clone()),
+        )))
+        .expect("aborted");
+        assert!(aborted["calls"][0].get("promptRange").is_none());
     }
 
     #[test]

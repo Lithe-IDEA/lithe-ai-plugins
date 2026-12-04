@@ -18,7 +18,8 @@ use serde_json::{json, Value};
 use crate::{launch::AGENT, records};
 
 /// Core's call of the scan function, as `agent-runtime` makes it: the file's
-/// source is the session directory it is in, and it asks for threads.
+/// source is the session directory it is in, and it asks for threads and
+/// prompt ranges.
 struct Parser {
     root: PathBuf,
 }
@@ -57,6 +58,7 @@ impl SessionParser for Parser {
             "path": chunk.path.to_string_lossy(),
             "lines": chunk_lines(chunk.offset, chunk.bytes),
             "threads": true,
+            "promptRanges": true,
         });
         if let Some(state) = chunk.state {
             params["state"] = state.clone();
@@ -183,6 +185,8 @@ fn cores_cache_accepts_every_record() {
     assert_eq!(calls[0].tokens.output, Some(30));
     assert_eq!(calls[0].tokens.cache_read, Some(60));
     assert_eq!(calls[0].duration_ms, Some(4000));
+    let prompt = calls[0].prompt_range.expect("the prompt");
+    assert!(prompt.start < prompt.end && prompt.end <= calls[0].range.start);
 
     // Pi records no subagent threads: asked for them, the session has none.
     assert!(store.threads(AGENT, S).expect("threads").is_empty());
@@ -239,4 +243,13 @@ fn real_sessions_pass_cores_checks() {
         .sum();
     println!("threads {threads} in the first {} sessions", sessions.len());
     assert_eq!(threads, 0);
+    let (mut calls, mut prompted) = (0, 0);
+    store
+        .for_each_call(&CallFilter::default(), |entry| {
+            calls += 1;
+            prompted += u32::from(entry.call.prompt_range.is_some());
+            Ok(())
+        })
+        .expect("calls");
+    println!("calls {calls}: prompt {prompted}");
 }

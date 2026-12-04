@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use crate::{launch::AGENT, records};
 
 /// Core's call of the scan function, as `agent-runtime` makes it: it asks for
-/// threads.
+/// threads and prompt ranges.
 struct Parser;
 
 /// Core's `chunk_lines`: each line's file offset, its length with the line
@@ -52,6 +52,7 @@ impl SessionParser for Parser {
             "path": chunk.path.to_string_lossy(),
             "lines": chunk_lines(chunk.offset, chunk.bytes),
             "threads": true,
+            "promptRanges": true,
         });
         if let Some(state) = chunk.state {
             params["state"] = state.clone();
@@ -186,6 +187,12 @@ fn cores_cache_accepts_every_record() {
     assert!(calls
         .iter()
         .any(|call| call.thread_id.as_deref() == Some("a1")));
+    // Every call names the prompt before it in its own file: the session's
+    // the user's words, the subagent's the task it was given.
+    for call in &calls {
+        let prompt = call.prompt_range.expect("the prompt");
+        assert!(prompt.start < prompt.end && prompt.end <= call.range.start);
+    }
 
     // The session's file names the subagent's kind, its own file its times
     // and what it was asked to do, which reads back as its title.
@@ -276,10 +283,11 @@ fn real_sessions_pass_cores_checks() {
         }
         offset += page.len() as u64;
     }
-    let (mut calls, mut model, mut output, mut threads) = (0, 0, 0, 0);
+    let (mut calls, mut model, mut output, mut threads, mut prompted) = (0, 0, 0, 0, 0);
     store
         .for_each_call(&CallFilter::default(), |entry| {
             calls += 1;
+            prompted += u32::from(entry.call.prompt_range.is_some());
             model += u32::from(entry.call.model.is_some());
             output += u32::from(entry.call.tokens.output.is_some_and(|tokens| tokens > 0));
             threads += u32::from(entry.call.thread_id.is_some());
@@ -311,7 +319,7 @@ fn real_sessions_pass_cores_checks() {
     }
     println!(
         "sessions {sessions}: cwd {cwd} (the project's {home}) title {title} version {version}; \
-         calls {calls}: model {model} output tokens {output} sub-agent {threads}; \
+         calls {calls}: model {model} output tokens {output} sub-agent {threads} prompt {prompted}; \
          threads {described}: parent {parent} kind {kind} title {titled}"
     );
     assert!(sessions > 0 && calls > 0);

@@ -27,7 +27,7 @@
 | `codex-cli-install` | 找不到 `codex` 时从插件管理用 npm 安装，装好的 `codex` 能被找到 | implemented / pending | missing / not-applicable | 2026-11-28 清单通过 #217 Core 的校验（插件 0.2.0）；还没有在 Lithe 里安装过 |
 | `codex-terminal` | 在 Lithe 终端里运行 `codex`、`codex update`，用 `codex resume <会话 ID>` 继续已记录的会话 | implemented / pending | implemented / pending | 2026-12-04 带 `terminal.resumeArguments` 的清单通过 Core `53649830` 的校验（未发布工作区）；2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
 | `codex-latest-version` | AI 管理窗口的 Agent 页问 Codex CLI 的最新版本（按 Codex 自己的更新来源，走 `HTTPS_PROXY`、`NO_PROXY` 和 `CODEX_CA_CERTIFICATE`），给出发布说明；清单带安装说明页 `install.url` | implemented / pending | implemented / pending | 2026-12-04 macOS 本地后端测试通过（未发布工作区，固定 Core `78e2c8d2`，含 #268）；桌面端还没发布，没有在 Lithe 里运行过 |
-| `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索，Lithe 要线程时报出子代理线程 | implemented / pending | implemented / pending | 2026-12-04 macOS 用本机 181 个真实会话文件经 Core `53649830` 的会话缓存读取，0 个失败，记下 113 个子代理线程；4 个分叉出来的子代理文件里从上级抄来的 57 条记录不再收录，搜索片段从 4399 降到 4396（未发布工作区）；2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；当时 Agent Hub（已退役）的宿主端到端测试装上插件 0.3.0 的包，用量、输出速度和额度和会话一致；原生窗口和 Windows 未验收 |
+| `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索，Lithe 要线程时报出子代理线程，要提示范围时报出每次调用这一轮提示所在的行 | implemented / pending | implemented / pending | 2026-12-04 macOS 用本机 182 个真实会话文件经 Core `485e3fba`（含 #276）的会话缓存读取并要提示范围，0 个失败，8579 次调用里 8328 次带提示范围（未发布工作区）；2026-12-04 macOS 用本机 181 个真实会话文件经 Core `53649830` 的会话缓存读取，0 个失败，记下 113 个子代理线程；4 个分叉出来的子代理文件里从上级抄来的 57 条记录不再收录，搜索片段从 4399 降到 4396（未发布工作区）；2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；当时 Agent Hub（已退役）的宿主端到端测试装上插件 0.3.0 的包，用量、输出速度和额度和会话一致；原生窗口和 Windows 未验收 |
 | `codex-agent-library` | Lithe 的 Agent 资源库读到 Codex 的 MCP 服务器、Hooks 和 Codex 自己装的技能，用户要求时把资源库的 MCP 服务器和 Hook 写进 Codex 的配置 | implemented / pending | implemented / pending | 2026-12-04 清单的 `configuration.mcpServers`（stdio、http；变量、请求头、开关、禁用工具和两种超时）通过 Core `485e3fba` 的清单校验，服务器全部字段连值读写，本机真实配置核对值只作为 `value` 出现（未发布工作区）；2026-12-04 清单的 `configuration.hooks` 通过 Core `485e3fba`（含 #272 和 #279）的清单校验，声明的事件都在 `hookEvents` 里（未发布工作区）；2026-11-29 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值（插件 0.7.0）；宿主的资源库界面还没合入，没有在 Lithe 里运行过 |
 | `codex-providers` | Lithe 的 AI 管理窗口读到 Codex 的默认模型、推理强度、速度、当前供应商、内置和自定义供应商、配置档，用 OpenAI 自己的接口时列出 Codex 的模型清单，用户要求时加、改、删自定义供应商（可带密钥，写进 `experimental_bearer_token`，只写不读回，只回答 `keySet`），换默认模型、推理强度、速度和当前供应商 | implemented / pending | implemented / pending | 2026-12-04 macOS 本地后端测试通过（未发布工作区，固定 Core `53649830`）；列出模型和换推理强度、速度的桌面端还没发布，没有在 Lithe 里运行过 |
 
@@ -207,7 +207,8 @@ Core 传 `toolCalls: true` 时（历史分页），工具消息带上实时 `too
 - 2026-11-28 插件 0.3.0 再运行一次：Core 存下 6459 次调用，418 次带时长和首个令牌时间（只调用一次模型的轮次），其中 123 次输出不少于 100 令牌，进入输出速度排行。
 
 **依赖的宿主能力**：Agent 能力（API-45）的会话记录（`sessionSources`、`agents.sessions.read`），同上；子代理线程要 `agents` 0 内的补充 `threads`
-（[Lithe-core-rust#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)），还没有发布的桌面端包含它。
+（[Lithe-core-rust#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)），每次调用这一轮提示的位置要 `agents` 0 内的补充 `promptRanges`
+（[Lithe-core-rust#276](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/276)），还没有发布的桌面端包含它们。
 
 **最近验证**：同 `codex-native-session`，另加上面的真实会话同步。宿主端到端测试（Agent Hub 已退役，这个测试随它删除，下面是当时的记录）：Agent Hub 仓库的 `node scripts/e2e-host.mjs` 按它的 `lithe-host.json` 取桌面端 f26ae47c3（[1lck/Lithe-IDEA#2492](https://github.com/1lck/Lithe-IDEA/pull/2492)，Core b801e8f），把 Agent Hub 0.1.0、Claude Code 0.2.0、Codex 0.3.0 的 macOS 包装进 Lithe 的无头窗口和真实 Core，在隔离的 `CODEX_HOME` 里写一份会话，由本插件的 `codex.sessions.scan` 解析；Agent Hub 用量页上 `gpt-5.5` 的调用、Token 和缓存命中率，输出速度 240.0 t/s（一轮只调用一次模型，带时长和首个令牌时间），额度页 Codex 的 5 小时窗口已用 42%、套餐和重置时间，都与会话里的数字一致，结束时插件包逐字节不变。这是无头窗口里的自动化测试，不算验收。
 
