@@ -431,6 +431,7 @@ fn real_sessions_pass_cores_checks() {
     let (mut calls, mut model, mut output, mut threads, mut provider) = (0, 0, 0, 0, 0);
     let (mut timed, mut first_token, mut prompted) = (0, 0, 0);
     let mut ranker = SpeedRanker::default();
+    let (mut cancelled, mut tool_calls) = (0, 0);
     store
         .for_each_call(&CallFilter::default(), |entry| {
             calls += 1;
@@ -441,6 +442,8 @@ fn real_sessions_pass_cores_checks() {
             timed += u32::from(entry.call.duration_ms.is_some());
             first_token += u32::from(entry.call.first_token_ms.is_some());
             prompted += u32::from(entry.call.prompt_range.is_some());
+            cancelled += u32::from(entry.call.cancelled);
+            tool_calls += entry.call.tool_uses.map_or(0, |uses| u32::from(uses > 0));
             ranker.add(&entry.call);
             Ok(())
         })
@@ -473,7 +476,7 @@ fn real_sessions_pass_cores_checks() {
     println!(
         "sessions {sessions}: cwd {cwd} title {title} version {version} forked {forked}; \
          calls {calls}: model {model} provider {provider} output tokens {output} sub-agent {threads} \
-         timed {timed} first token {first_token} ranked {ranked} prompt {prompted}; \
+         timed {timed} first token {first_token} ranked {ranked} prompt {prompted} cancelled {cancelled} with tool calls {tool_calls}; \
          threads {described}: parent {parent} kind {kind}"
     );
     assert!(sessions > 0);

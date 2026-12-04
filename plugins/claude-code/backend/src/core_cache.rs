@@ -284,10 +284,13 @@ fn real_sessions_pass_cores_checks() {
         offset += page.len() as u64;
     }
     let (mut calls, mut model, mut output, mut threads, mut prompted) = (0, 0, 0, 0, 0);
+    let (mut cancelled, mut tool_calls) = (0, 0);
     store
         .for_each_call(&CallFilter::default(), |entry| {
             calls += 1;
             prompted += u32::from(entry.call.prompt_range.is_some());
+            cancelled += u32::from(entry.call.cancelled);
+            tool_calls += entry.call.tool_uses.map_or(0, |uses| u32::from(uses > 0));
             model += u32::from(entry.call.model.is_some());
             output += u32::from(entry.call.tokens.output.is_some_and(|tokens| tokens > 0));
             threads += u32::from(entry.call.thread_id.is_some());
@@ -319,7 +322,7 @@ fn real_sessions_pass_cores_checks() {
     }
     println!(
         "sessions {sessions}: cwd {cwd} (the project's {home}) title {title} version {version}; \
-         calls {calls}: model {model} output tokens {output} sub-agent {threads} prompt {prompted}; \
+         calls {calls}: model {model} output tokens {output} sub-agent {threads} prompt {prompted} cancelled {cancelled} with tool calls {tool_calls}; \
          threads {described}: parent {parent} kind {kind} title {titled}"
     );
     assert!(sessions > 0 && calls > 0);

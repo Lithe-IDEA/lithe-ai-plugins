@@ -106,7 +106,8 @@ fn token_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 /// `session_meta`, still knows the file: its session, its thread when it is a
 /// subagent's, the model settings of the latest turn, whether the start and
 /// the title were reported, whether the file records items, the turn whose
-/// calls it saw last and where the prompt of the open turn is.
+/// calls it saw last, where the prompt of the open turn is and how many tool
+/// calls the response being recorded asked for so far.
 #[derive(Default)]
 struct State {
     session: Option<String>,
@@ -122,6 +123,9 @@ struct State {
     provider: Option<String>,
     turn: Option<Turn>,
     prompt: Option<Range>,
+    /// Tool calls the file recorded since its latest model call: Codex writes
+    /// a response's items before the usage record that closes it.
+    tools: u64,
 }
 
 /// The turn a file's latest model calls belong to. Codex times a turn when it
@@ -194,6 +198,7 @@ impl State {
             provider: id("provider"),
             turn: Turn::load(&value["turn"]),
             prompt: Range::load(&value["prompt"]),
+            tools: value["tools"].as_u64().unwrap_or(0).min(MAX_TOOL_USES),
         }
     }
 
@@ -222,6 +227,9 @@ impl State {
         }
         if let Some(prompt) = self.prompt {
             state["prompt"] = prompt.json();
+        }
+        if self.tools > 0 {
+            state["tools"] = self.tools.into();
         }
         state
     }
@@ -287,6 +295,18 @@ struct Chunk {
 }
 
 /// Answers a scan request with the chunk's records.
+/// The response items that are tool calls the model asked for.
+const TOOL_CALLS: &[&str] = &[
+    "function_call",
+    "custom_tool_call",
+    "local_shell_call",
+    "web_search_call",
+    "tool_search_call",
+];
+
+/// Most tool calls Core takes for one model call.
+const MAX_TOOL_USES: u64 = 1_000_000;
+
 pub fn scan(params: &Value) -> Result<Value, FunctionError> {
     check_source(params)?;
     let mut state = params.get("state").map(State::load).unwrap_or_default();
@@ -391,6 +411,13 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
 
 fn scan_line(state: &mut State, chunk: &mut Chunk, line: &Value, at: Option<i64>, range: Range) {
     let payload = &line["payload"];
+    // Newer files record a tool call as an item too; the response item is
+    // the one every file has.
+    if line["type"] == "response_item"
+        && string(payload, "type").is_some_and(|kind| TOOL_CALLS.contains(&kind))
+    {
+        state.tools = (state.tools + 1).min(MAX_TOOL_USES);
+    }
     match (string(line, "type"), string(payload, "type")) {
         (Some("session_meta"), _) => meta(state, chunk, payload),
         (Some("turn_context"), _) => {
@@ -406,7 +433,12 @@ fn scan_line(state: &mut State, chunk: &mut Chunk, line: &Value, at: Option<i64>
             }
         }
         (Some("token_usage_record"), _) => {
-            let call = call(state, payload, at, range);
+            let mut call = call(state, payload, at, range);
+            // The tool calls recorded since the previous call are this one's.
+            if let Some((_, call)) = call.as_mut() {
+                call["toolUses"] = state.tools.into();
+            }
+            state.tools = 0;
             count_call(state, token_of(payload, "turn_id"), call.as_ref());
             if let Some((key, call)) = call {
                 chunk.calls.insert(key, call);
@@ -414,8 +446,11 @@ fn scan_line(state: &mut State, chunk: &mut Chunk, line: &Value, at: Option<i64>
         }
         (Some("event_msg"), Some("task_complete")) => complete(state, chunk, payload, range),
         (Some("event_msg"), Some("turn_aborted")) => {
+            // A response cut off leaves no usage record, so its tool calls
+            // are no call's; Codex records no call to mark cancelled.
             state.turn = None;
             state.prompt = None;
+            state.tools = 0;
         }
         (Some("compacted"), _) => {
             if let Some(key) = token_of(payload, "compaction_response_id") {
@@ -1391,7 +1426,7 @@ mod tests {
             answer["calls"],
             json!([{ "key": "resp_1", "sessionID": S, "startedAtMs": 1_795_824_004_000_i64,
                 "tokens": { "input": 40, "output": 30, "cacheRead": 60, "reasoning": 10 },
-                "compaction": false, "model": "gpt-5.5", "effort": "high", "provider": "openai",
+                "compaction": false, "model": "gpt-5.5", "effort": "high", "provider": "openai", "toolUses": 0,
                 "range": { "start": lines[6]["offset"],
                     "end": lines[6]["offset"].as_u64().unwrap() + lines[6]["length"].as_u64().unwrap() } }])
         );
@@ -1779,6 +1814,75 @@ mod tests {
     fn range_of(line: &Value) -> Value {
         let start = line["offset"].as_u64().unwrap();
         json!({ "start": start, "end": start + line["length"].as_u64().unwrap() })
+    }
+
+    #[test]
+    fn each_call_counts_the_tool_calls_recorded_before_its_usage() {
+        let at = "2026-11-28T00:00:02.000Z";
+        let tool = |kind: &str| {
+            line(
+                at,
+                "response_item",
+                json!({ "type": kind, "name": "exec_command", "call_id": "c", "arguments": "{}" }),
+            )
+        };
+        let first = chunk(
+            0,
+            &[
+                session_lines()[0].clone(),
+                tool("function_call"),
+                tool("custom_tool_call"),
+                line(
+                    at,
+                    "response_item",
+                    json!({ "type": "function_call_output", "call_id": "c", "output": "ok" }),
+                ),
+                // Newer files record the same tool call as an item too.
+                item(at, json!({ "type": "CommandExecution", "id": "c" })),
+                usage_record(at, "resp_a", S, 100),
+                usage_record(at, "resp_b", S, 100),
+                tool("tool_search_call"),
+            ],
+        );
+        let end = first
+            .last()
+            .map(|line| line["offset"].as_u64().unwrap() + line["length"].as_u64().unwrap())
+            .unwrap();
+        let answer = scan(&params("sessions", first, None)).expect("scan");
+        let calls = answer["calls"].as_array().unwrap();
+        let uses =
+            |key: &str| calls.iter().find(|call| call["key"] == key).unwrap()["toolUses"].clone();
+        assert_eq!(uses("resp_a"), 2);
+        assert_eq!(uses("resp_b"), 0);
+        assert_eq!(answer["state"]["tools"], 1);
+
+        // The response's usage record comes in the next chunk.
+        let second = chunk(
+            end,
+            &[tool("web_search_call"), usage_record(at, "resp_c", S, 100)],
+        );
+        let answer =
+            scan(&params("sessions", second, Some(answer["state"].clone()))).expect("scan");
+        assert_eq!(answer["calls"][0]["toolUses"], 2);
+        assert!(answer["state"].get("tools").is_none());
+
+        // A turn cut off leaves its tool calls to no call.
+        let cut = chunk(
+            0,
+            &[
+                session_lines()[0].clone(),
+                tool("function_call"),
+                line(
+                    at,
+                    "event_msg",
+                    json!({ "type": "turn_aborted", "turn_id": "t1" }),
+                ),
+                usage_record(at, "resp_d", S, 100),
+            ],
+        );
+        let answer = scan(&params("sessions", cut, None)).expect("scan");
+        assert_eq!(answer["calls"][0]["toolUses"], 0);
+        assert!(answer["calls"][0].get("cancelled").is_none());
     }
 
     #[test]
