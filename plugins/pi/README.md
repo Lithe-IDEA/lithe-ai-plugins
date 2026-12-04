@@ -42,7 +42,7 @@ Core 启动和回收进程，用户自己的提示、对话框回答和设置选
 | 恢复会话 | 支持 | Agent 窗口用 Pi 的会话 ID 以 `--session <id>` 重新打开；终端里运行 `pi --session <id>` |
 | 子代理线程 | 不支持 | Pi 的会话文件不记录子代理（见“已知限制”） |
 | 提示附件 | 支持 | 图片按 base64 交给 Pi；其他文件以 `[@名称](file:///…)` 链接写进提示 |
-| 会话记录 | 支持 | 读取 `~/.pi/agent/sessions/**/*.jsonl`：标题、工作目录、消息、用量、搜索 |
+| 会话记录 | 支持 | 读取 `~/.pi/agent/sessions/**/*.jsonl`：标题、工作目录、消息、用量、搜索；Lithe 要提示范围时每次调用（压缩除外）另报它之前最近一句用户提示所在的行 |
 | 用量统计 | 支持 | 每个 assistant 消息的 input/output/cache/reasoning 计入；工具结果自己的模型调用不计 |
 | MCP 服务器 | 支持 | 读、增、删用户级 `mcp.json`；环境变量和请求头连同值交给 Core，资源库能连值写入和导入 |
 | 指令文件 | 支持 | 资源库写 `~/.pi/agent/AGENTS.md` |
@@ -169,7 +169,7 @@ Lithe 读取服务器名、命令、参数、URL，以及 stdio 服务器 `env` 
 ## 兼容性
 
 - 插件契约 v0（`schemaVersion 0`、`pluginAPIVersion 0`）。后端固定 Core main 的提交
-  `485e3fbadb70a7ddf28e84e8b08a4bcfc7226e26`，与 Codex、Claude Code 插件相同；它含终端恢复参数和子代理线程
+  `b6957ad613cb4afe49190cd6e033f01cce2b2558`，与 Codex、Claude Code 插件相同；它含终端恢复参数和子代理线程
   （[#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)）、插件注入的模型列表、思考等级和速度
   （[#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)），以及回答 CLI 最新版本的 `latestVersion`
   和安装说明页 `install.url`（[#268](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/268)；Pi 问 `https://pi.dev/api/latest-version`，设了 `PI_OFFLINE` 时不问）。已发布的 Lithe 桌面端都还没有这三项

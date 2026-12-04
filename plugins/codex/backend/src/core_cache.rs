@@ -20,7 +20,8 @@ use serde_json::{json, Value};
 use crate::{launch::AGENT, records};
 
 /// Core's call of the scan function, as `agent-runtime` makes it: the file's
-/// source is the session directory it is in, and it asks for threads.
+/// source is the session directory it is in, and it asks for threads and
+/// prompt ranges.
 struct Parser {
     routes: Vec<(PathBuf, &'static str)>,
 }
@@ -63,6 +64,7 @@ impl SessionParser for Parser {
             "path": chunk.path.to_string_lossy(),
             "lines": chunk_lines(chunk.offset, chunk.bytes),
             "threads": true,
+            "promptRanges": true,
         });
         if let Some(state) = chunk.state {
             params["state"] = state.clone();
@@ -255,6 +257,15 @@ fn cores_cache_accepts_every_record() {
     assert!(calls
         .iter()
         .all(|call| call.tokens.input == Some(40) && call.tokens.cache_read == Some(60)));
+    // The session's call names the prompt of its turn; the subagent's turn
+    // began without one.
+    let main = calls
+        .iter()
+        .find(|call| call.thread_id.is_none())
+        .expect("the session's call");
+    let prompt = main.prompt_range.expect("the prompt");
+    assert!(prompt.start < prompt.end && prompt.end <= main.range.start);
+    assert!(sub.prompt_range.is_none());
 
     // The subagent's file describes its thread: started by the main thread,
     // as an explorer.
@@ -418,7 +429,7 @@ fn real_sessions_pass_cores_checks() {
         offset += page.len() as u64;
     }
     let (mut calls, mut model, mut output, mut threads, mut provider) = (0, 0, 0, 0, 0);
-    let (mut timed, mut first_token) = (0, 0);
+    let (mut timed, mut first_token, mut prompted) = (0, 0, 0);
     let mut ranker = SpeedRanker::default();
     store
         .for_each_call(&CallFilter::default(), |entry| {
@@ -429,6 +440,7 @@ fn real_sessions_pass_cores_checks() {
             provider += u32::from(entry.call.provider.is_some());
             timed += u32::from(entry.call.duration_ms.is_some());
             first_token += u32::from(entry.call.first_token_ms.is_some());
+            prompted += u32::from(entry.call.prompt_range.is_some());
             ranker.add(&entry.call);
             Ok(())
         })
@@ -461,7 +473,7 @@ fn real_sessions_pass_cores_checks() {
     println!(
         "sessions {sessions}: cwd {cwd} title {title} version {version} forked {forked}; \
          calls {calls}: model {model} provider {provider} output tokens {output} sub-agent {threads} \
-         timed {timed} first token {first_token} ranked {ranked}; \
+         timed {timed} first token {first_token} ranked {ranked} prompt {prompted}; \
          threads {described}: parent {parent} kind {kind}"
     );
     assert!(sessions > 0);

@@ -24,9 +24,16 @@
 //!   asked for. Without either the kind is left out: the CLI's default type
 //!   depends on its version.
 //!
+//! When Core asks for `promptRanges`, each call also names the line of the
+//! user's latest prompt in its session before it: a `user` line of the user's
+//! own words, never a tool result, a line the CLI wrote for itself or a
+//! compaction summary. Claude Code does not mark where a turn ends, so the
+//! prompt holds until the next one, or until a slash command the user runs,
+//! whose calls name none.
+//!
 //! Scanning never reads anything but the lines Core hands over, and the
 //! state it keeps between chunks holds only session, thread and tool call
-//! IDs and subagent types.
+//! IDs, subagent types and the offsets of the latest prompt.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -108,6 +115,18 @@ fn token_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 /// The user's own words in a `user` line, or `None` for a tool result, a
 /// line the CLI wrote for itself or one without text.
 fn prompt_text(line: &Value) -> Option<String> {
+    user_text(line).filter(|text| !GENERATED.iter().any(|prefix| text.starts_with(prefix)))
+}
+
+/// Whether a `user` line echoes a slash command the user ran: the command
+/// begins a turn whose prompt the CLI writes for itself.
+fn command_echo(line: &Value) -> bool {
+    user_text(line).is_some_and(|text| text.starts_with("<command-"))
+}
+
+/// The text of a `user` line, or `None` for a tool result, a line the CLI
+/// marks as its own or one without text.
+fn user_text(line: &Value) -> Option<String> {
     if line["isMeta"] == true || line["isCompactSummary"] == true {
         return None;
     }
@@ -127,10 +146,7 @@ fn prompt_text(line: &Value) -> Option<String> {
         _ => return None,
     };
     let text = text.trim();
-    if text.is_empty() || GENERATED.iter().any(|prefix| text.starts_with(prefix)) {
-        return None;
-    }
-    Some(text.to_string())
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// The text blocks of an assistant line, joined.
@@ -154,7 +170,8 @@ fn assistant_text(line: &Value) -> String {
 /// In a subagent's file, `started` and `titled` hold the file's thread: its
 /// start was reported, and its title was reported or can no longer come.
 /// `kinds` holds the `Agent` calls of either kind of file whose result has
-/// not come yet, with the subagent type each asked for.
+/// not come yet, with the subagent type each asked for, and `prompt` the
+/// session and line of the file's latest prompt.
 #[derive(Default)]
 struct State {
     started: BTreeSet<String>,
@@ -162,6 +179,7 @@ struct State {
     named: BTreeSet<String>,
     homed: BTreeSet<String>,
     kinds: Vec<(String, String)>,
+    prompt: Option<(String, Range)>,
 }
 
 impl State {
@@ -196,12 +214,18 @@ impl State {
             })
             .take(MAX_PENDING_KINDS)
             .collect();
+        let prompt = &value["prompt"];
+        let prompt = string(prompt, "session")
+            .filter(|session| Self::fits(session))
+            .zip(Range::load(prompt))
+            .map(|(session, range)| (session.to_string(), range));
         Self {
             started: list("started"),
             titled: list("titled"),
             named: list("named"),
             homed: list("homed"),
             kinds,
+            prompt,
         }
     }
 
@@ -211,7 +235,18 @@ impl State {
         if !self.kinds.is_empty() {
             state["kinds"] = json!(self.kinds);
         }
+        if let Some((session, range)) = &self.prompt {
+            state["prompt"] = json!({ "session": session, "start": range.start, "end": range.end });
+        }
         state
+    }
+
+    /// The latest prompt of `session` before `range`, the line of a call.
+    fn prompt_of(&self, session: &str, range: Range) -> Option<Range> {
+        self.prompt
+            .as_ref()
+            .filter(|(of, prompt)| of == session && prompt.end <= range.end)
+            .map(|(_, prompt)| *prompt)
     }
 
     /// Waits for the result of `Agent` call `call`, which asked for subagent
@@ -264,6 +299,13 @@ impl Range {
     fn json(self) -> Value {
         json!({ "start": self.start, "end": self.end })
     }
+
+    /// A range the state kept.
+    fn load(value: &Value) -> Option<Self> {
+        let start = value["start"].as_u64()?;
+        let end = value["end"].as_u64()?;
+        (start < end).then_some(Self { start, end })
+    }
 }
 
 /// Answers a scan request with the chunk's records.
@@ -277,8 +319,10 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
         .and_then(Path::file_name)
         .and_then(|name| name.to_str());
     let mut state = params.get("state").map(State::load).unwrap_or_default();
-    // Only a Core that asks takes threads: an older one refuses the field.
+    // Only a Core that asks takes threads or prompts: an older one refuses
+    // the fields.
     let asked = params["threads"] == true;
+    let prompts = params["promptRanges"] == true;
     let mut sessions: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     let mut threads: BTreeMap<(String, String), Map<String, Value>> = BTreeMap::new();
     let mut calls: BTreeMap<String, Value> = BTreeMap::new();
@@ -320,7 +364,10 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
         }
         match kind {
             "assistant" => {
-                if let Some((key, call)) = call(&line, session, at, range) {
+                if let Some((key, mut call)) = call(&line, session, at, range) {
+                    if let Some(prompt) = state.prompt_of(session, range).filter(|_| prompts) {
+                        call["promptRange"] = prompt.json();
+                    }
                     // Later lines of a message carry its usage so far.
                     calls.insert(key, call);
                 }
@@ -332,6 +379,13 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
             "user" => {
                 if let Some(text) = prompt_text(&line) {
                     spans.push(span(session, at, range, &text));
+                    if State::fits(session) {
+                        state.prompt = Some((session.to_string(), range));
+                    }
+                } else if command_echo(&line) {
+                    // The calls of a slash command's turn have no prompt of the
+                    // user's words.
+                    state.prompt = None;
                 }
             }
             _ => {}
@@ -949,6 +1003,71 @@ mod tests {
         );
         // The long IDs are not remembered at all.
         assert!(!state.contains(&long));
+    }
+
+    /// The range `line` of a chunk holds.
+    fn place_of(line: &Value) -> Value {
+        let start = line["offset"].as_u64().unwrap();
+        json!({ "start": start, "end": start + line["length"].as_u64().unwrap() })
+    }
+
+    #[test]
+    fn names_the_prompt_of_each_call_only_when_asked() {
+        let path = "/h/.claude/projects/-w-app/s.jsonl";
+        let lines = chunk(0, &session_lines());
+        let mut asked = params(path, lines.clone(), None);
+        asked["promptRanges"] = true.into();
+        let answer = scan(&asked).expect("scan");
+        let calls = answer["calls"].as_array().unwrap();
+        // The CLI's own caveat line is no prompt; the user's words are.
+        assert!(calls
+            .iter()
+            .all(|call| call["promptRange"] == place_of(&lines[1])));
+        assert!(!answer["state"].to_string().contains("Fix the build"));
+        // An older Core does not ask, and refuses the field.
+        let plain = scan(&params(path, lines.clone(), None)).expect("plain");
+        assert!(plain["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|call| call.get("promptRange").is_none()));
+
+        // A tool result is no prompt: the call after it still names the
+        // prompt an earlier chunk held. A slash command begins a turn without
+        // one.
+        let assistant = |id: &str, at: &str| {
+            json!({ "type": "assistant", "sessionId": S, "timestamp": at,
+                "message": { "id": id, "model": "claude-opus-5-5", "content": [],
+                    "usage": { "input_tokens": 3, "output_tokens": 1 } } })
+        };
+        let later = chunk(
+            5000,
+            &[
+                json!({ "type": "user", "sessionId": S, "timestamp": "2026-11-28T00:01:00.000Z",
+                    "message": { "role": "user", "content": [
+                        { "type": "tool_result", "tool_use_id": "t1", "content": "ok" }] } }),
+                assistant("msg_2", "2026-11-28T00:01:01.000Z"),
+                json!({ "type": "user", "sessionId": S, "timestamp": "2026-11-28T00:02:00.000Z",
+                    "message": { "role": "user",
+                        "content": "<command-name>/review</command-name>" } }),
+                assistant("msg_3", "2026-11-28T00:02:01.000Z"),
+            ],
+        );
+        let mut next = params(path, later, Some(answer["state"].clone()));
+        next["promptRanges"] = true.into();
+        let next = scan(&next).expect("next");
+        let call = |key: &str| {
+            next["calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|call| call["key"] == key)
+                .cloned()
+                .expect("call")
+        };
+        assert_eq!(call("msg_2")["promptRange"], place_of(&lines[1]));
+        assert!(call("msg_3").get("promptRange").is_none());
+        assert!(next["state"].get("prompt").is_none());
     }
 
     #[test]
