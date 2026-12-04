@@ -44,7 +44,7 @@ Core 启动和回收进程，用户自己的提示、对话框回答和设置选
 | 提示附件 | 支持 | 图片按 base64 交给 Pi；其他文件以 `[@名称](file:///…)` 链接写进提示 |
 | 会话记录 | 支持 | 读取 `~/.pi/agent/sessions/**/*.jsonl`：标题、工作目录、消息、用量、搜索 |
 | 用量统计 | 支持 | 每个 assistant 消息的 input/output/cache/reasoning 计入；工具结果自己的模型调用不计 |
-| MCP 服务器 | 支持 | 读、增、删用户级 `mcp.json`；只交出环境变量和请求头的名字，不交出值 |
+| MCP 服务器 | 支持 | 读、增、删用户级 `mcp.json`；环境变量和请求头连同值交给 Core，资源库能连值写入和导入 |
 | 指令文件 | 支持 | 资源库写 `~/.pi/agent/AGENTS.md` |
 | 技能目录 | 支持 | 资源库链接到 `~/.pi/agent/skills` |
 | 终端 / 更新 | 支持 | 在终端里运行 `pi`，恢复会话运行 `pi --session <id>`；更新运行 `pi update` |
@@ -137,9 +137,11 @@ mcp.json 的格式与 Pi 一致：
 }
 ```
 
-Lithe 只读取服务器名、命令、参数、URL，以及环境变量和请求头的**名字**；值留在文件里，
-编辑时原样保留，新增的变量或请求头写成空字符串。`description`、`exposure`、
-`toolExposure`、`oauth` 等 Pi 自己的键也原样保留，但不在资源库里显示。
+清单的 `configuration.mcpServers` 声明 Pi 连 stdio 和 streamable HTTP，保存 `environment` 和 `headers`。
+Lithe 读取服务器名、命令、参数、URL，以及 stdio 服务器 `env` 里的环境变量、网络服务器 `headers` 里的请求头，连同它们的值；
+值只交给 Core（Core 存进只有本人能读的 `library.json`，它自己的读回答不再给值），不写进日志和错误。名字不是 Core 收的写法
+（ASCII 字母、数字、`_`、`-`，最长 128）的变量不列；值不是 Core 能存的文本时只给名字。资源库写入时变量和请求头连同值换成资源库给的，
+另一种随传输方式去掉；`description`、`exposure`、`toolExposure`、`oauth` 等 Pi 自己的键原样保留，但不在资源库里显示。
 
 ## 配置文件的写法
 

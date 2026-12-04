@@ -4,9 +4,10 @@
 //! `{"mcpServers": {name: entry}}`; a `command` is stdio, a `url` is
 //! streamable HTTP, and the legacy SSE transport is rejected. Lithe owns the
 //! file only through this backend: `read` reports names, commands and the
-//! names of environment variables and headers, never their values; `edit`
-//! changes a staged copy and keeps every other key, secret included. Like
-//! Pi, the file is read as strict JSON after a byte order mark (`jsonc.rs`).
+//! environment variables and headers with their values, which go to Core and
+//! nowhere else (never into a log or an error); `edit` changes a staged copy
+//! and keeps every key of a server the library does not know. Like Pi, the
+//! file is read as strict JSON after a byte order mark (`jsonc.rs`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,8 +30,12 @@ pub(crate) const SETTINGS: &str = "settings";
 pub(crate) const MAX_FILE: u64 = 16 * 1024 * 1024;
 /// The most arguments one server takes.
 const MAX_ARGS: usize = 64;
-/// The most names of variables or headers one server takes.
+/// The most variables or headers one server takes.
 const MAX_NAMES: usize = 64;
+/// The longest variable name Core takes.
+const MAX_NAME: usize = 128;
+/// The longest value of a variable or header Core keeps: 32 KiB.
+const MAX_VALUE_BYTES: usize = 32 * 1024;
 /// The longest command, argument, URL or variable name.
 const MAX_TEXT: usize = 4096;
 
@@ -126,23 +131,20 @@ pub(crate) fn web_url(url: &str) -> bool {
         && !url.chars().any(char::is_control)
 }
 
-/// An environment variable name.
+/// The name of an environment variable or a header as Core takes it: ASCII
+/// letters, digits, `_` and `-`.
 fn variable_name(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && (1..=256).contains(&name.len())
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
-/// A request header name.
-fn header_name(name: &str) -> bool {
-    (1..=256).contains(&name.len())
+    (1..=MAX_NAME).contains(&name.len())
         && name
             .bytes()
-            .all(|byte| byte.is_ascii_graphic() && byte != b':')
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// A value Core keeps: at most 32 KiB without NUL, a header's on one line.
+fn value_ok(value: &str, header: bool) -> bool {
+    value.len() <= MAX_VALUE_BYTES
+        && !value.contains('\0')
+        && !(header && (value.contains('\n') || value.contains('\r')))
 }
 
 /// A text file's contents, `None` when it does not exist.
@@ -200,30 +202,29 @@ fn given_file(params: &Value) -> Result<(PathBuf, bool), FunctionError> {
     declared_file(params, MCP)?.ok_or_else(invalid_params)
 }
 
-/// Variable or header names, distinct and at most 64.
-#[derive(Default)]
-struct Names(Vec<String>);
-
-impl Names {
-    fn add(&mut self, name: Option<&str>, valid: fn(&str) -> bool) {
-        if let Some(name) = name.filter(|name| valid(name)) {
-            let name = name.to_string();
-            if self.0.len() < MAX_NAMES && !self.0.contains(&name) {
-                self.0.push(name);
-            }
+/// The variables or headers of a server with their values, at most 64 with
+/// distinct names (header names ignoring ASCII case). A name Core does not
+/// take is left out; a value that is not text Core keeps is, and the
+/// variable goes by its name alone.
+fn variables(table: &Value, header: bool) -> Vec<Value> {
+    let mut variables: Vec<Value> = Vec::new();
+    for (name, value) in table.as_object().into_iter().flatten() {
+        let taken = variables.iter().any(|known| {
+            known["name"]
+                .as_str()
+                .is_some_and(|known| header && known.eq_ignore_ascii_case(name))
+        });
+        if !variable_name(name) || taken || variables.len() >= MAX_NAMES {
+            continue;
         }
-    }
-
-    fn keys(&mut self, table: &Value, valid: fn(&str) -> bool) {
-        for name in table
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(name, _)| name)
-        {
-            self.add(Some(name), valid);
+        let mut variable = Map::new();
+        variable.insert("name".into(), name.clone().into());
+        if let Some(value) = value.as_str().filter(|value| value_ok(value, header)) {
+            variable.insert("value".into(), value.into());
         }
+        variables.push(variable.into());
     }
+    variables
 }
 
 /// A server as the library shows it, or `None` when it cannot be used.
@@ -240,10 +241,6 @@ fn server(name: &str, entry: &Value) -> Option<Map<String, Value>> {
         None if entry["url"].is_string() => "http",
         None => return None,
     };
-    let mut environment = Names::default();
-    environment.keys(&entry["env"], variable_name);
-    let mut headers = Names::default();
-    headers.keys(&entry["headers"], header_name);
     let mut server = Map::new();
     server.insert("name".into(), name.into());
     server.insert("transport".into(), transport.into());
@@ -282,11 +279,14 @@ fn server(name: &str, entry: &Value) -> Option<Map<String, Value>> {
     } else {
         return None;
     }
-    if !environment.0.is_empty() {
-        server.insert("environmentNames".into(), json!(environment.0));
-    }
-    if !headers.0.is_empty() {
-        server.insert("headerNames".into(), json!(headers.0));
+    // A stdio server's environment, an HTTP or SSE server's headers.
+    let (key, list) = if transport == "stdio" {
+        ("environment", variables(&entry["env"], false))
+    } else {
+        ("headers", variables(&entry["headers"], true))
+    };
+    if !list.is_empty() {
+        server.insert(key.into(), list.into());
     }
     server.insert("origin".into(), "user".into());
     Some(server)
@@ -337,29 +337,48 @@ pub fn read(params: &Value) -> Result<Snapshot, FunctionError> {
     })
 }
 
-/// A server the library puts.
+/// A server the library puts, with the variables of a stdio server or the
+/// headers of an HTTP one and their values.
 struct Server {
     name: String,
     command: Option<String>,
     args: Vec<String>,
     url: Option<String>,
-    environment: Option<Vec<String>>,
-    headers: Option<Vec<String>>,
+    variables: Map<String, Value>,
 }
 
-fn strings(value: &Value, valid: fn(&str) -> bool) -> Option<Vec<String>> {
-    let items = value.as_array()?;
-    if items.len() > MAX_NAMES {
-        return None;
+/// The variables of a server Core puts: `[{name, value}]`, every one with
+/// its value. The values are never logged and never put into an error.
+fn put_variables(list: &Value, header: bool) -> Result<Map<String, Value>, FunctionError> {
+    let mut variables = Map::new();
+    let Some(list) = list.as_array() else {
+        return if list.is_null() {
+            Ok(variables)
+        } else {
+            Err(invalid_params())
+        };
+    };
+    if list.len() > MAX_NAMES {
+        return Err(invalid_params());
     }
-    let mut out = Vec::new();
-    for item in items {
-        let item = item.as_str().filter(|item| valid(item))?;
-        if !out.iter().any(|known| known == item) {
-            out.push(item.to_string());
+    for variable in list {
+        let (Some(name), Some(value)) = (variable["name"].as_str(), variable["value"].as_str())
+        else {
+            return Err(invalid_params());
+        };
+        let taken = variables.keys().any(|known| {
+            if header {
+                known.eq_ignore_ascii_case(name)
+            } else {
+                known == name
+            }
+        });
+        if !variable_name(name) || !value_ok(value, header) || taken {
+            return Err(invalid_params());
         }
+        variables.insert(name.to_string(), value.into());
     }
-    Some(out)
+    Ok(variables)
 }
 
 impl Server {
@@ -380,21 +399,13 @@ impl Server {
         if args.len() > MAX_ARGS {
             return Err(invalid_params());
         }
-        let environment = match server.get("environmentNames") {
-            Some(names) => Some(strings(names, variable_name).ok_or_else(invalid_params)?),
-            None => None,
-        };
-        let headers = match server.get("headerNames") {
-            Some(names) => Some(strings(names, header_name).ok_or_else(invalid_params)?),
-            None => None,
-        };
         match server["transport"].as_str() {
             Some("stdio") => {
                 let command = server["command"]
                     .as_str()
                     .filter(|command| text_ok(command))
                     .ok_or_else(invalid_params)?;
-                if !server["url"].is_null() {
+                if !server["url"].is_null() || !server["headers"].is_null() {
                     return Err(invalid_params());
                 }
                 Ok(Self {
@@ -402,8 +413,7 @@ impl Server {
                     command: Some(command.to_string()),
                     args: args.into_iter().map(str::to_string).collect(),
                     url: None,
-                    environment,
-                    headers,
+                    variables: put_variables(&server["environment"], false)?,
                 })
             }
             Some("http") => {
@@ -411,7 +421,10 @@ impl Server {
                     .as_str()
                     .filter(|url| web_url(url))
                     .ok_or_else(invalid_params)?;
-                if !server["command"].is_null() || !args.is_empty() {
+                if !server["command"].is_null()
+                    || !args.is_empty()
+                    || !server["environment"].is_null()
+                {
                     return Err(invalid_params());
                 }
                 Ok(Self {
@@ -419,8 +432,7 @@ impl Server {
                     command: None,
                     args: Vec::new(),
                     url: Some(url.to_string()),
-                    environment,
-                    headers,
+                    variables: put_variables(&server["headers"], true)?,
                 })
             }
             Some("sse") => Err(unsupported_transport()),
@@ -516,6 +528,7 @@ fn put_server(
         .unwrap_or_default();
     // A key the entry keeps stays where the user put it.
     entry.shift_remove("type");
+    let stdio = server.command.is_some();
     if let Some(command) = server.command {
         entry.shift_remove("url");
         entry.insert("command".into(), command.into());
@@ -529,42 +542,18 @@ fn put_server(
         entry.shift_remove("args");
         entry.insert("url".into(), url.into());
     }
-    // Names travel; values stay in the file when the user already set them.
-    for (key, names, valid) in [
-        ("env", server.environment, variable_name as fn(&str) -> bool),
-        ("headers", server.headers, header_name as fn(&str) -> bool),
-    ] {
-        match names {
-            Some(names) => {
-                if names.is_empty() {
-                    entry.shift_remove(key);
-                    continue;
-                }
-                let old = entry.get(key).and_then(Value::as_object);
-                let mut values = Map::new();
-                for name in names {
-                    let value = old
-                        .and_then(|old| old.get(&name))
-                        .cloned()
-                        .unwrap_or_else(|| Value::String(String::new()));
-                    if valid(&name) {
-                        values.insert(name, value);
-                    }
-                }
-                entry.insert(key.into(), Value::Object(values));
-            }
-            None => {
-                if let Some(values) = entry.get_mut(key).and_then(Value::as_object_mut) {
-                    values.retain(|name, _| {
-                        if key == "env" {
-                            variable_name(name)
-                        } else {
-                            header_name(name)
-                        }
-                    });
-                }
-            }
-        }
+    // The server's variables are exactly the library's, values included; the
+    // other kind goes with the transport it belonged to.
+    let (key, other) = if stdio {
+        ("env", "headers")
+    } else {
+        ("headers", "env")
+    };
+    entry.shift_remove(other);
+    if server.variables.is_empty() {
+        entry.shift_remove(key);
+    } else {
+        entry.insert(key.into(), Value::Object(server.variables));
     }
     let new = Value::Object(entry);
     if existing.as_ref() == Some(&new) {
@@ -630,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_servers_but_not_secrets() {
+    fn reads_servers_with_their_values() {
         let scratch = Scratch::new();
         fs::write(
             scratch.file(),
@@ -639,12 +628,12 @@ mod tests {
     "files": {
       "command": "npx",
       "args": ["-y", "server"],
-      "env": { "TOKEN": "secret" }
+      "env": { "TOKEN": "secret", "PORT": 4000, "BAD.NAME": "x" }
     },
     "docs": {
       "type": "http",
       "url": "https://example.com/mcp",
-      "headers": { "Authorization": "Bearer secret" }
+      "headers": { "Authorization": "Bearer secret", "authorization": "again", "X-Two": "a\nb" }
     }
   }
 }
@@ -658,41 +647,105 @@ mod tests {
             .iter()
             .find(|server| server["name"] == "docs")
             .expect("docs");
-        assert_eq!(docs["headerNames"], json!(["Authorization"]));
+        // A header twice ignoring case is reported once; a value Core would
+        // not keep goes by name alone.
+        assert_eq!(
+            docs["headers"],
+            json!([{ "name": "Authorization", "value": "Bearer secret" }, { "name": "X-Two" }])
+        );
         let files = servers
             .iter()
             .find(|server| server["name"] == "files")
             .expect("files");
         assert_eq!(files["command"], "npx");
-        assert_eq!(files["environmentNames"], json!(["TOKEN"]));
-        assert!(!answer.to_string().contains("secret"));
+        // A name Core does not take is left out, so the snapshot still passes.
+        assert_eq!(
+            files["environment"],
+            json!([{ "name": "TOKEN", "value": "secret" }, { "name": "PORT" }])
+        );
         assert_eq!(answer["targets"]["mcpServers"], "mcp");
     }
 
     #[test]
-    fn puts_a_server_and_keeps_its_secrets() {
+    fn puts_a_server_with_its_values_and_keeps_what_the_library_does_not_know() {
         let scratch = Scratch::new();
         fs::write(
             scratch.file(),
-            r#"{"mcpServers":{"files":{"command":"npx","args":["-y","server"],"env":{"TOKEN":"secret"}}}}"#,
+            r#"{"mcpServers":{"files":{"command":"npx","args":["-y","server"],"env":{"TOKEN":"old"},"lifecycle":"lazy"}}}"#,
         )
         .expect("write");
-        let answer = scratch.edit(json!({
-            "category": "mcpServers", "op": "put",
-            "server": { "name": "files", "transport": "stdio", "command": "npx",
-                "args": ["-y", "server", "--verbose"], "environmentNames": ["TOKEN"] },
-        }));
-        assert_eq!(answer["changed"], true);
-        let text = fs::read_to_string(scratch.file()).expect("read");
-        assert!(text.contains("\"TOKEN\": \"secret\""));
-        assert!(text.contains("--verbose"));
-        // The same put is no change.
-        let again = scratch.edit(json!({
-            "category": "mcpServers", "op": "put",
-            "server": { "name": "files", "transport": "stdio", "command": "npx",
-                "args": ["-y", "server", "--verbose"], "environmentNames": ["TOKEN"] },
-        }));
-        assert_eq!(again["changed"], false);
+        let files = |token: &str| {
+            json!({
+                "category": "mcpServers", "op": "put",
+                "server": { "name": "files", "transport": "stdio", "command": "npx",
+                    "args": ["-y", "server", "--verbose"],
+                    "environment": [{ "name": "TOKEN", "value": token }] },
+            })
+        };
+        assert_eq!(scratch.edit(files("secret"))["changed"], true);
+        let root: Value =
+            serde_json::from_str(&fs::read_to_string(scratch.file()).expect("read")).expect("JSON");
+        assert_eq!(
+            root["mcpServers"]["files"],
+            json!({ "command": "npx", "args": ["-y", "server", "--verbose"],
+                    "env": { "TOKEN": "secret" }, "lifecycle": "lazy" })
+        );
+        // The same put is no change; it reads back as put.
+        assert_eq!(scratch.edit(files("secret"))["changed"], false);
+        assert_eq!(
+            scratch.read().answer["mcpServers"][0]["environment"],
+            json!([{ "name": "TOKEN", "value": "secret" }])
+        );
+        // A server without variables has none; turned HTTP, it keeps headers.
+        scratch.edit(json!({ "category": "mcpServers", "op": "put",
+            "server": { "name": "files", "transport": "http", "url": "https://example.com/mcp",
+                "headers": [{ "name": "X-Team", "value": "secret-team" }] } }));
+        let root: Value =
+            serde_json::from_str(&fs::read_to_string(scratch.file()).expect("read")).expect("JSON");
+        assert_eq!(
+            root["mcpServers"]["files"],
+            json!({ "lifecycle": "lazy", "url": "https://example.com/mcp",
+                    "headers": { "X-Team": "secret-team" } })
+        );
+    }
+
+    #[test]
+    fn a_put_core_would_not_send_is_refused_without_its_values() {
+        let scratch = Scratch::new();
+        fs::write(scratch.file(), r#"{"mcpServers":{}}"#).expect("write");
+        for server in [
+            json!({ "name": "a", "transport": "stdio", "command": "a",
+                    "headers": [{ "name": "X", "value": "secret-1" }] }),
+            json!({ "name": "a", "transport": "http", "url": "https://a.example.test",
+                    "environment": [{ "name": "X", "value": "secret-2" }] }),
+            json!({ "name": "a", "transport": "stdio", "command": "a",
+                    "environment": [{ "name": "X" }] }),
+            json!({ "name": "a", "transport": "stdio", "command": "a",
+                    "environment": [{ "name": "X Y", "value": "secret-3" }] }),
+            json!({ "name": "a", "transport": "http", "url": "https://a.example.test",
+                    "headers": [{ "name": "X-Team", "value": "secret-4" },
+                                { "name": "x-team", "value": "secret-5" }] }),
+            json!({ "name": "a", "transport": "http", "url": "https://a.example.test",
+                    "headers": [{ "name": "X", "value": "secret-6\nInjected: 1" }] }),
+        ] {
+            let refused = edit(&json!({ "agentID": AGENT, "file": {
+                "id": "mcp", "staging": scratch.file(), "exists": true,
+            }, "change": { "category": "mcpServers", "op": "put", "server": server } }));
+            match refused {
+                Err(FunctionError::Plugin(error)) => {
+                    assert_eq!(error.code(), "pi.configuration.invalidParams", "{server}");
+                    assert!(
+                        !format!("{error:?}").contains("secret"),
+                        "a value went into the error"
+                    );
+                }
+                _ => panic!("not refused: {server}"),
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(scratch.file()).expect("read"),
+            r#"{"mcpServers":{}}"#
+        );
     }
 
     #[test]
@@ -773,7 +826,7 @@ mod tests {
         .expect("write");
         scratch.edit(json!({ "category": "mcpServers", "op": "put",
             "server": { "name": "files", "transport": "stdio", "command": "npx",
-                "args": ["a", "b"], "environmentNames": ["T"] } }));
+                "args": ["a", "b"], "environment": [{ "name": "T", "value": "w" }] } }));
         let file: Value =
             serde_json::from_str(&fs::read_to_string(scratch.file()).expect("read")).expect("JSON");
         let keys: Vec<&String> = file["mcpServers"]["files"]
@@ -783,6 +836,7 @@ mod tests {
             .collect();
         assert_eq!(keys, ["description", "command", "args", "env", "exposure"]);
         assert_eq!(file["mcpServers"]["files"]["args"], json!(["a", "b"]));
+        assert_eq!(file["mcpServers"]["files"]["env"], json!({ "T": "w" }));
     }
 
     /// Reads this computer's `mcp.json` and prints only counts: the servers

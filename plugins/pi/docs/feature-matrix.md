@@ -33,7 +33,7 @@
 | 会话详情 | 支持 | 用户、assistant、思考、工具调用与工具结果 |
 | MCP 服务器读 | 支持 | 用户级 `mcp.json` |
 | MCP 服务器增删 | 支持 | stdio 与 streamable HTTP；SSE 拒绝 |
-| MCP 环境变量 / 请求头 | 只给名字 | 值不离开后端 |
+| MCP 环境变量 / 请求头 | 支持 | 清单声明 `configuration.mcpServers`（stdio、http；`environment`、`headers`）；连同值交给 Core，资源库连值写入和导入；值不进日志和错误 |
 | 指令文件 | 支持 | 用户级 `AGENTS.md` |
 | 技能目录 | 支持 | `skills` |
 | Hooks | 不支持 | Pi 用扩展，没有 shell hooks 配置 |

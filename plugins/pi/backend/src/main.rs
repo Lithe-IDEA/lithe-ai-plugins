@@ -173,6 +173,11 @@ mod tests {
         assert_eq!(files, ["mcp", "models", "settings"]);
         assert_eq!(library["read"], configuration::READ);
         assert_eq!(library["edit"], configuration::EDIT);
+        // 资源库的 MCP 服务器：Pi 连 stdio 和 streamable HTTP（拒绝 SSE），保存环境变量和请求头的值。
+        assert_eq!(
+            library["mcpServers"],
+            json!({"transports": ["stdio", "http"], "fields": ["environment", "headers"]})
+        );
         let providers = &agent["configuration"]["providers"];
         assert_eq!(providers["read"], providers::READ);
         assert_eq!(providers["edit"], providers::EDIT);

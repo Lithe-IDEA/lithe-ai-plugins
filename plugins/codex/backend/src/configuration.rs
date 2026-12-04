@@ -68,6 +68,10 @@ const MAX_HOOKS: usize = 256;
 const MAX_SKILLS: usize = 512;
 const MAX_ARGS: usize = 64;
 const MAX_NAMES: usize = 64;
+/// The longest value of a variable or header Core keeps: 32 KiB.
+const MAX_VALUE_BYTES: usize = 32 * 1024;
+/// The most tools a server leaves out that Core takes.
+const MAX_TOOLS: usize = 256;
 const MAX_NAME_CHARS: usize = 128;
 const MAX_TEXT_BYTES: usize = 4096;
 const MAX_DESCRIPTION_CHARS: usize = 1024;
@@ -324,29 +328,63 @@ impl Origin {
     }
 }
 
-/// Variable or header names, distinct and at most 64.
-#[derive(Default)]
-struct Names(Vec<String>);
+/// The variables or headers of a server, at most 64 with distinct names
+/// (header names ignoring ASCII case), each with its value when the files
+/// hold one Core keeps. The values go to Core and nowhere else: never into a
+/// log or an error.
+struct Variables {
+    header: bool,
+    list: Vec<Value>,
+}
 
-impl Names {
-    fn add(&mut self, name: Option<&str>) {
-        if let Some(name) = name.filter(|name| variable_name(name)) {
-            if self.0.len() < MAX_NAMES && !self.0.iter().any(|known| known == name) {
-                self.0.push(name.to_string());
-            }
+impl Variables {
+    fn new(header: bool) -> Self {
+        Self {
+            header,
+            list: Vec::new(),
         }
     }
 
-    fn keys(&mut self, table: &Value) {
-        for name in table
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(name, _)| name)
+    /// Adds `name`, with `value` when it is text Core keeps; the first of a
+    /// name stays.
+    fn add(&mut self, name: &str, value: Option<&Value>) {
+        let header = self.header;
+        let taken = self.list.iter().any(|known| {
+            known["name"].as_str().is_some_and(|known| {
+                if header {
+                    known.eq_ignore_ascii_case(name)
+                } else {
+                    known == name
+                }
+            })
+        });
+        if !variable_name(name) || taken || self.list.len() >= MAX_NAMES {
+            return;
+        }
+        let mut variable = Map::new();
+        variable.insert("name".into(), name.into());
+        if let Some(value) = value
+            .and_then(Value::as_str)
+            .filter(|value| value_ok(value, header))
         {
-            self.add(Some(name));
+            variable.insert("value".into(), value.into());
+        }
+        self.list.push(variable.into());
+    }
+
+    /// Adds each entry of a table with its value.
+    fn table(&mut self, table: &Value) {
+        for (name, value) in table.as_object().into_iter().flatten() {
+            self.add(name, Some(value));
         }
     }
+}
+
+/// A value Core keeps: at most 32 KiB without NUL, a header's on one line.
+fn value_ok(value: &str, header: bool) -> bool {
+    value.len() <= MAX_VALUE_BYTES
+        && !value.contains('\0')
+        && !(header && (value.contains('\n') || value.contains('\r')))
 }
 
 /// A server as the snapshot gives it, or `None` when Core would refuse it.
@@ -356,8 +394,7 @@ fn server(
     command: Option<&str>,
     args: Vec<&str>,
     url: Option<&str>,
-    environment: Names,
-    headers: Names,
+    variables: Variables,
 ) -> Option<Map<String, Value>> {
     if !name_ok(name) || args.len() > MAX_ARGS || !args.iter().all(|arg| text_ok(arg)) {
         return None;
@@ -373,59 +410,89 @@ fn server(
     } else {
         server.insert("url".into(), url.filter(|url| web_url(url))?.into());
     }
-    if !environment.0.is_empty() {
-        server.insert("environmentNames".into(), environment.0.into());
-    }
-    if !headers.0.is_empty() {
-        server.insert("headerNames".into(), headers.0.into());
+    if !variables.list.is_empty() {
+        let key = if variables.header {
+            "headers"
+        } else {
+            "environment"
+        };
+        server.insert(key.into(), variables.list.into());
     }
     Some(server)
 }
 
+/// Seconds as Core takes them: a whole number from 1 to 86400. Codex also
+/// reads a number with a fraction, which is not reported.
+fn whole_seconds(value: &Value) -> Option<u64> {
+    let seconds = value.as_f64()?;
+    (seconds.fract() == 0.0 && (1.0..=MAX_TIMEOUT_SECONDS as f64).contains(&seconds))
+        .then_some(seconds as u64)
+}
+
 /// A `[mcp_servers.<name>]` of `config.toml`. Codex has no transport key: a
-/// `command` is stdio, a `url` streamable HTTP. Only the names of variables
-/// and headers leave the backend.
+/// `command` is stdio, a `url` streamable HTTP. The values of variables and
+/// headers go to Core, which keeps them from everyone else; what Codex takes
+/// from its own environment (`env_vars`, `env_http_headers`, a bearer token)
+/// has no value in the file and is reported by name.
 fn codex_server(name: &str, entry: &Value) -> Option<Map<String, Value>> {
-    let mut environment = Names::default();
-    let mut headers = Names::default();
-    if let Some(command) = entry["command"].as_str() {
+    let mut server = if let Some(command) = entry["command"].as_str() {
         if entry.get("url").is_some() {
             return None;
         }
-        environment.keys(&entry["env"]);
+        let mut environment = Variables::new(false);
+        environment.table(&entry["env"]);
         for variable in entry["env_vars"].as_array().into_iter().flatten() {
-            environment.add(variable.as_str().or_else(|| variable["name"].as_str()));
+            if let Some(name) = variable.as_str().or_else(|| variable["name"].as_str()) {
+                environment.add(name, None);
+            }
         }
         let args = strings(&entry["args"])?;
-        return server(
-            name,
-            "stdio",
-            Some(command),
-            args,
-            None,
-            environment,
-            headers,
-        );
+        server(name, "stdio", Some(command), args, None, environment)?
+    } else {
+        let url = entry["url"].as_str()?;
+        let mut headers = Variables::new(true);
+        headers.table(&entry["http_headers"]);
+        for (header, _) in entry["env_http_headers"].as_object().into_iter().flatten() {
+            headers.add(header, None);
+        }
+        if entry.get("bearer_token_env_var").is_some() || entry.get("bearer_token").is_some() {
+            headers.add("Authorization", None);
+        }
+        server(name, "http", None, Vec::new(), Some(url), headers)?
+    };
+    if entry["enabled"] == false {
+        server.insert("enabled".into(), false.into());
     }
-    let url = entry["url"].as_str()?;
-    environment.add(entry["bearer_token_env_var"].as_str());
-    headers.keys(&entry["http_headers"]);
-    headers.keys(&entry["env_http_headers"]);
-    for variable in entry["env_http_headers"].as_object().into_iter().flatten() {
-        environment.add(variable.1.as_str());
+    // Names Core takes, each once; Core shows at most 256.
+    let mut tools: Vec<&str> = Vec::new();
+    for tool in entry["disabled_tools"].as_array().into_iter().flatten() {
+        if let Some(tool) = tool.as_str().filter(|tool| {
+            !tool.is_empty()
+                && tool.chars().count() <= MAX_NAME_CHARS
+                && !tool.chars().any(char::is_control)
+        }) {
+            if !tools.contains(&tool) && tools.len() < MAX_TOOLS {
+                tools.push(tool);
+            }
+        }
     }
-    if entry.get("bearer_token").is_some() {
-        headers.add(Some("Authorization"));
+    if !tools.is_empty() {
+        server.insert("disabledTools".into(), tools.into());
     }
-    server(
-        name,
-        "http",
-        None,
-        Vec::new(),
-        Some(url),
-        environment,
-        headers,
-    )
+    // `startup_timeout_ms` is the older spelling Codex still reads.
+    let startup = whole_seconds(&entry["startup_timeout_sec"]).or_else(|| {
+        entry["startup_timeout_ms"]
+            .as_u64()
+            .filter(|ms| ms % 1000 == 0)
+            .and_then(|ms| whole_seconds(&json!(ms / 1000)))
+    });
+    if let Some(seconds) = startup {
+        server.insert("startupTimeoutSeconds".into(), seconds.into());
+    }
+    if let Some(seconds) = whole_seconds(&entry["tool_timeout_sec"]) {
+        server.insert("callTimeoutSeconds".into(), seconds.into());
+    }
+    Some(server)
 }
 
 /// A server of a plugin's `.mcp.json`, which names its transport.
@@ -439,16 +506,16 @@ fn plugin_server(name: &str, entry: &Value) -> Option<Map<String, Value>> {
         Some("sse") => "sse",
         Some(_) => return None,
     };
-    let mut environment = Names::default();
-    let mut headers = Names::default();
-    environment.keys(&entry["env"]);
-    headers.keys(&entry["headers"]);
     if transport == "stdio" {
+        let mut environment = Variables::new(false);
+        environment.table(&entry["env"]);
         let args = strings(&entry["args"])?;
-        server(name, transport, command, args, None, environment, headers)
+        server(name, transport, command, args, None, environment)
     } else {
+        let mut headers = Variables::new(true);
+        headers.table(&entry["headers"]);
         let url = entry["url"].as_str();
-        server(name, transport, None, Vec::new(), url, environment, headers)
+        server(name, transport, None, Vec::new(), url, headers)
     }
 }
 
@@ -927,11 +994,9 @@ pub fn read(params: &Value, places: &Places) -> Result<Snapshot, FunctionError> 
         Some(file) if file.exists => user_config(&file.path)?,
         _ => Value::Object(Map::new()),
     };
+    // A server the user turned off is reported with `enabled: false`.
     for (name, entry) in config["mcp_servers"].as_object().into_iter().flatten() {
-        // A server the user turned off runs nowhere.
-        if entry["enabled"] != false {
-            found.server(codex_server(name, entry), &Origin::User);
-        }
+        found.server(codex_server(name, entry), &Origin::User);
     }
 
     // Codex skips a `hooks.json` it cannot parse and runs the rest.
@@ -1009,12 +1074,19 @@ pub fn read(params: &Value, places: &Places) -> Result<Snapshot, FunctionError> 
 // Editing.
 
 /// A server the library puts: stdio with `command`, streamable HTTP with
-/// `url`.
+/// `url`, with every field the manifest declares.
 struct Server {
     name: String,
     command: Option<String>,
     args: Vec<String>,
     url: Option<String>,
+    /// The `env` of a stdio server or the `http_headers` of an http one,
+    /// with their values.
+    variables: Vec<(String, String)>,
+    enabled: bool,
+    disabled_tools: Vec<String>,
+    startup_timeout: Option<u64>,
+    call_timeout: Option<u64>,
 }
 
 impl Server {
@@ -1025,41 +1097,103 @@ impl Server {
             .ok_or_else(invalid_params)?;
         let args = strings(&server["args"]).ok_or_else(invalid_params)?;
         let has = |key: &str| !server[key].is_null();
-        match server["transport"].as_str() {
+        let (command, url, variables) = match server["transport"].as_str() {
             Some("stdio") => {
                 let command = server["command"]
                     .as_str()
                     .filter(|command| command_ok(command))
                     .ok_or_else(invalid_params)?;
-                if has("url") || args.len() > MAX_ARGS || !args.iter().all(|arg| text_ok(arg)) {
+                if has("url")
+                    || has("headers")
+                    || args.len() > MAX_ARGS
+                    || !args.iter().all(|arg| text_ok(arg))
+                {
                     return Err(invalid_params());
                 }
-                Ok(Self {
-                    name: name.to_string(),
-                    command: Some(command.to_string()),
-                    args: args.into_iter().map(str::to_string).collect(),
-                    url: None,
-                })
+                let variables = put_variables(&server["environment"], false)?;
+                (Some(command.to_string()), None, variables)
             }
             Some("http") => {
                 let url = server["url"]
                     .as_str()
                     .filter(|url| web_url(url))
                     .ok_or_else(invalid_params)?;
-                if has("command") || !args.is_empty() {
+                if has("command") || has("environment") || !args.is_empty() {
                     return Err(invalid_params());
                 }
-                Ok(Self {
-                    name: name.to_string(),
-                    command: None,
-                    args: Vec::new(),
-                    url: Some(url.to_string()),
-                })
+                let variables = put_variables(&server["headers"], true)?;
+                (None, Some(url.to_string()), variables)
             }
-            Some("sse") => Err(unsupported_transport()),
-            _ => Err(invalid_params()),
+            Some("sse") => return Err(unsupported_transport()),
+            _ => return Err(invalid_params()),
+        };
+        let enabled = match &server["enabled"] {
+            Value::Null => true,
+            Value::Bool(enabled) => *enabled,
+            _ => return Err(invalid_params()),
+        };
+        let tools = strings(&server["disabledTools"]).ok_or_else(invalid_params)?;
+        let distinct = tools
+            .iter()
+            .enumerate()
+            .all(|(at, tool)| !tools[..at].contains(tool));
+        if tools.len() > MAX_TOOLS || !distinct || !tools.iter().all(|tool| name_ok(tool)) {
+            return Err(invalid_params());
         }
+        let seconds = |key: &str| match &server[key] {
+            Value::Null => Ok(None),
+            value => value
+                .as_u64()
+                .filter(|seconds| (1..=MAX_TIMEOUT_SECONDS).contains(seconds))
+                .map(Some)
+                .ok_or_else(invalid_params),
+        };
+        Ok(Self {
+            name: name.to_string(),
+            command,
+            args: args.into_iter().map(str::to_string).collect(),
+            url,
+            variables,
+            enabled,
+            disabled_tools: tools.into_iter().map(str::to_string).collect(),
+            startup_timeout: seconds("startupTimeoutSeconds")?,
+            call_timeout: seconds("callTimeoutSeconds")?,
+        })
     }
+}
+
+/// The variables of a server Core puts: `[{name, value}]`, every one with
+/// its value. The values are never logged and never put into an error.
+fn put_variables(list: &Value, header: bool) -> Result<Vec<(String, String)>, FunctionError> {
+    let Some(list) = list.as_array() else {
+        return if list.is_null() {
+            Ok(Vec::new())
+        } else {
+            Err(invalid_params())
+        };
+    };
+    if list.len() > MAX_NAMES {
+        return Err(invalid_params());
+    }
+    let mut variables: Vec<(String, String)> = Vec::new();
+    for variable in list {
+        let (Some(name), Some(value)) = (variable["name"].as_str(), variable["value"].as_str())
+        else {
+            return Err(invalid_params());
+        };
+        let taken = variables.iter().any(|(known, _)| {
+            if header {
+                known.eq_ignore_ascii_case(name)
+            } else {
+                known == name
+            }
+        });
+        if !variable_name(name) || !value_ok(value, header) || taken {
+            return Err(invalid_params());
+        }
+        variables.push((name.to_string(), value.to_string()));
+    }
+    Ok(variables)
 }
 
 /// A hook the library puts or removes; a removal ignores the timeout.
@@ -1287,33 +1421,37 @@ pub(crate) fn implicit_table() -> Item {
     Item::Table(table)
 }
 
-/// The strings of an optional array; an absent one is empty.
-fn toml_strings(item: Option<&Item>) -> Option<Vec<&str>> {
-    match item {
-        None => Some(Vec::new()),
-        Some(item) => item
-            .as_array()?
-            .iter()
-            .map(toml_edit::Value::as_str)
-            .collect(),
-    }
+/// Whether `entry` is exactly `server`, with nothing else configured,
+/// however the file spells it.
+fn toml_same_server(entry: &dyn TableLike, server: &Server) -> bool {
+    let mut expected = Table::new();
+    toml_fill_server(&mut expected, server);
+    toml_plain(entry).is_some_and(|entry| Some(entry) == toml_plain(&expected))
 }
 
-/// Whether `entry` is exactly `server`, with nothing else configured.
-fn toml_same_server(entry: &dyn TableLike, server: &Server) -> bool {
-    let keys: Vec<&str> = entry.iter().map(|(key, _)| key).collect();
-    match &server.command {
-        Some(command) => {
-            keys.iter().all(|key| *key == "command" || *key == "args")
-                && entry.get("command").and_then(Item::as_str) == Some(command.as_str())
-                && toml_strings(entry.get("args"))
-                    == Some(server.args.iter().map(String::as_str).collect())
-        }
-        None => keys == ["url"] && entry.get("url").and_then(Item::as_str) == server.url.as_deref(),
+/// The values of `entry`, without how the file lays them out.
+fn toml_plain(entry: &dyn TableLike) -> Option<toml::Table> {
+    let mut table = Table::new();
+    for (key, item) in entry.iter() {
+        table.insert(key, item.clone());
+    }
+    let mut doc = DocumentMut::new();
+    doc.insert("server", Item::Table(table));
+    match toml::from_str::<toml::Table>(&doc.to_string())
+        .ok()?
+        .remove("server")?
+    {
+        toml::Value::Table(table) => Some(table),
+        _ => None,
     }
 }
 
 fn toml_fill_server(entry: &mut dyn TableLike, server: &Server) {
+    let variables: toml_edit::InlineTable = server
+        .variables
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
     match &server.command {
         Some(command) => {
             entry.insert("command", toml_edit::value(command.as_str()));
@@ -1321,11 +1459,31 @@ fn toml_fill_server(entry: &mut dyn TableLike, server: &Server) {
                 let args: toml_edit::Array = server.args.iter().map(String::as_str).collect();
                 entry.insert("args", toml_edit::value(args));
             }
+            if !variables.is_empty() {
+                entry.insert("env", toml_edit::value(variables));
+            }
         }
         None => {
             let url = server.url.as_deref().unwrap_or_default();
             entry.insert("url", toml_edit::value(url));
+            if !variables.is_empty() {
+                entry.insert("http_headers", toml_edit::value(variables));
+            }
         }
+    }
+    if !server.enabled {
+        entry.insert("enabled", toml_edit::value(false));
+    }
+    if !server.disabled_tools.is_empty() {
+        let tools: toml_edit::Array = server.disabled_tools.iter().map(String::as_str).collect();
+        entry.insert("disabled_tools", toml_edit::value(tools));
+    }
+    // Whole seconds: at most 86400, so always an i64.
+    if let Some(seconds) = server.startup_timeout {
+        entry.insert("startup_timeout_sec", toml_edit::value(seconds as i64));
+    }
+    if let Some(seconds) = server.call_timeout {
+        entry.insert("tool_timeout_sec", toml_edit::value(seconds as i64));
     }
 }
 
@@ -1632,6 +1790,19 @@ mod tests {
             .to_string()
     }
 
+    /// `answer` without the values of its servers' variables and headers.
+    fn without_values(answer: &Value) -> Value {
+        let mut answer = answer.clone();
+        for server in answer["mcpServers"].as_array_mut().into_iter().flatten() {
+            for key in ["environment", "headers"] {
+                for variable in server[key].as_array_mut().into_iter().flatten() {
+                    variable.as_object_mut().expect("variable").remove("value");
+                }
+            }
+        }
+        answer
+    }
+
     fn named<'a>(items: &'a Value, name: &str) -> &'a Value {
         items
             .as_array()
@@ -1659,6 +1830,9 @@ command = "docs-server"
 args = ["--port", "4000"]
 env = { DOCS_KEY = "secret-docs-key" }
 env_vars = ["DOCS_HOME", { name = "DOCS_USER" }]
+startup_timeout_sec = 20.0
+tool_timeout_sec = 90
+disabled_tools = ["delete_page", "delete_page"]
 
 [mcp_servers.search]
 url = "https://search.example.test/mcp"
@@ -1669,6 +1843,8 @@ env_http_headers = { X-Key = "SEARCH_KEY" }
 [mcp_servers.paused]
 command = "paused-server"
 enabled = false
+startup_timeout_ms = 3000
+tool_timeout_sec = 2.5
 
 [mcp_servers.broken]
 startup_timeout_sec = 5
@@ -1773,25 +1949,39 @@ enabled = false
             .iter()
             .map(|server| server["name"].as_str().expect("name"))
             .collect();
-        assert_eq!(names, ["docs", "search", "lookup", "local"]);
+        assert_eq!(names, ["docs", "search", "paused", "lookup", "local"]);
+        // Values go to Core as the files hold them; what Codex takes from
+        // its own environment has a name and no value.
         assert_eq!(
             named(servers, "docs"),
             &json!({ "name": "docs", "transport": "stdio", "command": "docs-server",
                 "args": ["--port", "4000"],
-                "environmentNames": ["DOCS_KEY", "DOCS_HOME", "DOCS_USER"], "origin": "user" })
+                "environment": [{ "name": "DOCS_KEY", "value": "secret-docs-key" },
+                                { "name": "DOCS_HOME" }, { "name": "DOCS_USER" }],
+                "startupTimeoutSeconds": 20, "callTimeoutSeconds": 90,
+                "disabledTools": ["delete_page"], "origin": "user" })
         );
         assert_eq!(
             named(servers, "search"),
             &json!({ "name": "search", "transport": "http",
                 "url": "https://search.example.test/mcp",
-                "environmentNames": ["SEARCH_TOKEN", "SEARCH_KEY"],
-                "headerNames": ["X-Team", "X-Key"], "origin": "user" })
+                "headers": [{ "name": "X-Team", "value": "secret-team" },
+                            { "name": "X-Key" }, { "name": "Authorization" }],
+                "origin": "user" })
+        );
+        assert_eq!(
+            named(servers, "paused"),
+            &json!({ "name": "paused", "transport": "stdio", "command": "paused-server",
+                "enabled": false, "startupTimeoutSeconds": 3, "origin": "user" })
         );
         let lookup = named(servers, "lookup");
         assert_eq!(lookup["transport"], "sse");
         assert_eq!(lookup["origin"], "agent");
         assert_eq!(lookup["provider"], "Tool Kit");
-        assert_eq!(lookup["headerNames"], json!(["Authorization"]));
+        assert_eq!(
+            lookup["headers"],
+            json!([{ "name": "Authorization", "value": "secret-lookup" }])
+        );
 
         assert_eq!(hook_commands(&snapshot, "PreToolUse"), ["check-bash"]);
         assert_eq!(hook_commands(&snapshot, "Stop"), ["notify-done"]);
@@ -1845,7 +2035,8 @@ enabled = false
         assert_eq!(snapshot.skipped, 1);
         assert_eq!(snapshot.unreadable, 0);
 
-        let text = answer.to_string();
+        // The values go to Core as their `value` and appear nowhere else.
+        let text = without_values(answer).to_string();
         for secret in [
             "secret",
             "/secret/project",
@@ -1938,7 +2129,7 @@ enabled = false
             named(servers, "search")["url"],
             "https://search.example.test/v2"
         );
-        assert!(named(servers, "search").get("environmentNames").is_none());
+        assert!(named(servers, "search").get("headers").is_none());
 
         let remove = |name: &str| json!({ "category": "mcpServers", "op": "remove", "name": name });
         assert_eq!(scratch.edit(CONFIG, remove("files")), Ok(true));
@@ -1960,6 +2151,108 @@ enabled = false
             scratch.edit(HOOKS, remove("docs")),
             Err("codex.configuration.wrongFile".to_string())
         );
+    }
+
+    #[test]
+    fn a_server_put_writes_every_field_codex_keeps() {
+        let scratch = Scratch::new();
+        scratch.write("codex/config.toml", "model = \"gpt-5.5\"\n");
+        let docs = |key: &str| {
+            json!({ "category": "mcpServers", "op": "put",
+                "server": { "name": "docs", "transport": "stdio", "command": "docs-server",
+                            "environment": [{ "name": "DOCS_KEY", "value": key },
+                                            { "name": "DOCS_MODE", "value": "fast" }],
+                            "enabled": false, "disabledTools": ["delete_page", "move_page"],
+                            "startupTimeoutSeconds": 20, "callTimeoutSeconds": 90 } })
+        };
+        assert_eq!(scratch.edit(CONFIG, docs("secret-docs-key")), Ok(true));
+        assert_eq!(scratch.edit(CONFIG, docs("secret-docs-key")), Ok(false));
+        let search = json!({ "category": "mcpServers", "op": "put",
+            "server": { "name": "search", "transport": "http",
+                        "url": "https://search.example.test/mcp",
+                        "headers": [{ "name": "Authorization", "value": "Bearer secret-token" }],
+                        "enabled": true } });
+        assert_eq!(scratch.edit(CONFIG, search.clone()), Ok(true));
+        let parsed: toml::Table = toml::from_str(&scratch.text("codex/config.toml")).expect("TOML");
+        let servers = serde_json::to_value(&parsed["mcp_servers"]).expect("JSON");
+        assert_eq!(
+            servers["docs"],
+            json!({ "command": "docs-server",
+                    "env": { "DOCS_KEY": "secret-docs-key", "DOCS_MODE": "fast" },
+                    "enabled": false, "disabled_tools": ["delete_page", "move_page"],
+                    "startup_timeout_sec": 20, "tool_timeout_sec": 90 })
+        );
+        assert_eq!(
+            servers["search"],
+            json!({ "url": "https://search.example.test/mcp",
+                    "http_headers": { "Authorization": "Bearer secret-token" } })
+        );
+        // What the put wrote reads back as the library's server.
+        let read = scratch.read();
+        let docs_read = named(&read.answer["mcpServers"], "docs");
+        assert_eq!(docs_read["enabled"], false);
+        assert_eq!(
+            docs_read["environment"],
+            json!([{ "name": "DOCS_KEY", "value": "secret-docs-key" },
+                   { "name": "DOCS_MODE", "value": "fast" }])
+        );
+        assert_eq!(docs_read["startupTimeoutSeconds"], 20);
+        assert_eq!(docs_read["callTimeoutSeconds"], 90);
+        // A new value changes the server; the file's own layout of the same
+        // server does not.
+        assert_eq!(scratch.edit(CONFIG, docs("secret-new-key")), Ok(true));
+        scratch.write(
+            "codex/config.toml",
+            "[mcp_servers.search]\nurl = \"https://search.example.test/mcp\"\n\n\
+             [mcp_servers.search.http_headers]\nAuthorization = \"Bearer secret-token\"\n",
+        );
+        assert_eq!(scratch.edit(CONFIG, search), Ok(false));
+    }
+
+    #[test]
+    fn a_server_put_core_would_not_send_is_refused_without_its_values() {
+        let scratch = Scratch::new();
+        scratch.write("codex/config.toml", "model = \"gpt-5.5\"\n");
+        for server in [
+            json!({ "name": "a", "transport": "stdio", "command": "a",
+                    "headers": [{ "name": "X", "value": "secret-1" }] }),
+            json!({ "name": "a", "transport": "http", "url": "https://a.example.test",
+                    "environment": [{ "name": "X", "value": "secret-2" }] }),
+            json!({ "name": "a", "transport": "stdio", "command": "a",
+                    "environment": [{ "name": "X" }] }),
+            json!({ "name": "a", "transport": "http", "url": "https://a.example.test",
+                    "headers": [{ "name": "X-Team", "value": "secret-3" },
+                                { "name": "x-team", "value": "secret-4" }] }),
+            json!({ "name": "a", "transport": "http", "url": "https://a.example.test",
+                    "headers": [{ "name": "X", "value": "secret-5\r\nInjected: 1" }] }),
+            json!({ "name": "a", "transport": "stdio", "command": "a",
+                    "environment": [{ "name": "X", "value": "secret-6" }], "enabled": "no" }),
+            json!({ "name": "a", "transport": "stdio", "command": "a",
+                    "environment": [{ "name": "X", "value": "secret-7" }],
+                    "disabledTools": ["t", "t"] }),
+            json!({ "name": "a", "transport": "stdio", "command": "a",
+                    "environment": [{ "name": "X", "value": "secret-8" }],
+                    "startupTimeoutSeconds": 0 }),
+            json!({ "name": "a", "transport": "stdio", "command": "a",
+                    "environment": [{ "name": "X", "value": "secret-9" }],
+                    "callTimeoutSeconds": 86_401 }),
+        ] {
+            let error = edit(&json!({ "agentID": AGENT,
+                "file": { "id": CONFIG, "staging": scratch.path("codex/config.toml"),
+                          "exists": true },
+                "change": { "category": "mcpServers", "op": "put", "server": server } }))
+            .expect_err("refused");
+            assert_eq!(
+                code(&error),
+                "codex.configuration.invalidParams",
+                "{server}"
+            );
+            assert!(
+                !format!("{error:?}").contains("secret"),
+                "a value went into the error"
+            );
+        }
+        assert_eq!(scratch.text("codex/config.toml"), "model = \"gpt-5.5\"\n");
     }
 
     #[test]
@@ -2248,7 +2541,7 @@ enabled = false
                 collect(&server.1[key], &mut tokens);
             }
         }
-        let text = snapshot.answer.to_string();
+        let text = without_values(&snapshot.answer).to_string();
         let (long, short): (Vec<String>, Vec<String>) =
             tokens.into_iter().partition(|token| token.len() >= 12);
         for token in &long {
@@ -2268,25 +2561,29 @@ enabled = false
             .into_iter()
             .flatten()
         {
-            for key in ["environmentNames", "headerNames"] {
-                for name in server[key].as_array().into_iter().flatten() {
+            for key in ["environment", "headers"] {
+                for variable in server[key].as_array().into_iter().flatten() {
                     assert!(
-                        !values.iter().any(|value| name == value.as_str()),
+                        !values
+                            .iter()
+                            .any(|value| variable["name"] == value.as_str()),
                         "a value was given as a name"
                     );
                 }
             }
         }
         // A trusted path may be part of what the user runs, as a directory
-        // in a command is, but of nothing else the answer holds.
+        // in a command or in a variable's value is, but of nothing else the
+        // answer holds.
         let trusted: Vec<&String> = config["projects"]
             .as_object()
             .into_iter()
             .flatten()
             .map(|(path, _)| path)
             .collect();
+        let shown_answer = without_values(&snapshot.answer);
         for key in ["mcpServers", "hooks", "skills"] {
-            for item in snapshot.answer[key].as_array().into_iter().flatten() {
+            for item in shown_answer[key].as_array().into_iter().flatten() {
                 for (field, value) in item.as_object().into_iter().flatten() {
                     if ["command", "args", "url"].contains(&field.as_str()) {
                         continue;

@@ -122,6 +122,10 @@
         ],
         "read": "pi.configuration.read",
         "edit": "pi.configuration.edit",
+        "mcpServers": {
+          "transports": ["stdio", "http"],
+          "fields": ["environment", "headers"]
+        },
         "providers": {
           "read": "pi.providers.read",
           "edit": "pi.providers.edit",

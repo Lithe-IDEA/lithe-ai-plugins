@@ -191,6 +191,18 @@ mod tests {
         unknown["agents"][0]["configuration"]["hooks"]["events"]["turn-ends"] =
             json!({"event": "Stop"});
         assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
+        // 资源库的 MCP 服务器：Claude Code 连 stdio、http、sse，保存环境变量和请求头的值
+        // （read 报告值、edit 写入值），没有开关、禁用工具和超时，Core 不写这些给它。
+        assert_eq!(
+            library["mcpServers"],
+            json!({"transports": ["stdio", "http", "sse"], "fields": ["environment", "headers"]})
+        );
+        let mut unknown = manifest.clone();
+        unknown["agents"][0]["configuration"]["mcpServers"]["fields"]
+            .as_array_mut()
+            .expect("server fields")
+            .push("secrets".into());
+        assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
         let icon = manifest["agents"][0]["icon"]["path"]
             .as_str()
             .expect("icon");
