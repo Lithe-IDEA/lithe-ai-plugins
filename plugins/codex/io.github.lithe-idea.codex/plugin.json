@@ -59,6 +59,12 @@
           "update"
         ]
       },
+      "latestVersion": {
+        "function": "codex.latestVersion"
+      },
+      "install": {
+        "url": "https://github.com/openai/codex"
+      },
       "sessionSources": [
         {
           "id": "sessions",

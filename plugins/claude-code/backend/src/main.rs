@@ -17,8 +17,10 @@ mod configuration;
 #[cfg(test)]
 mod core_cache;
 mod images;
+mod latest_version;
 mod launch;
 mod models;
+mod network;
 mod providers;
 mod records;
 mod session;
@@ -76,6 +78,23 @@ fn backend() -> Result<Backend, SdkError> {
         .function(providers::READ, move |params, _| reader.read(&params))?
         .function(providers::EDIT, move |params, context| {
             editor.edit(&params, &context.credentials())
+        })?
+        // Core asks at most every six hours, or when the user checks.
+        .function(latest_version::FUNCTION, |params, context| {
+            context.check_cancelled()?;
+            let found = latest_version::latest_version(
+                &params,
+                &|name| std::env::var(name).ok(),
+                || latest_version::read_settings(latest_version::settings_path().as_deref()),
+                &latest_version::Places::published(),
+            )?;
+            for code in found.degraded {
+                // A diagnostic that cannot be sent has nowhere else to go.
+                let _ = context
+                    .diagnostics()
+                    .degraded(latest_version::FUNCTION, code, None);
+            }
+            Ok(found.answer)
         })?
         .on_agent_sessions(move |start, handle| {
             ClaudeSession::start(start, handle, diagnostics.clone())
@@ -183,6 +202,21 @@ mod tests {
             .iter()
             .any(|layout| layout["path"]
                 == "lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"));
+        // The newest version is looked up by the function the backend
+        // serves, and the install page is one Core takes.
+        let agent = &manifest["agents"][0];
+        assert_eq!(agent["latestVersion"]["function"], latest_version::FUNCTION);
+        assert!(lithe_plugin_agents::is_page_url(
+            agent["install"]["url"].as_str().expect("install page")
+        ));
+        // This Core knows the function and the install page: a page that is
+        // not HTTPS and a function ID that is not one are refused.
+        let mut insecure = manifest.clone();
+        insecure["agents"][0]["install"]["url"] = json!("http://code.claude.com/docs/en/setup");
+        assert!(lithe_plugin_manifest::validate_manifest_value(insecure).is_err());
+        let mut unnamed = manifest.clone();
+        unnamed["agents"][0]["latestVersion"]["function"] = json!("Latest Version");
+        assert!(lithe_plugin_manifest::validate_manifest_value(unnamed).is_err());
         if let Err(rejection) = lithe_plugin_manifest::validate_manifest_value(manifest) {
             panic!("{rejection:?}");
         }
@@ -361,6 +395,17 @@ mod tests {
         assert_eq!(
             refused["error"]["data"]["code"],
             "claude.configuration.unknownAgent"
+        );
+
+        // So does the latest-version function, before it reaches the network.
+        let refused = core.call(
+            latest_version::FUNCTION,
+            json!({ "agentID": "codex", "timeoutMilliseconds": 20000,
+                "maximumResponseBytes": 1048576 }),
+        );
+        assert_eq!(
+            refused["error"]["data"]["code"],
+            "claude.latestVersion.unknownAgent"
         );
     }
 

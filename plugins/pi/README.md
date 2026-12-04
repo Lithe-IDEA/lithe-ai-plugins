@@ -167,9 +167,10 @@ Lithe 只读取服务器名、命令、参数、URL，以及环境变量和请�
 ## 兼容性
 
 - 插件契约 v0（`schemaVersion 0`、`pluginAPIVersion 0`）。后端固定 Core main 的提交
-  `53649830a5d395076542772cd4f5db574769984e`，与 Codex、Claude Code 插件相同；它含终端恢复参数和子代理线程
-  （[#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)），以及插件注入的模型列表、思考等级和速度
-  （[#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)）。已发布的 Lithe 桌面端都还没有这两项
+  `78e2c8d25a3ef5919769f17543884695458f8eff`，与 Codex、Claude Code 插件相同；它含终端恢复参数和子代理线程
+  （[#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)）、插件注入的模型列表、思考等级和速度
+  （[#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)），以及回答 CLI 最新版本的 `latestVersion`
+  和安装说明页 `install.url`（[#268](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/268)；Pi 问 `https://pi.dev/api/latest-version`，设了 `PI_OFFLINE` 时不问）。已发布的 Lithe 桌面端都还没有这三项
   （`desktop-v0.8.26` 固定的是 Core `362cb813`），需要用这个或更新的 Core 构建的宿主。
 - Pi 1.7.0 的 RPC 协议。插件使用 `get_state`、`get_available_models`、`set_model`、
   `get_available_thinking_levels`、`set_thinking_level`、`prompt`、`steer`、`abort` 和扩展 UI 响应。

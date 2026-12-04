@@ -35,7 +35,7 @@ Lithe 的 AI 管理界面（用量、请求、会话、资源库、模型与供�
 
 ## 兼容性
 
-Codex、Claude Code 和 Pi 都按插件契约 v0 编写，后端固定 Core main 的提交 `53649830a5d395076542772cd4f5db574769984e`。
+Codex、Claude Code 和 Pi 都按插件契约 v0 编写，后端固定 Core main 的提交 `78e2c8d25a3ef5919769f17543884695458f8eff`。
 这三个插件用到其中的：
 
 - Agent 配置声明（`agents[].configuration`，[Lithe-core-rust#223](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/223)）
@@ -44,7 +44,8 @@ Codex、Claude Code 和 Pi 都按插件契约 v0 编写，后端固定 Core main
 - 在终端里继续已记录的会话（`terminal.resumeArguments`）和子代理线程（`scan` 的 `threads`），
   [#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)；
 - 列出的模型、推理强度和速度（`models`、`efforts`、`speeds`，修改 `setEffort`、`setSpeed`、`setModelMenu`），
-  [#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)。
+  [#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)；
+- 回答 CLI 的最新版本（`latestVersion.function`）和安装说明页（`install.url`），[#268](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/268)。
 
 #262 和 #263 已经合入 Core main，但还没有发布的桌面端版本包含它们（0.8.26 固定的 Core 是 `362cb813`），
 要用这个 Core 提交或更新的 Core 构建的桌面端。各插件需要的其余 Core 改动写在各自 README 的“兼容性”里。
