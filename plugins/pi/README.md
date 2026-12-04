@@ -169,7 +169,7 @@ Lithe 读取服务器名、命令、参数、URL，以及 stdio 服务器 `env` 
 ## 兼容性
 
 - 插件契约 v0（`schemaVersion 0`、`pluginAPIVersion 0`）。后端固定 Core main 的提交
-  `485e3fbadb70a7ddf28e84e8b08a4bcfc7226e26`，与 Codex、Claude Code 插件相同；它含终端恢复参数和子代理线程
+  `b6957ad613cb4afe49190cd6e033f01cce2b2558`，与 Codex、Claude Code 插件相同；它含终端恢复参数和子代理线程
   （[#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)）、插件注入的模型列表、思考等级和速度
   （[#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)），以及回答 CLI 最新版本的 `latestVersion`
   和安装说明页 `install.url`（[#268](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/268)；Pi 问 `https://pi.dev/api/latest-version`，设了 `PI_OFFLINE` 时不问）。已发布的 Lithe 桌面端都还没有这三项

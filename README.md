@@ -35,7 +35,7 @@ Lithe 的 AI 管理界面（用量、请求、会话、资源库、模型与供�
 
 ## 兼容性
 
-Codex、Claude Code 和 Pi 都按插件契约 v0 编写，后端固定 Core main 的提交 `485e3fbadb70a7ddf28e84e8b08a4bcfc7226e26`。
+Codex、Claude Code 和 Pi 都按插件契约 v0 编写，后端固定 Core main 的提交 `b6957ad613cb4afe49190cd6e033f01cce2b2558`。
 这三个插件用到其中的：
 
 - Agent 配置声明（`agents[].configuration`，[Lithe-core-rust#223](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/223)）

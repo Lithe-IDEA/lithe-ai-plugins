@@ -30,7 +30,7 @@
 > 0.0.2 需要 Lithe 桌面端 0.8.23 或更新版本：对话中排进下一轮、回答提问和按实时样式回显历史里的工具调用，用到 0.8.23 在 `agents` 0 内新增的请求和事件；
 > 清单的 `toolDefinitions` 1（`npm` 归到“包管理器”一组）需要 0.8.22。
 > 0.0.3 在 Lithe 桌面端 0.8.24 或更新版本上把命令类工具调用的命令行单独发给 Lithe（`agents` 0 内的 `toolCommands`）；更早的桌面端不声明它，工具调用照旧只有标题。
-> 下一版（未发布）的后端固定 Core main `485e3fbadb70a7ddf28e84e8b08a4bcfc7226e26`，用到其中五项 `agents` 0 内的补充：
+> 下一版（未发布）的后端固定 Core main `b6957ad613cb4afe49190cd6e033f01cce2b2558`，用到其中五项 `agents` 0 内的补充：
 > [Lithe-core-rust#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248) 和 [#249](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/249)
 > （给 AI 管理窗口回答模型与供应商，`configuration.providers`，清单声明 `listKeptBy: "lithe"`，并新增 `credentials.store` 权限存供应商密钥；
 > Lithe 桌面端 0.8.25 起包含）、
