@@ -727,6 +727,30 @@ mod tests {
         assert_eq!(messages[1]["text"], "Done.");
     }
 
+    /// Pi keeps no thread other than the session's own: its subagents are
+    /// extensions running other `pi` processes, a branch of the session tree
+    /// is the same conversation, and a usage entry an extension appends
+    /// names no thread. So threads are never reported, even when asked, and
+    /// a usage entry stays a call of the session.
+    #[test]
+    fn no_thread_is_reported_when_threads_are_asked_for() {
+        let mut lines = session();
+        lines.push(line(
+            400,
+            json!({ "type": "usage", "id": "x1", "parentId": "a1",
+                "timestamp": "2026-11-28T00:00:05.000Z", "kind": "subagent",
+                "note": "explorer", "provider": "p", "model": "m2",
+                "usage": { "input": 4, "output": 1, "cacheRead": 0, "cacheWrite": 0 } }),
+        ));
+        let mut asked = params(lines, None);
+        asked["threads"] = json!(true);
+        let answer = scan(&asked).expect("scan");
+        assert!(answer.get("threads").is_none());
+        let calls = answer["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|call| call.get("threadID").is_none()));
+    }
+
     #[test]
     fn a_parent_path_names_the_parent_session() {
         assert_eq!(

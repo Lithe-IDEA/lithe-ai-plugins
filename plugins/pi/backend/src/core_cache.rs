@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use crate::{launch::AGENT, records};
 
 /// Core's call of the scan function, as `agent-runtime` makes it: the file's
-/// source is the session directory it is in.
+/// source is the session directory it is in, and it asks for threads.
 struct Parser {
     root: PathBuf,
 }
@@ -56,6 +56,7 @@ impl SessionParser for Parser {
             "sourceID": records::SOURCES[0],
             "path": chunk.path.to_string_lossy(),
             "lines": chunk_lines(chunk.offset, chunk.bytes),
+            "threads": true,
         });
         if let Some(state) = chunk.state {
             params["state"] = state.clone();
@@ -183,6 +184,9 @@ fn cores_cache_accepts_every_record() {
     assert_eq!(calls[0].tokens.cache_read, Some(60));
     assert_eq!(calls[0].duration_ms, Some(4000));
 
+    // Pi records no subagent threads: asked for them, the session has none.
+    assert!(store.threads(AGENT, S).expect("threads").is_empty());
+
     // Unchanged files are not read again.
     assert_eq!(sync(&mut store, &home).files_unchanged, 1);
 }
@@ -223,4 +227,16 @@ fn real_sessions_pass_cores_checks() {
         })
         .expect("sessions");
     assert!(!sessions.is_empty());
+    // Asked for threads, Pi's files describe none.
+    let threads: usize = sessions
+        .iter()
+        .map(|session| {
+            store
+                .threads(AGENT, &session.session_id)
+                .expect("threads")
+                .len()
+        })
+        .sum();
+    println!("threads {threads} in the first {} sessions", sessions.len());
+    assert_eq!(threads, 0);
 }

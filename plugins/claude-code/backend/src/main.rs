@@ -18,6 +18,7 @@ mod configuration;
 mod core_cache;
 mod images;
 mod launch;
+mod models;
 mod providers;
 mod records;
 mod session;
@@ -25,6 +26,8 @@ mod settings;
 mod text;
 mod translate;
 mod usage;
+
+use std::sync::Arc;
 
 use lithe_plugin_sdk::{Backend, Context, SdkError};
 
@@ -46,6 +49,9 @@ fn note(context: &Context, code: &str, count: u64) {
 fn backend() -> Result<Backend, SdkError> {
     let mut backend = Backend::new("claude-code").version(env!("CARGO_PKG_VERSION"));
     let diagnostics = backend.handle().diagnostics();
+    // `setModelMenu` needs the extra models the latest read found.
+    let editor = Arc::new(providers::Providers::default());
+    let reader = editor.clone();
     backend
         .function("claude.launch", |params, _| launch::launch(&params))?
         .function(SCAN, |params, _| records::scan(&params))?
@@ -67,9 +73,9 @@ fn backend() -> Result<Backend, SdkError> {
         .function(configuration::EDIT, |params, _| {
             configuration::edit(&params)
         })?
-        .function(providers::READ, |params, _| providers::read(&params))?
-        .function(providers::EDIT, |params, context| {
-            providers::edit(&params, &context.credentials())
+        .function(providers::READ, move |params, _| reader.read(&params))?
+        .function(providers::EDIT, move |params, context| {
+            editor.edit(&params, &context.credentials())
         })?
         .on_agent_sessions(move |start, handle| {
             ClaudeSession::start(start, handle, diagnostics.clone())
@@ -118,6 +124,15 @@ mod tests {
         assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
         assert_eq!(manifest["agents"][0]["id"], launch::AGENT);
         assert_eq!(manifest["agents"][0]["tool"], launch::TOOL);
+        // `claude --resume <session-id>` continues a recorded session in the
+        // terminal; Core refuses resume arguments that do not name the session.
+        assert_eq!(
+            manifest["agents"][0]["terminal"]["resumeArguments"],
+            json!(["--resume", "${sessionID}"])
+        );
+        let mut unnamed = manifest.clone();
+        unnamed["agents"][0]["terminal"]["resumeArguments"] = json!(["--resume"]);
+        assert!(lithe_plugin_manifest::validate_manifest_value(unnamed).is_err());
         assert_eq!(
             manifest["agents"][0]["sessionSources"][0]["id"],
             records::SOURCE

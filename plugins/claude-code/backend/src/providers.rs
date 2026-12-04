@@ -24,6 +24,9 @@
 //!   `ANTHROPIC_API_KEY`（官方文档：作为 `X-Api-Key` 请求头发送），免得别的
 //!   密钥发到新接口；原来的值在 Core 改文件前做的备份里。
 //! - 没有配置档，供应商没有开关。
+//! - 模型清单、推理强度、速度和 `/model` 菜单见 `models.rs`：都在
+//!   `settings.json`，修改走 `setModel`、`setEffort`、`setSpeed` 和
+//!   `setModelMenu`。
 //!
 //! `env` 块里只有接口地址变量的值会回答（作为供应商的 `baseUrl`，且必须是
 //! 不带凭据的地址），其余变量只给名字，放进 `environmentNames`。账号标签取自
@@ -34,6 +37,7 @@
 //! 和日志，凭据服务里存的只是本插件自己的。
 
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 
 use lithe_plugin_sdk::{Credentials, FunctionError};
 use serde_json::{json, Map, Value};
@@ -43,18 +47,22 @@ use crate::configuration::{
     name_ok, read_text, refusal, unknown_file, unreadable_file, write_failed, Failure, MAX_FILE,
     MAX_STATE, SETTINGS, STATE,
 };
+use crate::models::{self, level_id};
 
 pub const READ: &str = "claude.providers.read";
 pub const EDIT: &str = "claude.providers.edit";
 
 /// 清单里声明的修改，也是 `edit` 接受的全部修改；测试用它核对清单。
 #[cfg(test)]
-pub const OPERATIONS: [&str; 5] = [
+pub const OPERATIONS: [&str; 8] = [
     "addProvider",
     "updateProvider",
     "removeProvider",
     "setProvider",
     "setModel",
+    "setEffort",
+    "setSpeed",
+    "setModelMenu",
 ];
 
 /// `env.ANTHROPIC_BASE_URL` 这个供应商的 ID 和显示名。CLI 不给它起名字，
@@ -128,6 +136,8 @@ const BUILT_IN: [(&str, &str, Option<&str>, &[&str]); 7] = [
 const MAX_NAMES: usize = 64;
 const MAX_ID_BYTES: usize = 128;
 const MAX_URL_BYTES: usize = 2048;
+/// Core 给的菜单最多这么多个模型。
+const MAX_MENU: usize = 512;
 
 fn wrong_file() -> FunctionError {
     refusal(
@@ -281,12 +291,17 @@ fn settings(
     }
 }
 
-/// `.claude.json` 里登录账号的邮箱；文件读不了或没有时不给，不让整个读取
-/// 失败。
-fn account_label(file: Option<&crate::configuration::Given>) -> Option<String> {
-    let file = file.filter(|file| file.exists)?;
-    let text = read_text(&file.path, MAX_STATE).ok()??;
-    let state = json_object(&text)?;
+/// `.claude.json` 的内容，只读：没有这个文件时是空的；读不了或不是 JSON
+/// 对象时是 `None`，账号和额外模型就不给，不让整个读取失败。
+fn state(file: Option<&crate::configuration::Given>) -> Option<Map<String, Value>> {
+    let Some(file) = file.filter(|file| file.exists) else {
+        return Some(Map::new());
+    };
+    json_object(&read_text(&file.path, MAX_STATE).ok()??)
+}
+
+/// `.claude.json` 里登录账号的邮箱。
+fn account_label(state: &Map<String, Value>) -> Option<String> {
     state
         .get("oauthAccount")?
         .get("emailAddress")?
@@ -302,6 +317,24 @@ fn variable<'a>(env: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
+/// 用的是不是 Anthropic 自己的接口：没有打开云服务商，也没有用
+/// `ANTHROPIC_BASE_URL` 换地址。
+fn first_party(env: &Map<String, Value>) -> bool {
+    !BUILT_IN
+        .iter()
+        .filter_map(|(.., switch, _)| *switch)
+        .any(|switch| env.get(switch).is_some_and(truthy))
+        && variable(env, BASE_URL).is_none()
+}
+
+/// CLI 在用的模型：`env` 块里的 `ANTHROPIC_MODEL`，否则 `model`。
+fn current_model(settings: &Map<String, Value>) -> Option<String> {
+    let env = settings.get("env").and_then(Value::as_object);
+    env.and_then(|env| variable(env, MODEL))
+        .or_else(|| settings.get("model").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
 /// `env` 块里有没有密钥：任一密钥变量非空。只看有无，不取值。
 fn key_set(env: &Map<String, Value>) -> bool {
     KEY_VARIABLES
@@ -310,11 +343,14 @@ fn key_set(env: &Map<String, Value>) -> bool {
 }
 
 /// 回答 `{agentID, files: [{id, path, exists}]}`：`settings.json` 里的模型和
-/// 供应商。
-pub fn read(params: &Value) -> Result<Value, FunctionError> {
+/// 供应商，另外答出这次从 `.claude.json` 读到的额外模型（读不到
+/// `.claude.json` 时是 `None`）。
+fn read_with_extras(params: &Value) -> Result<(Value, Option<Vec<models::Extra>>), FunctionError> {
     check_agent(params)?;
     let (state_file, settings_file) = given_files(params)?;
     let (settings, editable) = settings(settings_file.as_ref())?;
+    let state = state(state_file.as_ref());
+    let extras = state.as_ref().map(models::extras);
     let env = settings
         .get("env")
         .and_then(Value::as_object)
@@ -377,6 +413,11 @@ pub fn read(params: &Value) -> Result<Value, FunctionError> {
     }
     let current =
         current.unwrap_or_else(|| json!({ "id": FIRST_PARTY, "source": { "layer": "default" } }));
+    let first_party = first_party(&env);
+    let model_id = model
+        .as_ref()
+        .and_then(|model| model["id"].as_str())
+        .map(str::to_string);
 
     let mut answer = Map::new();
     answer.insert("format".into(), "litheAgentProviders".into());
@@ -392,7 +433,7 @@ pub fn read(params: &Value) -> Result<Value, FunctionError> {
     answer.insert("providers".into(), providers.into());
     answer.insert("profiles".into(), json!([]));
     if signed_in {
-        if let Some(label) = account_label(state_file.as_ref()) {
+        if let Some(label) = state.as_ref().and_then(account_label) {
             answer.insert("account".into(), json!({ "label": label }));
         }
     }
@@ -403,14 +444,62 @@ pub fn read(params: &Value) -> Result<Value, FunctionError> {
         .take(MAX_NAMES)
         .collect();
     answer.insert("environmentNames".into(), names.into());
+    let listed = models::listed(
+        &settings,
+        extras.as_deref().unwrap_or_default(),
+        first_party,
+    );
+    answer.insert("modelMenu".into(), models::menu(&settings, &listed).into());
+    answer.insert("models".into(), listed.into());
+    answer.insert("efforts".into(), models::efforts().into());
+    answer.insert("speeds".into(), models::speeds().into());
+    if let Some(effort) = models::effort(
+        &settings,
+        &env,
+        model_id.as_deref(),
+        first_party,
+        state.as_ref(),
+    ) {
+        answer.insert("effort".into(), effort);
+    }
+    answer.insert("speed".into(), models::speed(&settings, &env));
     let mut targets = Map::new();
     if editable {
-        for kind in ["providers", "model", "provider"] {
+        for kind in ["providers", "model", "provider", "modelMenu"] {
             targets.insert(kind.into(), SETTINGS.into());
         }
     }
     answer.insert("targets".into(), Value::Object(targets));
-    Ok(Value::Object(answer))
+    Ok((Value::Object(answer), extras))
+}
+
+/// 模型与供应商的两个函数，带着最近一次读取时 `.claude.json` 里的额外模型。
+///
+/// `edit` 只拿到要改的 `settings.json`，`setModelMenu` 却要知道有没有藏着的
+/// 额外模型，才能判断能不能撤掉 `replaceBuiltInOptions`。契约规定 Core 每次
+/// 修改前先调 `read`（`apply` 的第 3 步，`setModelMenu` 前也先读 agent），
+/// 所以记下最近一次读到的那份。只在内存里，不写磁盘；后端重启后还没读过时
+/// 不知道，`set_menu` 就不撤掉替换。
+#[derive(Default)]
+pub struct Providers {
+    extras: Mutex<Option<Vec<models::Extra>>>,
+}
+
+impl Providers {
+    pub fn read(&self, params: &Value) -> Result<Value, FunctionError> {
+        let (answer, extras) = read_with_extras(params)?;
+        *self.extras.lock().unwrap_or_else(PoisonError::into_inner) = extras;
+        Ok(answer)
+    }
+
+    pub fn edit(&self, params: &Value, keys: &dyn KeyStore) -> Result<Value, FunctionError> {
+        let extras = self
+            .extras
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        edit(params, keys, extras.as_deref())
+    }
 }
 
 fn variable_value<'a>(
@@ -502,7 +591,16 @@ enum Change {
     UseSaved(Saved),
     /// 换到 CLI 内置的供应商，或配置里原有的自定义接口。
     UseOther(String),
-    Model(String),
+    /// 换模型，可以同时换推理强度和速度。
+    Model {
+        model: String,
+        effort: Option<String>,
+        speed: Option<String>,
+    },
+    Effort(String),
+    Speed(String),
+    /// CLI 的 `/model` 菜单只显示这些模型。
+    Menu(Vec<String>),
 }
 
 impl Change {
@@ -540,6 +638,11 @@ impl Change {
                 .filter(|id| provider_id(id))
                 .map(str::to_string)
                 .ok_or_else(invalid_params)
+        };
+        let level = |key: &str| match &change[key] {
+            Value::Null => Ok(None),
+            Value::String(id) if level_id(id) => Ok(Some(id.clone())),
+            _ => Err(invalid_params()),
         };
         match change["op"].as_str() {
             Some("addProvider") => {
@@ -581,12 +684,42 @@ impl Change {
                 Ok(Self::UseSaved(provider))
             }
             Some("setModel") => {
-                only(&["model"])?;
-                change["model"]
+                only(&["model", "effort", "speed"])?;
+                let model = change["model"]
                     .as_str()
                     .filter(|model| name_ok(model))
-                    .map(|model| Self::Model(model.to_string()))
+                    .ok_or_else(invalid_params)?;
+                Ok(Self::Model {
+                    model: model.to_string(),
+                    effort: level("effort")?,
+                    speed: level("speed")?,
+                })
+            }
+            Some("setEffort") => {
+                only(&["effort"])?;
+                level("effort")?
+                    .map(Self::Effort)
                     .ok_or_else(invalid_params)
+            }
+            Some("setSpeed") => {
+                only(&["speed"])?;
+                level("speed")?.map(Self::Speed).ok_or_else(invalid_params)
+            }
+            Some("setModelMenu") => {
+                only(&["models"])?;
+                let ids = change["models"].as_array().ok_or_else(invalid_params)?;
+                let mut models: Vec<String> = Vec::new();
+                for id in ids {
+                    let id = id
+                        .as_str()
+                        .filter(|id| name_ok(id))
+                        .ok_or_else(invalid_params)?;
+                    if models.iter().any(|known| known == id) || models.len() >= MAX_MENU {
+                        return Err(invalid_params());
+                    }
+                    models.push(id.to_string());
+                }
+                Ok(Self::Menu(models))
             }
             Some("setProviderEnabled" | "setProfile") => Err(unsupported_change()),
             _ => Err(invalid_params()),
@@ -595,8 +728,12 @@ impl Change {
 }
 
 /// 回答 `{agentID, file: {id, staging, exists}, change}`：改暂存副本和本插件
-/// 存的密钥，已经是要的样子时不动文件。
-pub fn edit(params: &Value, keys: &dyn KeyStore) -> Result<Value, FunctionError> {
+/// 存的密钥，已经是要的样子时不动文件。`extras` 见 `Providers`。
+fn edit(
+    params: &Value,
+    keys: &dyn KeyStore,
+    extras: Option<&[models::Extra]>,
+) -> Result<Value, FunctionError> {
     check_agent(params)?;
     let file = &params["file"];
     let (Some(id), Some(staging), Some(exists)) = (
@@ -702,10 +839,35 @@ pub fn edit(params: &Value, keys: &dyn KeyStore) -> Result<Value, FunctionError>
             }
             None
         }
-        Change::Model(model) => {
-            if root.get("model").and_then(Value::as_str) != Some(model.as_str()) {
-                root.insert("model".into(), model.as_str().into());
+        Change::Model {
+            model,
+            effort,
+            speed,
+        } => {
+            // `env` 块里有 `ANTHROPIC_MODEL` 时模型来自环境，Core 不会叫这里改。
+            set_text(&mut root, "model", model);
+            let first_party = first_party(&env_of(&root));
+            if let Some(effort) = effort {
+                models::set_effort(&mut root, Some(model), first_party, effort)?;
             }
+            if let Some(speed) = speed {
+                models::set_speed(&mut root, speed)?;
+            }
+            None
+        }
+        Change::Effort(effort) => {
+            let first_party = first_party(&env_of(&root));
+            let model = current_model(&root);
+            models::set_effort(&mut root, model.as_deref(), first_party, effort)?;
+            None
+        }
+        Change::Speed(speed) => {
+            models::set_speed(&mut root, speed)?;
+            None
+        }
+        Change::Menu(shown) => {
+            let first_party = first_party(&env_of(&root));
+            models::set_menu(&mut root, extras, first_party, shown)?;
             None
         }
     };
@@ -749,6 +911,14 @@ fn swap_key(
     let old = keys.get(name).map_err(|()| credentials_failed())?;
     put_key(keys, name, key)?;
     Ok(old)
+}
+
+/// `env` 块的一份拷贝，没有时是空的。
+fn env_of(root: &Map<String, Value>) -> Map<String, Value> {
+    root.get("env")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// `env` 块，没有就加一个。
@@ -837,8 +1007,9 @@ mod tests {
         }
     }
 
-    /// 一个测试独用的目录，测试结束就删掉。
-    struct Scratch(PathBuf, Memory);
+    /// 一个测试独用的目录，测试结束就删掉；带着它自己的两个函数，记的
+    /// 额外模型不和别的测试共用。
+    struct Scratch(PathBuf, Memory, Providers);
 
     impl Scratch {
         fn new() -> Self {
@@ -849,7 +1020,7 @@ mod tests {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir_all(dir.join(".claude")).expect("scratch");
-            Self(dir, Memory::default())
+            Self(dir, Memory::default(), Providers::default())
         }
 
         fn settings(&self) -> PathBuf {
@@ -864,34 +1035,43 @@ mod tests {
             fs::read_to_string(self.settings()).expect("read")
         }
 
-        fn read(&self) -> Value {
-            let answer = read(&json!({ "agentID": "claude", "files": [
+        fn files(&self) -> Value {
+            json!({ "agentID": "claude", "files": [
                 { "id": STATE, "path": self.state(), "exists": self.state().exists() },
                 { "id": SETTINGS, "path": self.settings(), "exists": self.settings().exists() },
-            ] }))
-            .unwrap_or_else(|error| panic!("{}", code(&error)));
+            ] })
+        }
+
+        fn read(&self) -> Value {
+            let answer = self
+                .2
+                .read(&self.files())
+                .unwrap_or_else(|error| panic!("{}", code(&error)));
             check_snapshot(&answer);
             assert!(!answer.to_string().contains(KEY), "the key leaked");
             answer
         }
 
+        /// 像 Core 那样，先读一遍再改。
         fn call(&self, change: &Value, keys: &dyn KeyStore) -> Result<bool, String> {
-            edit(
-                &json!({ "agentID": "claude",
+            let _ = self.2.read(&self.files());
+            self.2
+                .edit(
+                    &json!({ "agentID": "claude",
                 "file": { "id": SETTINGS, "staging": self.settings(),
                           "exists": self.settings().exists() },
                 "change": change }),
-                keys,
-            )
-            .map(|answer| {
-                assert_eq!(answer["format"], "litheAgentProvidersEdit");
-                assert!(!answer.to_string().contains(KEY));
-                answer["changed"] == true
-            })
-            .map_err(|error| {
-                assert!(!format!("{error:?}").contains(KEY), "the key leaked");
-                code(&error)
-            })
+                    keys,
+                )
+                .map(|answer| {
+                    assert_eq!(answer["format"], "litheAgentProvidersEdit");
+                    assert!(!answer.to_string().contains(KEY));
+                    answer["changed"] == true
+                })
+                .map_err(|error| {
+                    assert!(!format!("{error:?}").contains(KEY), "the key leaked");
+                    code(&error)
+                })
         }
 
         /// 像 Core 那样改：先改暂存副本（这里就是文件本身），再读回来看
@@ -950,7 +1130,24 @@ mod tests {
                 in_use(&change["provider"]["baseUrl"])
             }
             "setProvider" => answer["provider"]["id"] == change["id"],
-            "setModel" => answer["model"]["id"] == change["model"],
+            "setModel" => {
+                answer["model"]["id"] == change["model"]
+                    && (change["effort"].is_null() || answer["effort"]["id"] == change["effort"])
+                    && (change["speed"].is_null() || answer["speed"]["id"] == change["speed"])
+            }
+            "setEffort" => answer["effort"]["id"] == change["effort"],
+            "setSpeed" => answer["speed"]["id"] == change["speed"],
+            "setModelMenu" => {
+                let set = |value: &Value| -> BTreeSet<String> {
+                    value
+                        .as_array()
+                        .expect("models")
+                        .iter()
+                        .map(|id| id.as_str().expect("id").to_string())
+                        .collect()
+                };
+                set(&answer["modelMenu"]) == set(&change["models"])
+            }
             op => panic!("{op}"),
         }
     }
@@ -996,6 +1193,12 @@ mod tests {
                 "profile",
                 "account",
                 "environmentNames",
+                "models",
+                "efforts",
+                "speeds",
+                "effort",
+                "speed",
+                "modelMenu",
                 "targets",
             ],
         );
@@ -1059,12 +1262,96 @@ mod tests {
             let name = name.as_str().expect("name");
             assert!(environment_name(name) && seen.insert(name.to_string()));
         }
+        check_models(answer, &ids);
         known(
             &answer["targets"],
-            &["providers", "model", "provider", "profile"],
+            &["providers", "model", "provider", "profile", "modelMenu"],
         );
         for (_, file) in answer["targets"].as_object().expect("targets") {
             assert!(files.contains(&file.as_str().expect("file")));
+        }
+    }
+
+    /// Core `ProvidersSnapshot::check_models`：推理强度和速度的 ID 合乎规则、
+    /// 不重复，每个模型用的都是提供的，默认值在其中，上下文窗口和说明在
+    /// 界限内，供应商是列出的，菜单里只有列出的模型。
+    fn check_models(answer: &Value, providers: &BTreeSet<String>) {
+        let levels = |field: &str| -> BTreeSet<String> {
+            let mut ids = BTreeSet::new();
+            let levels = answer[field].as_array().expect(field);
+            assert!(levels.len() <= 16);
+            for level in levels {
+                for key in level.as_object().expect("level").keys() {
+                    assert!(["id", "name"].contains(&key.as_str()), "{key}");
+                }
+                let id = level["id"].as_str().expect("id");
+                assert!(level_id(id) && ids.insert(id.to_string()), "{id}");
+                if let Some(name) = level["name"].as_str() {
+                    assert!(name_ok(name));
+                }
+            }
+            ids
+        };
+        let efforts = levels("efforts");
+        let speeds = levels("speeds");
+        for current in ["effort", "speed"] {
+            if !answer[current].is_null() {
+                assert!(level_id(answer[current]["id"].as_str().expect("id")));
+            }
+        }
+        let models = answer["models"].as_array().expect("models");
+        assert!(models.len() <= 512);
+        let mut ids = BTreeSet::new();
+        for model in models {
+            for key in model.as_object().expect("model").keys() {
+                assert!(
+                    [
+                        "id",
+                        "name",
+                        "provider",
+                        "efforts",
+                        "defaultEffort",
+                        "speeds",
+                        "defaultSpeed",
+                        "contextWindow",
+                        "description"
+                    ]
+                    .contains(&key.as_str()),
+                    "unknown field {key}"
+                );
+            }
+            let id = model["id"].as_str().expect("id");
+            assert!(name_ok(id) && ids.insert(id.to_string()), "{id}");
+            if let Some(name) = model["name"].as_str() {
+                assert!(name_ok(name));
+            }
+            if let Some(provider) = model["provider"].as_str() {
+                assert!(providers.contains(provider));
+            }
+            for (takes, default, offered) in [
+                ("efforts", "defaultEffort", &efforts),
+                ("speeds", "defaultSpeed", &speeds),
+            ] {
+                let mut seen = BTreeSet::new();
+                for id in model[takes].as_array().into_iter().flatten() {
+                    let id = id.as_str().expect("id");
+                    assert!(offered.contains(id) && seen.insert(id), "{id}");
+                }
+                if let Some(default) = model[default].as_str() {
+                    assert!(seen.contains(default), "{default}");
+                }
+            }
+            if let Some(tokens) = model["contextWindow"].as_u64() {
+                assert!((1..=1_000_000_000).contains(&tokens));
+            }
+            if let Some(text) = model["description"].as_str() {
+                assert!(text.chars().count() <= 1024 && !text.contains('\0'));
+            }
+        }
+        let mut shown = BTreeSet::new();
+        for id in answer["modelMenu"].as_array().into_iter().flatten() {
+            let id = id.as_str().expect("id");
+            assert!(ids.contains(id) && shown.insert(id), "{id}");
         }
     }
 
@@ -1129,7 +1416,8 @@ mod tests {
         );
         assert_eq!(
             answer["targets"],
-            json!({ "providers": "settings", "model": "settings", "provider": "settings" })
+            json!({ "providers": "settings", "model": "settings", "provider": "settings",
+                "modelMenu": "settings" })
         );
         // 用的不是自己登录的账号，就不给账号。
         assert!(answer.get("account").is_none());
@@ -1390,6 +1678,7 @@ mod tests {
                 "change": { "op": "updateProvider", "provider": gateway(),
                     "key": KEY, "active": true } }),
             &scratch.1,
+            None,
         )
         .map_err(|error| code(&error));
         assert_eq!(
@@ -1445,6 +1734,7 @@ mod tests {
             "file": { "id": STATE, "staging": scratch.state(), "exists": false },
             "change": { "op": "setModel", "model": "m" } }),
             &scratch.1,
+            None,
         );
         assert_eq!(
             wrong.map(|_| ()).map_err(|error| code(&error)),
@@ -1469,10 +1759,596 @@ mod tests {
             let change = match op {
                 "addProvider" | "updateProvider" => json!({ "op": op, "provider": gateway() }),
                 "removeProvider" | "setProvider" => json!({ "op": op, "id": "gateway" }),
-                "setModel" => json!({ "op": op, "model": "m" }),
+                "setModel" => json!({ "op": op, "model": "m", "effort": "low", "speed": "fast" }),
+                "setEffort" => json!({ "op": op, "effort": "high" }),
+                "setSpeed" => json!({ "op": op, "speed": "standard" }),
+                "setModelMenu" => json!({ "op": op, "models": ["opus"] }),
                 _ => panic!("{op}"),
             };
             assert!(Change::of(&change).is_ok(), "{op}");
         }
+    }
+
+    fn ids(answer: &Value, field: &str) -> Vec<String> {
+        answer[field]
+            .as_array()
+            .expect(field)
+            .iter()
+            .map(|model| {
+                model
+                    .as_str()
+                    .or_else(|| model["id"].as_str())
+                    .expect("id")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn anthropic_lists_the_aliases_and_the_users_menu_rows() {
+        let scratch = Scratch::new();
+        fs::write(
+            scratch.settings(),
+            r#"{
+  "model": "opus",
+  "fastMode": true,
+  "modelSettings": {
+    "opus": { "effortLevel": "low" },
+    "claude-opus-5-5": { "effortLevel": "high" }
+  },
+  "modelPicker": {
+    "options": [
+      { "model": "claude-fable-5-2[1m]", "label": "Fable 1M", "description": "Synthetic row" },
+      { "model": "glm-5", "label": "GLM" },
+      { "model": "opus", "label": "My Opus" },
+      { "label": "no model" }
+    ]
+  }
+}
+"#,
+        )
+        .expect("settings");
+        let answer = scratch.read();
+        assert_eq!(
+            ids(&answer, "models"),
+            [
+                "opus",
+                "sonnet",
+                "haiku",
+                "fable",
+                "claude-fable-5-2[1m]",
+                "glm-5"
+            ]
+        );
+        let models = answer["models"].as_array().expect("models");
+        assert_eq!(
+            models[0],
+            json!({ "id": "opus", "name": "Opus", "provider": "firstParty",
+                "efforts": ["low", "medium", "high", "xhigh"], "defaultEffort": "medium",
+                "speeds": ["standard", "fast"], "defaultSpeed": "standard",
+                "contextWindow": 1_000_000 })
+        );
+        assert_eq!(models[1]["speeds"], json!(["standard"]));
+        // A row of a model Lithe knows takes what that model takes.
+        assert_eq!(models[4]["name"], "Fable 1M");
+        assert_eq!(models[4]["description"], "Synthetic row");
+        assert_eq!(models[4]["speeds"], json!(["standard", "fast"]));
+        assert_eq!(models[5], json!({ "id": "glm-5", "name": "GLM" }));
+        // No menu replaces the built-in lineup: it shows every listed model.
+        assert_eq!(ids(&answer, "modelMenu"), ids(&answer, "models"));
+        // The model's own name wins over another spelling of it.
+        assert_eq!(
+            answer["effort"],
+            json!({ "id": "high", "source": { "layer": "user", "file": "settings" } })
+        );
+        assert_eq!(
+            answer["speed"],
+            json!({ "id": "fast", "source": { "layer": "user", "file": "settings" } })
+        );
+        assert_eq!(answer["targets"]["modelMenu"], "settings");
+
+        // Another spelling of the model counts when its own name is absent;
+        // with nothing saved the model's default is used.
+        fs::write(
+            scratch.settings(),
+            r#"{"model":"opus[1m]","modelSettings":{"opus":{"effortLevel":"low"}}}"#,
+        )
+        .expect("settings");
+        assert_eq!(scratch.read()["effort"]["id"], "low");
+        fs::write(scratch.settings(), r#"{"model":"sonnet"}"#).expect("settings");
+        let answer = scratch.read();
+        assert_eq!(
+            answer["effort"],
+            json!({ "id": "medium", "source": { "layer": "default" } })
+        );
+        assert_eq!(
+            answer["speed"],
+            json!({ "id": "standard", "source": { "layer": "default" } })
+        );
+
+        // Variables of the env block override the file.
+        fs::write(
+            scratch.settings(),
+            r#"{"model":"opus","fastMode":true,"env":{"CLAUDE_CODE_EFFORT_LEVEL":"max","CLAUDE_CODE_DISABLE_FAST_MODE":"1"}}"#,
+        )
+        .expect("settings");
+        let answer = scratch.read();
+        assert_eq!(
+            answer["effort"],
+            json!({ "id": "max", "source": { "layer": "environment",
+                "variable": "CLAUDE_CODE_EFFORT_LEVEL", "file": "settings" } })
+        );
+        assert_eq!(answer["speed"]["id"], "standard");
+        assert_eq!(answer["speed"]["source"]["layer"], "environment");
+
+        // Another provider: no list, so Core takes any model; no model set: no
+        // effort known.
+        fs::write(
+            scratch.settings(),
+            r#"{"model":"glm-5","env":{"ANTHROPIC_BASE_URL":"https://gateway.example.test/anthropic"},"modelPicker":{"replaceBuiltInOptions":true,"options":[{"model":"glm-5"}]}}"#,
+        )
+        .expect("settings");
+        let answer = scratch.read();
+        assert_eq!(answer["models"], json!([]));
+        assert_eq!(answer["modelMenu"], json!([]));
+        assert!(answer.get("effort").is_none());
+        fs::write(scratch.settings(), "{}").expect("settings");
+        assert!(scratch.read().get("effort").is_none());
+    }
+
+    #[test]
+    fn effort_speed_and_model_edits_keep_the_rest_of_settings() {
+        let scratch = Scratch::new();
+        fs::write(
+            scratch.settings(),
+            "{\n    \"model\": \"opus\",\n    \"permissions\": {\n        \"allow\": [\"Bash(ls:*)\"]\n    }\n}\n",
+        )
+        .expect("settings");
+        assert_eq!(
+            scratch.edit(json!({ "op": "setEffort", "effort": "xhigh" })),
+            Ok(true)
+        );
+        assert_eq!(
+            scratch.edit(json!({ "op": "setEffort", "effort": "xhigh" })),
+            Ok(false)
+        );
+        assert_eq!(
+            scratch.edit(json!({ "op": "setSpeed", "speed": "fast" })),
+            Ok(true)
+        );
+        assert_eq!(
+            scratch.text(),
+            "{\n    \"model\": \"opus\",\n    \"permissions\": {\n        \"allow\": [\n            \"Bash(ls:*)\"\n        ]\n    },\n    \"modelSettings\": {\n        \"claude-opus-5-5\": {\n            \"effortLevel\": \"xhigh\"\n        }\n    },\n    \"fastMode\": true\n}\n"
+        );
+        // Standard speed turns fast mode off; it is already standard after.
+        assert_eq!(
+            scratch.edit(json!({ "op": "setSpeed", "speed": "standard" })),
+            Ok(true)
+        );
+        assert_eq!(
+            scratch.edit(json!({ "op": "setSpeed", "speed": "standard" })),
+            Ok(false)
+        );
+        // A new model with its own effort and speed.
+        assert_eq!(
+            scratch.edit(json!({ "op": "setModel", "model": "sonnet",
+                "effort": "low", "speed": "standard" })),
+            Ok(true)
+        );
+        let settings: Value = serde_json::from_str(&scratch.text()).expect("JSON");
+        assert_eq!(settings["model"], "sonnet");
+        assert_eq!(
+            settings["modelSettings"],
+            json!({ "claude-opus-5-5": { "effortLevel": "xhigh" },
+                "claude-sonnet-5-5": { "effortLevel": "low" } })
+        );
+        assert_eq!(settings["fastMode"], false);
+        assert_eq!(settings["permissions"]["allow"], json!(["Bash(ls:*)"]));
+
+        // Where the effort goes is not known: refused, nothing written.
+        let refused = |text: &str, change: Value| {
+            fs::write(scratch.settings(), text).expect("settings");
+            let result = scratch.call(&change, &scratch.1);
+            assert_eq!(scratch.text(), text);
+            result
+        };
+        let effort = json!({ "op": "setEffort", "effort": "high" });
+        assert_eq!(
+            refused("{}\n", effort.clone()),
+            Err("claude.providers.effortNeedsModel".into())
+        );
+        let gateway = r#"{"model":"opus","env":{"ANTHROPIC_BASE_URL":"https://gateway.example.test/anthropic"}}"#;
+        assert_eq!(
+            refused(gateway, effort.clone()),
+            Err("claude.providers.effortNeedsModel".into())
+        );
+        assert_eq!(
+            refused(
+                "{}\n",
+                json!({ "op": "setModel", "model": "glm-5", "effort": "low" })
+            ),
+            Err("claude.providers.effortNeedsModel".into())
+        );
+        for change in [
+            json!({ "op": "setEffort", "effort": "two words" }),
+            json!({ "op": "setSpeed", "speed": "turbo" }),
+            json!({ "op": "setModelMenu", "models": ["opus", "opus"] }),
+            json!({ "op": "setModelMenu", "models": "opus" }),
+        ] {
+            assert_eq!(
+                refused("{}\n", change.clone()),
+                Err("claude.configuration.invalidParams".into()),
+                "{change}"
+            );
+        }
+        // A full model ID names its own key, on any provider.
+        fs::write(
+            scratch.settings(),
+            r#"{"model":"claude-opus-4-7-20251101","env":{"ANTHROPIC_BASE_URL":"https://gateway.example.test/anthropic"}}"#,
+        )
+        .expect("settings");
+        assert_eq!(scratch.edit(effort), Ok(true));
+        let settings: Value = serde_json::from_str(&scratch.text()).expect("JSON");
+        assert_eq!(
+            settings["modelSettings"],
+            json!({ "claude-opus-4-7": { "effortLevel": "high" } })
+        );
+    }
+
+    #[test]
+    fn the_clis_menu_follows_the_models_lithe_shows() {
+        let scratch = Scratch::new();
+        let original = "{\n  \"model\": \"opus\"\n}\n";
+        fs::write(scratch.settings(), original).expect("settings");
+        // Hiding a model replaces the built-in lineup with the shown ones.
+        assert_eq!(
+            scratch.edit(json!({ "op": "setModelMenu", "models": ["opus", "sonnet"] })),
+            Ok(true)
+        );
+        assert_eq!(
+            scratch.text(),
+            "{\n  \"model\": \"opus\",\n  \"modelPicker\": {\n    \"replaceBuiltInOptions\": true,\n    \"options\": [\n      {\n        \"model\": \"opus\",\n        \"label\": \"Opus\"\n      },\n      {\n        \"model\": \"sonnet\",\n        \"label\": \"Sonnet\"\n      }\n    ]\n  }\n}\n"
+        );
+        assert_eq!(ids(&scratch.read(), "modelMenu"), ["opus", "sonnet"]);
+        // Showing every model again gives the file back as it was.
+        assert_eq!(
+            scratch.edit(json!({ "op": "setModelMenu",
+                "models": ["opus", "sonnet", "haiku", "fable"] })),
+            Ok(true)
+        );
+        assert_eq!(scratch.text(), original);
+
+        // The user's own rows stay: a shown one keeps its place and label.
+        let rows = r#"{"modelPicker":{"options":[{"model":"glm-5","label":"GLM"},{"model":"sonnet","label":"My Sonnet"},"not a row"]}}"#;
+        fs::write(scratch.settings(), rows).expect("settings");
+        assert_eq!(
+            scratch.edit(json!({ "op": "setModelMenu", "models": ["sonnet", "glm-5"] })),
+            Ok(true)
+        );
+        let settings: Value = serde_json::from_str(&scratch.text()).expect("JSON");
+        assert_eq!(
+            settings["modelPicker"],
+            json!({ "options": [{ "model": "sonnet", "label": "My Sonnet" },
+                { "model": "glm-5", "label": "GLM" }, "not a row"],
+                "replaceBuiltInOptions": true })
+        );
+        // Hiding a model of a row the user wrote is refused.
+        for hidden in [json!(["opus", "sonnet"]), json!(["glm-5"])] {
+            let before = scratch.text();
+            assert_eq!(
+                scratch.call(
+                    &json!({ "op": "setModelMenu", "models": hidden }),
+                    &scratch.1
+                ),
+                Err("claude.providers.menuRowKept".into())
+            );
+            assert_eq!(scratch.text(), before);
+        }
+        // A menu Claude Code cannot read is not rewritten.
+        fs::write(scratch.settings(), r#"{"modelPicker":"opus"}"#).expect("settings");
+        assert_eq!(
+            scratch.call(
+                &json!({ "op": "setModelMenu", "models": ["opus"] }),
+                &scratch.1
+            ),
+            Err("claude.configuration.invalidFile".into())
+        );
+    }
+
+    /// 合成的 `.claude.json`：订阅带来的额外模型，照 Claude Code 2.1.335 存的样子，
+    /// 混着 CLI 不放进菜单的行。
+    const EXTRAS_JSON: &str = r#"{"firstStartVersion":"2.1.300","additionalModelOptionsAnsweredAt":1764800000000,"additionalModelOptionsCache":[
+        {"value":"claude-test-model-9","label":"Test Nine","description":"Synthetic extra"},
+        {"value":"claude-opus-5-5[1m]","label":"Opus 1M","description":"Same model as opus"},
+        {"value":"sonnet","label":"Sonnet again","description":"The alias itself"},
+        {"value":"claude-fable-5-2-20260101","label":"Fable dated","description":"A dated spelling"},
+        {"value":"claude-haiku-4-5","label":"Haiku 4.5","description":"Turned off","disabled":true},
+        {"value":null,"label":"Default","description":"No model"},
+        {"value":"claude-test-model-9","label":"Twice","description":"Repeated"},
+        {"value":"claude-sonnet-4-6","label":"No description"},
+        {"value":"claude-test-model-10","label":" ","description":""}
+    ]}"#;
+
+    #[test]
+    fn the_subscriptions_extra_models_follow_the_aliases() {
+        let scratch = Scratch::new();
+        fs::write(scratch.state(), EXTRAS_JSON).expect("state");
+        fs::write(
+            scratch.settings(),
+            r#"{"model":"opus","modelPicker":{"options":[{"model":"claude-test-model-9","label":"Nine row"},{"model":"glm-5","label":"GLM"}]}}"#,
+        )
+        .expect("settings");
+        let answer = scratch.read();
+        // Claude Code 2.1.335 的菜单：内置阵容，额外模型里和它不是同一个模型、
+        // 没停用的行，再是用户的行；同一个模型只列一次。
+        assert_eq!(
+            ids(&answer, "models"),
+            [
+                "opus",
+                "sonnet",
+                "haiku",
+                "fable",
+                "claude-test-model-9",
+                "claude-test-model-10",
+                "glm-5"
+            ]
+        );
+        let models = answer["models"].as_array().expect("models");
+        assert_eq!(
+            models[4],
+            json!({ "id": "claude-test-model-9", "name": "Test Nine",
+                "description": "Synthetic extra", "provider": "firstParty" })
+        );
+        assert_eq!(
+            models[5],
+            json!({ "id": "claude-test-model-10", "provider": "firstParty" })
+        );
+        assert_eq!(ids(&answer, "modelMenu"), ids(&answer, "models"));
+        // 只读：`.claude.json` 一个字节都不变。
+        assert_eq!(
+            fs::read_to_string(scratch.state()).expect("state"),
+            EXTRAS_JSON
+        );
+
+        // 菜单替换了内置阵容时，额外模型不在 CLI 菜单里。
+        fs::write(
+            scratch.settings(),
+            r#"{"modelPicker":{"replaceBuiltInOptions":true,"options":[{"model":"opus"}]}}"#,
+        )
+        .expect("settings");
+        assert_eq!(ids(&scratch.read(), "modelMenu"), ["opus"]);
+
+        // 别的供应商不列模型；`.claude.json` 读不了时没有额外模型，读取照常。
+        fs::write(
+            scratch.settings(),
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://gateway.example.test/anthropic"}}"#,
+        )
+        .expect("settings");
+        assert_eq!(scratch.read()["models"], json!([]));
+        fs::write(scratch.settings(), "{}").expect("settings");
+        fs::write(scratch.state(), "{ not json").expect("state");
+        assert_eq!(
+            ids(&scratch.read(), "models"),
+            ["opus", "sonnet", "haiku", "fable"]
+        );
+    }
+
+    #[test]
+    fn hiding_an_extra_model_follows_in_the_clis_menu() {
+        let scratch = Scratch::new();
+        fs::write(scratch.state(), EXTRAS_JSON).expect("state");
+        let original = "{\n  \"model\": \"opus\"\n}\n";
+        fs::write(scratch.settings(), original).expect("settings");
+        let aliases = json!(["opus", "sonnet", "haiku", "fable"]);
+        let every = json!([
+            "opus",
+            "sonnet",
+            "haiku",
+            "fable",
+            "claude-test-model-9",
+            "claude-test-model-10"
+        ]);
+        // 藏起一个额外模型：替换内置阵容，四个别名各留一行。
+        let hide = json!({ "op": "setModelMenu", "models": aliases });
+        assert_eq!(scratch.edit(hide.clone()), Ok(true));
+        let settings: Value = serde_json::from_str(&scratch.text()).expect("JSON");
+        assert_eq!(settings["modelPicker"]["replaceBuiltInOptions"], true);
+        assert_eq!(
+            settings["modelPicker"]["options"].as_array().map(Vec::len),
+            Some(4)
+        );
+        // 全部显示时文件回到原样。
+        let show = json!({ "op": "setModelMenu", "models": every });
+        assert_eq!(scratch.edit(show.clone()), Ok(true));
+        assert_eq!(scratch.text(), original);
+
+        // 显示的额外模型有一行，带着它在菜单里的名字；再藏起它时这行可以删。
+        assert_eq!(
+            scratch.edit(json!({ "op": "setModelMenu",
+                "models": ["opus", "claude-test-model-9"] })),
+            Ok(true)
+        );
+        let settings: Value = serde_json::from_str(&scratch.text()).expect("JSON");
+        assert_eq!(
+            settings["modelPicker"]["options"],
+            json!([{ "model": "opus", "label": "Opus" },
+                { "model": "claude-test-model-9", "label": "Test Nine" }])
+        );
+        assert_eq!(
+            scratch.edit(json!({ "op": "setModelMenu", "models": ["opus"] })),
+            Ok(true)
+        );
+
+        // 后端重启后还没读过：不知道有没有藏着的额外模型，就不撤掉替换，
+        // CLI 的菜单照样只显示要显示的。
+        let fresh = Providers::default();
+        let change = |models: Value| {
+            fresh
+                .edit(
+                    &json!({ "agentID": "claude",
+                        "file": { "id": SETTINGS, "staging": scratch.settings(), "exists": true },
+                        "change": { "op": "setModelMenu", "models": models } }),
+                    &scratch.1,
+                )
+                .map(|answer| answer["changed"] == true)
+                .map_err(|error| code(&error))
+        };
+        assert_eq!(change(aliases.clone()), Ok(true));
+        assert_eq!(scratch.read()["modelMenu"], aliases);
+        assert_eq!(change(every.clone()), Ok(true));
+        let settings: Value = serde_json::from_str(&scratch.text()).expect("JSON");
+        assert_eq!(settings["modelPicker"]["replaceBuiltInOptions"], true);
+        assert_eq!(scratch.read()["modelMenu"], every);
+        // 读过之后再全部显示，文件回到原样。
+        assert_eq!(scratch.edit(show), Ok(true));
+        assert_eq!(scratch.text(), original);
+
+        // 用户自己给额外模型写的行不删。
+        fs::write(
+            scratch.settings(),
+            r#"{"modelPicker":{"options":[{"model":"claude-test-model-9","label":"Mine"}]}}"#,
+        )
+        .expect("settings");
+        let before = scratch.text();
+        assert_eq!(
+            scratch.call(&hide, &scratch.1),
+            Err("claude.providers.menuRowKept".into())
+        );
+        assert_eq!(scratch.text(), before);
+    }
+
+    #[test]
+    fn the_top_level_effort_counts_where_claude_code_reads_it() {
+        let scratch = Scratch::new();
+        let effort = |settings: &str| {
+            fs::write(scratch.settings(), settings).expect("settings");
+            scratch.read().get("effort").cloned()
+        };
+        let user =
+            |id: &str| Some(json!({ "id": id, "source": { "layer": "user", "file": "settings" } }));
+        fs::write(scratch.state(), r#"{"firstStartVersion":"2.1.300"}"#).expect("state");
+        // 旧模型没有自己的推理强度时用顶层的；自己的优先。
+        assert_eq!(
+            effort(r#"{"model":"claude-sonnet-4-6","effortLevel":"low"}"#),
+            user("low")
+        );
+        assert_eq!(
+            effort(
+                r#"{"model":"claude-sonnet-4-6-20260101","effortLevel":"low","modelSettings":{"claude-sonnet-4-6":{"effortLevel":"high"}}}"#
+            ),
+            user("high")
+        );
+        // 现在的四个模型不看顶层的。
+        assert_eq!(
+            effort(r#"{"model":"opus","effortLevel":"low"}"#),
+            Some(json!({ "id": "medium", "source": { "layer": "default" } }))
+        );
+        // CLI 不认的顶层值等于没写；`env` 块的变量盖过一切。
+        assert_eq!(
+            effort(r#"{"model":"claude-sonnet-4-6","effortLevel":"max"}"#),
+            None
+        );
+        assert_eq!(
+            effort(r#"{"model":"claude-sonnet-4-6","effortLevel":"low","env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"}}"#).map(|effort| effort["source"]["layer"].clone()),
+            Some(json!("environment"))
+        );
+        // 不是 Claude 模型名的模型：先看它自己的，再用顶层的；别的供应商上的
+        // 别名指向哪个模型不确定，不回答。
+        let gateway = r#""env":{"ANTHROPIC_BASE_URL":"https://gateway.example.test/anthropic"}"#;
+        assert_eq!(
+            effort(&format!(
+                r#"{{"model":"glm-5","effortLevel":"high",{gateway}}}"#
+            )),
+            user("high")
+        );
+        assert_eq!(
+            effort(&format!(
+                r#"{{"model":"glm-5","effortLevel":"high","modelSettings":{{"glm-5":{{"effortLevel":"low"}}}},{gateway}}}"#
+            )),
+            user("low")
+        );
+        assert_eq!(
+            effort(&format!(
+                r#"{{"model":"opus","effortLevel":"high",{gateway}}}"#
+            )),
+            None
+        );
+
+        // 较早的安装固定了几个模型的推理强度，除非解除了固定。
+        let pinned = r#"{"model":"claude-opus-4-7","effortLevel":"low"}"#;
+        assert_eq!(effort(pinned), user("low"));
+        fs::write(scratch.state(), "{}").expect("state");
+        assert_eq!(effort(pinned), None);
+        fs::write(scratch.state(), r#"{"unpinOpus47LaunchEffort":true}"#).expect("state");
+        assert_eq!(effort(pinned), user("low"));
+        assert_eq!(
+            effort(r#"{"model":"claude-opus-4-6","effortLevel":"low"}"#),
+            user("low")
+        );
+
+        // 改推理强度和 CLI 的 `/effort` 一样只写模型自己的那一项：顶层的值
+        // 对这个模型不再生效，对别的旧模型照旧。
+        let text = "{\n  \"model\": \"claude-sonnet-4-6\",\n  \"effortLevel\": \"low\"\n}\n";
+        fs::write(scratch.settings(), text).expect("settings");
+        assert_eq!(
+            scratch.edit(json!({ "op": "setEffort", "effort": "high" })),
+            Ok(true)
+        );
+        let settings: Value = serde_json::from_str(&scratch.text()).expect("JSON");
+        assert_eq!(settings["effortLevel"], "low");
+        assert_eq!(
+            settings["modelSettings"],
+            json!({ "claude-sonnet-4-6": { "effortLevel": "high" } })
+        );
+        assert_eq!(scratch.read()["effort"], user("high").expect("effort"));
+        assert_eq!(
+            scratch.edit(json!({ "op": "setModel", "model": "claude-opus-4-6" })),
+            Ok(true)
+        );
+        assert_eq!(scratch.read()["effort"], user("low").expect("effort"));
+    }
+
+    /// 用这台电脑的 Claude Code 配置读一遍模型与供应商：回答过一遍照抄 Core
+    /// 的检查，`.claude.json` 一个字节都不变。只输出计数和来源的层级。
+    ///
+    /// `cargo test real_providers -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reads the Claude Code configuration of this computer"]
+    fn real_providers_list_the_subscriptions_extra_models() {
+        let config = crate::configuration::Places::of_this_user()
+            .config
+            .expect("a Claude Code directory");
+        let state = match std::env::var_os("CLAUDE_CONFIG_DIR") {
+            Some(_) => config.join(".claude.json"),
+            None => config.parent().expect("home").join(".claude.json"),
+        };
+        let settings = config.join("settings.json");
+        let before = fs::read(&state).ok();
+        let answer = Providers::default()
+            .read(&json!({ "agentID": "claude", "files": [
+                { "id": STATE, "path": state, "exists": state.exists() },
+                { "id": SETTINGS, "path": settings, "exists": settings.exists() },
+            ] }))
+            .unwrap_or_else(|error| panic!("{}", code(&error)));
+        check_snapshot(&answer);
+        assert_eq!(fs::read(&state).ok(), before, ".claude.json changed");
+        let cached = before
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+            .and_then(|root| root["additionalModelOptionsCache"].as_array().map(Vec::len))
+            .unwrap_or_default();
+        let listed = answer["models"].as_array().map_or(0, Vec::len);
+        let extras = answer["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|model| model["provider"] == "firstParty" && model["efforts"].is_null())
+            .count();
+        println!(
+            "cached extra rows {cached}, listed models {listed}, of them extra {extras}, \
+             menu {}, effort source {}",
+            answer["modelMenu"].as_array().map_or(0, Vec::len),
+            answer["effort"]["source"]["layer"]
+        );
     }
 }

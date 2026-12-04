@@ -17,7 +17,8 @@ use serde_json::{json, Value};
 
 use crate::{launch::AGENT, records};
 
-/// Core's call of the scan function, as `agent-runtime` makes it.
+/// Core's call of the scan function, as `agent-runtime` makes it: it asks for
+/// threads.
 struct Parser;
 
 /// Core's `chunk_lines`: each line's file offset, its length with the line
@@ -50,6 +51,7 @@ impl SessionParser for Parser {
             "sourceID": records::SOURCE,
             "path": chunk.path.to_string_lossy(),
             "lines": chunk_lines(chunk.offset, chunk.bytes),
+            "threads": true,
         });
         if let Some(state) = chunk.state {
             params["state"] = state.clone();
@@ -123,6 +125,16 @@ fn cores_cache_accepts_every_record() {
                         "cache_creation": { "ephemeral_5m_input_tokens": 0,
                             "ephemeral_1h_input_tokens": 5 } } } }),
             json!({ "type": "ai-title", "sessionId": S, "aiTitle": "Build fix" }),
+            json!({ "type": "assistant", "sessionId": S, "timestamp": "2026-11-28T00:00:02.500Z",
+                "message": { "id": "msg_3", "model": "claude-opus-5-5",
+                    "content": [{ "type": "tool_use", "id": "toolu_1", "name": "Agent",
+                        "input": { "description": "Check", "prompt": "Check the build",
+                            "subagent_type": "code-reviewer" } }],
+                    "usage": { "input_tokens": 1, "output_tokens": 1 } } }),
+            json!({ "type": "user", "sessionId": S, "timestamp": "2026-11-28T00:00:04.000Z",
+                "toolUseResult": { "agentId": "a1", "status": "completed" },
+                "message": { "role": "user", "content": [{ "type": "tool_result",
+                    "tool_use_id": "toolu_1", "content": "Looks fine." }] } }),
         ],
     );
     write_lines(
@@ -132,6 +144,9 @@ fn cores_cache_accepts_every_record() {
             .join("subagents")
             .join("agent-a1.jsonl"),
         &[
+            json!({ "type": "user", "sessionId": S, "agentId": "a1", "isSidechain": true,
+                "timestamp": "2026-11-28T00:00:02.600Z",
+                "message": { "role": "user", "content": "Check the build" } }),
             json!({ "type": "assistant", "sessionId": S, "agentId": "a1", "isSidechain": true,
                 "timestamp": "2026-11-28T00:00:03.000Z",
                 "message": { "id": "msg_2", "model": "claude-haiku-5-5", "content": [],
@@ -162,9 +177,36 @@ fn cores_cache_accepts_every_record() {
             Ok(())
         })
         .expect("calls");
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0].tokens.cache_write_1h, Some(5));
-    assert_eq!(calls[1].thread_id.as_deref(), Some("a1"));
+    assert_eq!(calls.len(), 3);
+    let first = calls
+        .iter()
+        .find(|call| call.key == "msg_1")
+        .expect("msg_1");
+    assert_eq!(first.tokens.cache_write_1h, Some(5));
+    assert!(calls
+        .iter()
+        .any(|call| call.thread_id.as_deref() == Some("a1")));
+
+    // The session's file names the subagent's kind, its own file its times
+    // and what it was asked to do, which reads back as its title.
+    let threads = store.threads(AGENT, S).expect("threads");
+    assert_eq!(threads.len(), 1);
+    let thread = &threads[0];
+    assert_eq!(thread.thread_id, "a1");
+    assert_eq!(thread.parent_thread_id, None);
+    assert_eq!(thread.kind.as_deref(), Some("code-reviewer"));
+    assert_eq!(thread.started_at_ms, Some(1_795_824_002_600));
+    assert_eq!(thread.updated_at_ms, Some(1_795_824_003_000));
+    let (path, range) = thread.title.clone().expect("title");
+    let bytes = fs::read(&path).expect("subagent file");
+    let lines = String::from_utf8_lossy(&bytes[range.start as usize..range.end as usize])
+        .lines()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let titles = records::read(&json!({ "agentID": AGENT, "sourceID": records::SOURCE,
+        "mode": "titles", "items": [{ "path": path, "lines": lines }] }))
+    .expect("read");
+    assert_eq!(titles["items"][0]["title"], "Check the build");
 
     // Unchanged files are not read again.
     assert_eq!(sync(&mut store, &projects).files_unchanged, 2);
@@ -244,9 +286,33 @@ fn real_sessions_pass_cores_checks() {
             Ok(())
         })
         .expect("calls");
+    // How many subagents the files describe, and with which fields.
+    let (mut described, mut parent, mut kind, mut titled, mut offset) = (0, 0, 0, 0, 0);
+    loop {
+        let page = store
+            .sessions(&SessionFilter {
+                offset,
+                limit: MAX_SESSIONS_PAGE,
+                ..SessionFilter::default()
+            })
+            .expect("sessions");
+        for session in &page {
+            for thread in store.threads(AGENT, &session.session_id).expect("threads") {
+                described += 1;
+                parent += u32::from(thread.parent_thread_id.is_some());
+                kind += u32::from(thread.kind.is_some());
+                titled += u32::from(thread.title.is_some());
+            }
+        }
+        if page.len() < MAX_SESSIONS_PAGE {
+            break;
+        }
+        offset += page.len() as u64;
+    }
     println!(
         "sessions {sessions}: cwd {cwd} (the project's {home}) title {title} version {version}; \
-         calls {calls}: model {model} output tokens {output} sub-agent {threads}"
+         calls {calls}: model {model} output tokens {output} sub-agent {threads}; \
+         threads {described}: parent {parent} kind {kind} title {titled}"
     );
     assert!(sessions > 0 && calls > 0);
 }

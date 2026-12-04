@@ -51,7 +51,8 @@
         ]
       },
       "terminal": {
-        "arguments": []
+        "arguments": [],
+        "resumeArguments": ["resume", "${sessionID}"]
       },
       "update": {
         "arguments": [
@@ -124,6 +125,8 @@
             "updateProvider",
             "removeProvider",
             "setModel",
+            "setEffort",
+            "setSpeed",
             "setProvider"
           ]
         }

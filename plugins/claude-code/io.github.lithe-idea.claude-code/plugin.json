@@ -51,7 +51,8 @@
         ]
       },
       "terminal": {
-        "arguments": []
+        "arguments": [],
+        "resumeArguments": ["--resume", "${sessionID}"]
       },
       "update": {
         "arguments": [
@@ -112,7 +113,10 @@
             "updateProvider",
             "removeProvider",
             "setProvider",
-            "setModel"
+            "setModel",
+            "setEffort",
+            "setSpeed",
+            "setModelMenu"
           ],
           "listKeptBy": "lithe"
         }

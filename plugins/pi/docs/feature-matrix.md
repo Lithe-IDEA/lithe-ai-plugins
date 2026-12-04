@@ -18,7 +18,13 @@
 | 恢复会话 | 支持 | `--session <id>` |
 | 模型选择 | 支持 | `get_available_models` / `set_model` |
 | 模型与供应商 | 支持 | `models.json` 的供应商、`settings.json` 的默认模型与供应商；密钥只写入 |
+| 模型列表（设置） | 部分 | 默认供应商是 `models.json` 的自定义供应商时列出它的模型、可用等级和上下文长度；内置供应商不列 |
 | 思考等级 | 支持 | `get_available_thinking_levels` / `set_thinking_level` |
+| 默认思考等级（设置） | 支持 | `modelThinkingLevels` 的模型条目，否则 `defaultThinkingLevel`；其他内容原样保留 |
+| 带注释的 `models.json` | 支持 | 照 Pi 读取 `//` 注释和尾逗号；修改只改动涉及的值，注释原样保留，保不住时拒绝（`pi.providers.commentsNotKept`） |
+| 配置文件的 BOM、缩进与换行 | 支持 | 读取跳过 BOM；写回保留 BOM、空格缩进宽度、`\n`/`\r\n` 和键的顺序；`settings.json`、`mcp.json` 与 Pi 一样只认严格 JSON |
+| 速度 | 不适用 | Pi 没有速度设置 |
+| 模型菜单 | 不支持 | 不写 `enabledModels`，它是对所有供应商生效的模式 |
 | 用量 | 支持 | assistant 消息的 usage 汇总 |
 | 费用 | 支持 | Pi 的 `cost.total` 非零时报告 `costUsd` |
 | 会话列表 / 标题 | 支持 | 会话头 + `session_info` + 首条用户消息 |
@@ -37,6 +43,7 @@
 | 项目信任 | 不由 Lithe 批准 | 项目 `.pi` 配置由用户信任 |
 | 自定义 sessionDir | 不跟随 | 只读环境变量和默认目录 |
 | 分支会话 | 按文件顺序 | 旧分支消息也进历史 |
-| 终端模式 | 支持 | 清单里的 `terminal` |
+| 子代理线程 | 不支持 | Pi 没有子代理；分支不是线程，扩展另起的进程不记录父会话 |
+| 终端模式 | 支持 | 清单里的 `terminal`；恢复会话运行 `pi --session <id>` |
 | 更新命令 | 支持 | `pi update` |
 | npm 安装器 | 支持（macOS/Linux） | Windows 请用官方安装脚本 |

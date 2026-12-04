@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 /// Longest list of models one setting offers (the contract's limit).
 const MAX_MODELS: usize = 128;
 /// Thinking levels, from least to most, as Pi names them.
-const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub(crate) const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// One model the picker offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
