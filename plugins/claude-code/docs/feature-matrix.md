@@ -28,7 +28,7 @@
 | `claude-terminal` | 在 Lithe 终端里运行 `claude`、`claude update`，用 `claude --resume <会话 ID>` 继续已记录的会话 | implemented / pending | implemented / pending | 2026-12-04 带 `terminal.resumeArguments` 的清单通过 Core `53649830` 的校验（未发布工作区）；2026-11-28 清单通过 Core 校验（插件 0.1.0）；还没有在 Lithe 里运行过 |
 | `claude-latest-version` | AI 管理窗口的 Agent 页问 Claude Code CLI 的最新版本（按 Claude Code 自己的更新来源，走用户的代理和 `NODE_EXTRA_CA_CERTS`），给出发布说明；清单带安装说明页 `install.url` | implemented / pending | implemented / pending | 2026-12-04 macOS 本地后端测试通过（未发布工作区，固定 Core `78e2c8d2`，含 #268）；桌面端还没发布，没有在 Lithe 里运行过 |
 | `claude-session-records` | 会话文件交给 Lithe 统计用量、列出历史、全文搜索，Lithe 要线程时报出子代理线程 | implemented / pending | implemented / pending | 2026-12-04 macOS 用本机 824 个真实会话文件经 Core `53649830` 的会话缓存读取，0 个失败，记下 347 个子代理线程（未发布工作区）；2026-11-28 macOS 用本机 756 个真实会话文件经 Core 会话缓存读取，0 个失败（插件 0.1.0）；当时 Agent Hub（已退役）的宿主端到端测试装上插件 0.2.0 的包，用量页的数字和会话一致；原生窗口和 Windows 未验收 |
-| `claude-agent-library` | Lithe 的 Agent 资源库读到 Claude Code 的 MCP 服务器、Hooks 和 Claude Code 插件带来的技能，用户要求时把资源库的 MCP 服务器和 Hook 写进 Claude Code 的配置 | implemented / pending | implemented / pending | 2026-12-04 清单的 `configuration.hooks` 通过 Core `485e3fba`（含 #272 和 #279）的清单校验，声明的事件都在 `hookEvents` 里（未发布工作区）；2026-11-29 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值、原样改写逐字节不变（插件 0.6.0）；宿主的资源库界面还没合入，没有在 Lithe 里运行过 |
+| `claude-agent-library` | Lithe 的 Agent 资源库读到 Claude Code 的 MCP 服务器、Hooks 和 Claude Code 插件带来的技能，用户要求时把资源库的 MCP 服务器和 Hook 写进 Claude Code 的配置 | implemented / pending | implemented / pending | 2026-12-04 清单的 `configuration.mcpServers`（stdio、http、sse；`environment`、`headers`）通过 Core `485e3fba` 的清单校验，服务器的变量和请求头连值读写，本机真实配置核对值只作为 `value` 出现（未发布工作区）；2026-12-04 清单的 `configuration.hooks` 通过 Core `485e3fba`（含 #272 和 #279）的清单校验，声明的事件都在 `hookEvents` 里（未发布工作区）；2026-11-29 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值、原样改写逐字节不变（插件 0.6.0）；宿主的资源库界面还没合入，没有在 Lithe 里运行过 |
 | `claude-providers` | Lithe 的 AI 管理窗口读到 Claude Code 的模型、推理强度、速度、`/model` 菜单、当前供应商、内置供应商和 `ANTHROPIC_BASE_URL` 自定义接口、登录账号，用 Anthropic 自己的接口时列出别名、订阅带来的额外模型和用户的菜单行，用户要求时换模型、推理强度、速度和菜单里的模型；Lithe 记保存的供应商列表，切换时写 `env` 的地址、密钥和模型，密钥存进本插件的系统凭据、只写不读回 | implemented / pending | implemented / pending | 2026-12-04 macOS 本地后端测试通过（未发布工作区，固定 Core `53649830`）；本机 `.claude.json` 只读核对：缓存 1 行额外模型，和内置阵容同一个模型，不另列；列出模型和换推理强度、速度、菜单的桌面端还没发布，没有在 Lithe 里运行过 |
 
 ## claude-native-session
@@ -213,13 +213,14 @@ Core 传 `toolCalls: true` 时（历史分页），`tool_use` 和 `tool_result` 
 和 `settings.json` 在 `~/.claude` 下，`.claude.json` 在用户目录下。指令和技能由 Core 读写；两个配置文件由后端按 Claude Code 2.1.332 的格式解析和修改：
 
 - `claude.configuration.read`：`.claude.json` 顶层 `mcpServers` 里的 stdio、HTTP 和 SSE 服务器（WebSocket、IDE 和 SDK 的服务器不列），
-  环境变量和请求头只给名字；`settings.json` 的 `hooks` 里的命令 Hook，按 Claude Code 的 34 个事件（`hookEvents`）；
+  环境变量和请求头连同值（Core 存不下的值只给名字）；`settings.json` 的 `hooks` 里的命令 Hook，按 Claude Code 的 34 个事件（`hookEvents`）；
   `enabledPlugins` 打开、在 `plugins/installed_plugins.json` 里装在用户范围的 Claude Code 插件带来的服务器、Hook 和技能，
   标为 `origin: agent`，`provider` 是插件的显示名；`targets` 说明 MCP 服务器写进 `state`、Hook 写进 `settings`，
   `disableAllHooks: true` 或 `settings.json` 解析不了时 Hook 只显示（后者连同插件都不列）；
 - `claude.configuration.edit`：在 Core 的暂存副本上加入或删除一个 MCP 服务器或 Hook，同名服务器就地改写成 `claude mcp add` 写的样子，
-  新的 Hook 作为新的一组加在这个事件已有的组后面；其余内容、键的顺序、缩进、文件末尾有没有换行和每个数字的写法都不变；
-- 账号、邮箱、`projects` 的项目历史、环境变量和请求头的值都不输出；不打开 `.credentials.json`，不读钥匙串。
+  环境变量和请求头连同值换成资源库给的；新的 Hook 作为新的一组加在这个事件已有的组后面；其余内容、键的顺序、缩进、文件末尾有没有换行和每个数字的写法都不变；
+- 账号、邮箱、`projects` 的项目历史都不输出；MCP 服务器的环境变量和请求头的值只在回答的 `value` 里交给 Core，不进日志和错误；不打开 `.credentials.json`，不读钥匙串。
+- 清单的 `configuration.mcpServers` 声明 Claude Code 连 stdio、http、sse，保存 `environment` 和 `headers`（[Lithe-core-rust#264](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/264)）：Core 把带变量的服务器连值交给 `claude.configuration.edit`，用读回的值核对是否已写入，并能把服务器连值导入资源库；Claude Code 没有服务器开关，资源库关掉服务器时 Core 从 Claude Code 里取出它。
 - 清单的 `configuration.hooks` 声明资源库通用 Hook 事件在 Claude Code 里的叫法：`turn-end` 是 `Stop`，`after-tool`、`before-tool` 是 `PostToolUse`、`PreToolUse`（`shell` 匹配 `Bash`，`edit` 匹配 `Edit|Write`），`prompt-submit` 是 `UserPromptSubmit`，`session-start` 是 `SessionStart`（五种开始方式同名）。Core 按声明把通用事件翻译成 Claude Code 的写法再交给 `claude.configuration.edit`，读回时把符合声明的 Hook 标成通用事件；后端代码不变。依据是 Claude Code 的 Hook 文档（`code.claude.com/docs/en/hooks`：`SessionStart` 的匹配值是 `startup`、`resume`、`clear`、`compact`、`fork`，改文件的例子用 `Edit|Write`）。
 
 **证据**：
@@ -227,11 +228,13 @@ Core 传 `toolCalls: true` 时（历史分页），`tool_use` 和 `tool_result` 
 - `plugin.json` 的 `agents[].configuration`，权限 `agents.configuration`；`the_manifest_passes_cores_validation` 交给 Core 的清单校验，
   并核对文件 ID 和函数名与代码一致；`configuration.hooks` 声明的每个事件都在后端的 `EVENTS`（`hookEvents`）里，Core 不认识的通用事件过不了校验。
 - `backend/src/configuration.rs`：`read_reports_what_claude_code_runs_and_no_value`（示例 `.claude.json` 里放了账号、邮箱、项目历史、
-  环境变量和请求头的值，回答里只有名字；停用的插件和只为项目装的插件不列，插件带来的条目标出来源；WebSocket 服务器和非命令的 Hook 不列）、
+  环境变量和请求头的值，变量和请求头的值只作为 `value` 出现、其余不出现；停用的插件和只为项目装的插件不列，插件带来的条目标出来源；WebSocket 服务器和非命令的 Hook 不列）、
+  `a_server_put_writes_its_variables_and_headers_with_their_values`、`a_server_put_with_variables_core_would_not_send_is_refused_without_its_values`、
+  `a_value_claude_code_keeps_but_core_does_not_is_reported_by_name`、
   `hooks_are_edited_only_where_claude_code_runs_them`、`a_server_edit_keeps_the_rest_of_the_state_file`（17 位有效数字的数原样写回）、
   `puts_create_the_files_as_the_cli_writes_them`、`hook_edits_keep_the_rest_of_the_settings_and_their_indent`、
   `requests_core_would_not_send_are_refused`、`front_matter_reads_plain_quoted_and_block_scalars`；
-  `real_configuration_leaks_no_value`（默认忽略）读本机真实配置，核对账号、密钥、环境变量和请求头的值不出现在回答里、
+  `real_configuration_leaks_no_value`（默认忽略）读本机真实配置，核对账号、密钥不出现在回答里，环境变量和请求头的值只作为 `value` 出现、
   值没被当成变量名、项目目录只出现在命令、参数和地址里，再把两个文件原样改写一遍，和原文件逐字节比较；只输出计数，有差异时只说明位置和字符类别。
 - 2026-11-29 在 macOS 上对本机配置运行 `real_configuration_leaks_no_value`：3 个 MCP 服务器、23 个 Hook、0 个技能（本机没有装 Claude Code 插件），
   0 个文件读不了，0 个条目跳过，没有值出现在回答里，`.claude.json` 和 `settings.json` 的原样改写和原文件逐字节相同。
@@ -244,7 +247,7 @@ Core 传 `toolCalls: true` 时（历史分页），`tool_use` 和 `tool_result` 
 - 本机没有装过 Claude Code 插件，`installed_plugins.json` 的格式还没有用真实数据核对过。
 - 只读写用户范围的配置：项目的 `.mcp.json`、`.claude/settings.json`、`settings.local.json` 和 `.claude.json` 里按项目记的服务器不读，
   管理员下发的设置也不读。
-- 改写同名的 MCP 服务器时，原来的环境变量和请求头随之去掉（资源库只有它们的名字，没有值）。
+- Claude Code 的服务器值里写 `${VAR}` 时，资源库存的是这段文字本身，不是展开后的值。
 - `disableAllHooks: true` 或 `settings.json` 解析不了时，Hook 只显示，不能修改。
 - 指令写进 Claude Code 目录下的 `CLAUDE.md`；项目里的 `CLAUDE.md` 和 `CLAUDE.local.md` 不受资源库管理。
 - 用户自己写成 `Edit`、`Edit|MultiEdit|Write` 等别的组合的 Hook 读回时不算“修改文件”，按 Claude Code 的原样显示；只有 `Edit|Write` 算。“修改文件”不含 `NotebookEdit`。
@@ -256,7 +259,7 @@ Core 传 `toolCalls: true` 时（历史分页），`tool_use` 和 `tool_result` 
 
 1. 用含资源库界面的桌面端安装插件包，允许 `agents.configuration`。用 `claude mcp add --scope user` 加几个 MCP 服务器（其中一个带 `--env`、
    一个 HTTP），`settings.json` 里有几个 Hook，装一个带技能或 MCP 服务器的 Claude Code 插件。
-2. 资源库里 Claude Code 的 MCP 服务器和 `claude mcp list` 看到的用户范围服务器一致；带 `env` 的服务器只显示变量名。Hook 与 `/hooks` 一致；
+2. 资源库里 Claude Code 的 MCP 服务器和 `claude mcp list` 看到的用户范围服务器一致；带 `env` 的服务器显示变量名，值已保存但不回显。Hook 与 `/hooks` 一致；
    Claude Code 插件带来的条目标出插件名，不能修改。
 3. 从资源库给 Claude Code 打开一个 MCP 服务器和一个 Hook：`.claude.json` 和 `settings.json` 里出现它们，其余内容不变，`claude mcp list` 和
    `/hooks` 能看到，新会话里 Hook 会运行。再关掉它们：文件回到原样（空的组和事件被去掉）。

@@ -71,8 +71,12 @@
   `settings.json` 的 `env.ANTHROPIC_AUTH_TOKEN`；回答里只有 `keySet`（`env` 块里有没有非空的 `ANTHROPIC_AUTH_TOKEN`
   或 `ANTHROPIC_API_KEY`），密钥不进回答、错误和日志。卸载插件时宿主删掉这些凭据，停用和更新时保留。
   `~/.claude.json` 里还有登录的账号、邮箱和每个项目的历史，插件只取顶层的 `mcpServers`，模型与供应商另取 `oauthAccount.emailAddress` 作为账号标签（只在用 Anthropic 账号登录、`settings.json` 的 `env` 块没配密钥变量和 `apiKeyHelper` 时给出）、`additionalModelOptionsCache` 里额外模型的 ID、名字和说明，以及判断顶层推理强度管不管某个模型用的 `firstStartVersion` 有没有和 `unpinOpus47LaunchEffort` 这类开关；模型与供应商只读这个文件，从不写它；资源库修改它时其余内容原样写回，不看也不输出。
-- **资源库只拿到名字，不拿到值。** MCP 服务器给出名称、传输方式、命令、参数和地址；`env` 只给环境变量名，`headers` 只给请求头名，
-  值都不输出。Hook 给出事件、匹配条件、命令和超时。技能给出名称和 `SKILL.md` 开头 frontmatter 里的 `description`，不含其余内容。
+- **MCP 服务器的变量值只交给 Core。** MCP 服务器给出名称、传输方式、命令、参数和地址，以及 stdio 服务器 `env` 里的环境变量、
+  网络服务器 `headers` 里的请求头，连同它们的值：清单的 `configuration.mcpServers` 声明 Claude Code 连 stdio、http、sse，
+  保存 `environment` 和 `headers`，Core 要拿值核对资源库写进去的服务器、把服务器连值导入资源库。值只出现在回答里，Core 存进只有本人能读的
+  `library.json`，它自己的读回答不再给值；后端不把值写进日志和错误。值不是 Core 能存的文本（不是字符串、超过 32 KiB、带 NUL，
+  请求头的值带换行）时只给名字。Claude Code 没有服务器开关、禁用工具和超时，资源库关掉服务器时 Core 从 Claude Code 里取出它。
+  Hook 给出事件、匹配条件、命令和超时。技能给出名称和 `SKILL.md` 开头 frontmatter 里的 `description`，不含其余内容。
   命令和参数只在本机的资源库里显示，不写进日志。
 - **模型与供应商只回答地址，其余变量只给名字。** `settings.json` 的 `env` 块里，只有接口地址变量（`ANTHROPIC_BASE_URL` 和各内置供应商的地址变量）的值作为供应商地址给出，而且只在地址不带用户名、密码、查询串和片段时给出；其余变量（密钥、令牌、`ANTHROPIC_CUSTOM_HEADERS` 等）只给名字，密钥变量另外只回答有没有（`keySet`），`ANTHROPIC_CUSTOM_HEADERS` 只给每行冒号前的请求头名。模型变量 `ANTHROPIC_MODEL` 和推理强度变量 `CLAUDE_CODE_EFFORT_LEVEL` 的值是模型 ID 和推理强度，照样给出（推理强度只在是合规的 ID 时给出），`CLAUDE_CODE_DISABLE_FAST_MODE` 只看打开没有。`modelPicker.options` 的行给出模型 ID、名字和说明。后端不读自己的进程环境，也不运行 `claude`。
 - **只读声明的位置。** 资源库读取只打开 Core 传来的 `.claude.json` 和 `settings.json`（清单声明在 `$CLAUDE_CONFIG_DIR` 下，
@@ -140,7 +144,8 @@
   它读不了或不是 JSON 对象时不列插件、计一次读不了。Core 不接受的条目（名称过长、参数超过 64 个等）跳过并计数。
 - 资源库修改（`claude.configuration.edit`）每次改一项。MCP 服务器只写进 `.claude.json` 顶层的 `mcpServers`，Hook 只写进
   `settings.json` 的 `hooks`。新的服务器加在末尾；同名的服务器就地改写成 `claude mcp add` 写的样子（stdio 是 `type`、`command`、`args`
-  和空的 `env`，网络服务器是 `type` 和 `url`），原来的环境变量和请求头随之去掉。新的 Hook 作为新的一组加在这个事件已有的组后面；
+  和 `env`，网络服务器是 `type`、`url` 和有请求头时的 `headers`），环境变量和请求头连同值换成资源库给的；Core 不会发的变量
+  （缺值、名字不合规、请求头重名、stdio 带请求头等）整条拒绝，错误里不带值。新的 Hook 作为新的一组加在这个事件已有的组后面；
   删除 Hook 时，去掉匹配条件相同的组里运行这条命令的处理器，组空了就去掉组，事件没有组了就去掉事件。
 - 改写时其余内容原样保留：键的顺序、原来的缩进（没有缩进时用两个空格）、文件末尾有没有换行（和 Claude Code 写的一样，
   `.claude.json` 没有，`settings.json` 有）和每个数字的写法都不变，`.claude.json` 里的账号和项目历史也原样写回。
@@ -257,10 +262,11 @@ node --test scripts/package/*.test.mjs         # 核对 dist/ 里的每个包
 - `plugin.json` 交给 Core 安装时用的清单校验（`lithe-plugin-manifest`），并核对 Agent ID、工具、会话来源、资源库文件、函数名和图标与代码一致，`terminal.resumeArguments` 带 `${sessionID}`，不带时校验会拒绝；
 - 一次完整的原生会话：用进程内管道模拟 Core，开始会话、发送提示词、收到 CLI 的初始化和权限请求、在 Lithe 里允许、本轮结束和用量、CLI 退出；
 - 会话文件经 Core 自己的会话缓存（`lithe-agent-sessions`）读取：Core 对插件回答做的检查原样运行，任何一条记录被拒都算失败；要线程时，会话文件里的 `Agent` 调用和它的结果给出子代理的类别，子代理文件给出时间和标题，Core 记下的线程和读回的标题都和合成数据对得上；等结果的 `Agent` 调用超过 64 个时先丢最早的；
-- 资源库读取：示例的 `.claude.json` 里放了账号、邮箱、项目历史、环境变量和请求头的值，回答里只有名字；停用的插件和只为项目装的插件不列，
+- 资源库读取：示例的 `.claude.json` 里放了账号、邮箱、项目历史、环境变量和请求头的值，变量和请求头的值只作为它们的 `value` 出现，
+  账号等其余内容不出现；Core 存不下的值只给名字，名字不合规的变量不列；停用的插件和只为项目装的插件不列，
   插件带来的条目标出来源；WebSocket 服务器和非命令的 Hook 不列；
 - 资源库修改：改 MCP 服务器和 Hook 后，`.claude.json` 的账号、项目历史、键的顺序、缩进、末尾不换行和 17 位有效数字的数都不变，
-  空的组和事件被去掉，没有文件时新建；Core 不会发的请求被拒；
+  空的组和事件被去掉，没有文件时新建；带变量和请求头的服务器连值写入，再读一遍和写入的一样，值不变时不算改动；Core 不会发的请求被拒，错误里没有值；
 - 模型与供应商：回答先过一遍照抄 Core 的检查；示例 `env` 块里放了令牌、请求头值、带密码和查询串的地址，回答里只有名字，带凭据的地址不给；开关变量按 Claude Code 的顺序选中供应商；账号邮箱只在用 Anthropic 账号时给出；保存的供应商用内存里的假凭据和合成密钥 `test-key-not-real` 走一遍加、切换、改、清密钥、删和切回 Anthropic，密钥只出现在凭据和 `settings.json` 里，不出现在任何回答和错误里，切回 Anthropic 只删两个变量；凭据失败时什么都不改，写文件失败时凭据改回原样；改完键的顺序和缩进不变，再读一遍能看到改动；做不到的修改被拒；清单声明的每种修改都有处理；
 - 模型清单、推理强度、速度和菜单：用 Anthropic 自己的接口时列出四个别名和用户的 `modelPicker` 行，别的供应商不列；换推理强度、速度和带着它们换模型后 `settings.json` 的其余内容、键的顺序和缩进不变；隐藏、再显示模型时 `/model` 菜单跟着变，全部显示后文件回到原样，用户自己写的行不删；
 - 额外模型：合成的 `additionalModelOptionsCache` 里，和别名同一个模型的行、停用的行、`value` 不是字符串的行和重复的行不列，其余按 CLI 的先后排在别名和用户的行之间，`.claude.json` 一个字节都不变；替换内置阵容时、用别的供应商时和 `.claude.json` 解析不了时不列；藏起、再显示额外模型时菜单跟着变、文件回到原样，后端没读过时不撤掉替换；

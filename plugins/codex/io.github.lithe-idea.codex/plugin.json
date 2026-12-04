@@ -123,6 +123,10 @@
         ],
         "read": "codex.configuration.read",
         "edit": "codex.configuration.edit",
+        "mcpServers": {
+          "transports": ["stdio", "http"],
+          "fields": ["environment", "headers", "enabled", "disabledTools", "startupTimeout", "callTimeout"]
+        },
         "hooks": {
           "events": {
             "turn-end": {

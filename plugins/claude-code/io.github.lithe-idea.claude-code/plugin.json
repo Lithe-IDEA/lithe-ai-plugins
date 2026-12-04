@@ -111,6 +111,10 @@
         ],
         "read": "claude.configuration.read",
         "edit": "claude.configuration.edit",
+        "mcpServers": {
+          "transports": ["stdio", "http", "sse"],
+          "fields": ["environment", "headers"]
+        },
         "hooks": {
           "events": {
             "turn-end": {

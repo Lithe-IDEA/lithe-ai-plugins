@@ -181,6 +181,20 @@ mod tests {
         unknown["agents"][0]["configuration"]["hooks"]["events"]["turn-ends"] =
             json!({"event": "Stop"});
         assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
+        // 资源库的 MCP 服务器：Codex 连 stdio 和 streamable HTTP（不连 SSE），保存变量和请求头的值、
+        // 开关、禁用的工具和两种超时，read 都报告、edit 都写入。
+        assert_eq!(
+            library["mcpServers"],
+            json!({"transports": ["stdio", "http"],
+                   "fields": ["environment", "headers", "enabled", "disabledTools",
+                              "startupTimeout", "callTimeout"]})
+        );
+        let mut unknown = manifest.clone();
+        unknown["agents"][0]["configuration"]["mcpServers"]["transports"]
+            .as_array_mut()
+            .expect("server transports")
+            .push("ws".into());
+        assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
         // The newest version is looked up by the function the backend
         // serves, and the install page is one Core takes.
         assert_eq!(agent["latestVersion"]["function"], latest_version::FUNCTION);
