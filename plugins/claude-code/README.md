@@ -38,7 +38,8 @@
 > [#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)（`providers.read` 列出模型、推理强度、速度和 `/model` 菜单，修改 `setEffort`、`setSpeed`、`setModelMenu`，`setModel` 带上推理强度和速度）。
 > [#268](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/268)（清单的 `latestVersion.function` 回答 CLI 的最新版本，`install.url` 给出安装说明页；插件按 CLI 自己的更新来源去问，走用户的代理设置）。
 > [#272](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/272)（清单的 `configuration.hooks` 声明资源库的通用 Hook 事件在 Claude Code 里的事件名和匹配条件）。
-> #262、#263、#268 和 #272 还没有发布的桌面端版本包含（0.8.26 固定的 Core 是 `362cb813`），要用这个 Core 提交或更新的 Core 构建的桌面端。
+> [#273](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/273)（清单的 `configuration.subagents`、`commands`、`rules` 声明三类文档的目录、扩展名和字段，`read` 报告文档和 `environment`，`targets.environment` 指出变量写在哪个文件）。
+> #262、#263、#268、#272 和 #273 还没有发布的桌面端版本包含（0.8.26 固定的 Core 是 `362cb813`），要用这个 Core 提交或更新的 Core 构建的桌面端。
 > 按 Claude Code 2.1.332 的真实输出核对过，模型与供应商按 2.1.333 核对；子代理线程、继续会话的参数、模型清单、订阅的额外模型、推理强度、速度和 `/model` 菜单
 > 按本机 Claude Code 2.1.335 的会话文件、`claude --help` 和程序里的设置说明核对。
 
@@ -53,7 +54,7 @@
 | 终端 | 在 Lithe 的终端里直接运行 `claude`；“更新”运行 `claude update`；在终端里继续一个已记录的会话时运行 `claude --resume <会话 ID>`（清单的 `terminal.resumeArguments`） |
 | 安装 CLI | 找不到 `claude` 时，Lithe 提示并打开插件管理，在 Claude Code 的 Agent 卡片上用 npm 安装 `@anthropic-ai/claude-code`：装进 Lithe 为插件管理的目录，或装到 npm 的全局目录；运行前显示完整命令行、会联网和安装位置，用户确认后才运行 |
 | 会话记录 | 读 `~/.claude/projects/**/*.jsonl`（设置了 `CLAUDE_CONFIG_DIR` 时也读 `$CLAUDE_CONFIG_DIR/projects`），给 Lithe 的用量统计、历史列表和全文搜索：每次模型调用的模型、输入、输出、缓存读取和 5 分钟、1 小时缓存写入；会话标题、工作目录和 CLI 版本；子代理的调用归到它所在的会话，Lithe 要线程时（`threads`）另报每个子代理线程：线程 ID（`agentId`）、类别（CLI 记下的 `agentType`，没有时取启动它的 `Agent` 调用的 `subagent_type`）、启动它的线程（子代理里再启动的子代理）、开始和最后改动的时间，以及标题（启动它时给的任务，即子代理文件里第一句回答之前的提示词；从上下文分叉出来的子代理没有自己的任务，不给标题）；Lithe 要提示范围时（`promptRanges`）每次调用另报同一会话里它之前最近一句用户提示所在的行：只算用户自己的话，工具结果、CLI 自己写的行和压缩摘要不算；Claude Code 不标轮次结束，提示一直有效到下一句，用户运行斜杠命令后的调用不报；Lithe 用它显示请求的提示开头、在会话里定位请求 |
-| 资源库 | Lithe 的 Agent 资源库（指令、技能、MCP 服务器、Hooks）读到 Claude Code 现在的用户配置：`~/.claude.json`（设置了 `CLAUDE_CONFIG_DIR` 时是它下面的 `.claude.json`）顶层 `mcpServers` 里的 MCP 服务器，用户 `settings.json` 的 `hooks` 里的命令 Hook，以及 `enabledPlugins` 打开的 Claude Code 插件带来的 MCP 服务器、Hook 和技能（标出来自哪个插件，只显示，不修改）。用户在资源库里给 Claude Code 加上或删掉一个 MCP 服务器或 Hook 时，插件改 Claude Code 自己的配置文件，其余内容、键的顺序、缩进和数字的写法原样保留。资源库里用通用事件写的 Hook（答完一轮、工具调用前后、发出提示时、会话开始时）按清单的 `configuration.hooks` 写成 Claude Code 的 `Stop`、`PostToolUse`、`PreToolUse`、`UserPromptSubmit`、`SessionStart`，“运行命令”匹配 `Bash`，“修改文件”匹配 `Edit|Write`，会话开始的五种方式（`startup`、`resume`、`clear`、`compact`、`fork`）同名；翻译由 Core 按声明完成，后端收到的就是 Claude Code 的写法。指令写进 `CLAUDE.md`、读用户自己的技能和把资源库的技能链接进 `~/.claude/skills` 由 Core 完成，不经后端 |
+| 资源库 | Lithe 的 Agent 资源库（指令、技能、MCP 服务器、Hooks）读到 Claude Code 现在的用户配置：`~/.claude.json`（设置了 `CLAUDE_CONFIG_DIR` 时是它下面的 `.claude.json`）顶层 `mcpServers` 里的 MCP 服务器，用户 `settings.json` 的 `hooks` 里的命令 Hook，以及 `enabledPlugins` 打开的 Claude Code 插件带来的 MCP 服务器、Hook 和技能（标出来自哪个插件，只显示，不修改）。用户在资源库里给 Claude Code 加上或删掉一个 MCP 服务器或 Hook 时，插件改 Claude Code 自己的配置文件，其余内容、键的顺序、缩进和数字的写法原样保留。资源库里用通用事件写的 Hook（答完一轮、工具调用前后、发出提示时、会话开始时）按清单的 `configuration.hooks` 写成 Claude Code 的 `Stop`、`PostToolUse`、`PreToolUse`、`UserPromptSubmit`、`SessionStart`，“运行命令”匹配 `Bash`，“修改文件”匹配 `Edit|Write`，会话开始的五种方式（`startup`、`resume`、`clear`、`compact`、`fork`）同名；翻译由 Core 按声明完成，后端收到的就是 Claude Code 的写法。指令写进 `CLAUDE.md`、读用户自己的技能和把资源库的技能链接进 `~/.claude/skills` 由 Core 完成，不经后端。子代理、斜杠命令和规则在清单声明的 `agents`、`commands`、`rules` 目录（`$CLAUDE_CONFIG_DIR` 下，或 `~/.claude/` 下），每个文档一个 `.md`：Core 列目录，后端读 front matter 说出文档的名字、说明和字段（子代理的 `model`、`effort`、`tools`、`skills`、`mcpServers`，命令的 `argument-hint`、`model`，规则的 `paths`），写入时只改这些键和正文，其余键（如子代理的 `color`、`permissionMode`）原样留在原处。环境变量是 `settings.json` 的 `env`，Claude Code 把它们交给自己启动的进程；资源库的变量连值写进去、从中删掉 |
 | 模型与供应商 | Lithe 的 AI 管理窗口读到 Claude Code 用户 `settings.json` 里的模型（`env` 块的 `ANTHROPIC_MODEL` 优先于 `model`）、当前供应商（`env` 块里按 Claude Code 的顺序第一个打开的 `CLAUDE_CODE_USE_*`，都没有时是 Anthropic 自己的接口，`ANTHROPIC_BASE_URL` 把它换成自定义接口）、Claude Code 的 7 个内置供应商（Anthropic、Amazon Bedrock、Microsoft Foundry、Claude Platform on AWS、Claude Platform on Google Cloud、Amazon Bedrock (Mantle)、Google Vertex AI，块里设了它们的接口地址变量时带上地址）和 `ANTHROPIC_BASE_URL` 这个自定义接口（地址、有没有密钥、`ANTHROPIC_CUSTOM_HEADERS` 里的请求头名），以及用 Anthropic 账号登录时的邮箱。Claude Code 只认一个自定义接口，所以用户保存的自定义供应商列表（名字、地址、模型）由 Lithe 记，密钥由插件存进系统凭据（只写不读回）；用户在 Lithe 里加、改、删保存的供应商，切换到其中一个或切回 Anthropic，或换模型、推理强度和速度时，插件改 `settings.json` 的 `env` 块、`model`、`modelSettings` 和 `fastMode`，其余内容、键的顺序和缩进原样保留 |
 | 模型清单、推理强度、速度和菜单 | 用 Anthropic 自己的接口（`env` 块没有打开 `CLAUDE_CODE_USE_*`，也没有 `ANTHROPIC_BASE_URL`）时，AI 管理窗口列出 Claude Code 的系列别名 `opus`、`sonnet`、`haiku`、`fable`，订阅带来的额外模型（`.claude.json` 的 `additionalModelOptionsCache`，供应商标成 `firstParty`），和用户在 `modelPicker.options` 里自己加的行，别名带推理强度（Low、Medium、High、Extra high）、速度（Standard，Opus 和 Fable 另有 Fast）和上下文窗口；当前推理强度来自 `modelSettings.<模型>.effortLevel`，旧模型和不是 Claude 模型名的模型没存时用顶层的 `effortLevel`（和 CLI 一样），速度来自 `fastMode`。用别的供应商时别名指向别的版本，不列模型，Lithe 就不限制设哪个模型。用户在 Lithe 里隐藏、显示模型时，插件改 `modelPicker`，让 Claude Code 自己的 `/model` 菜单也只列显示的模型 |
 
@@ -78,10 +79,13 @@
   请求头的值带换行）时只给名字。Claude Code 没有服务器开关、禁用工具和超时，资源库关掉服务器时 Core 从 Claude Code 里取出它。
   Hook 给出事件、匹配条件、命令和超时。技能给出名称和 `SKILL.md` 开头 frontmatter 里的 `description`，不含其余内容。
   命令和参数只在本机的资源库里显示，不写进日志。
+- **环境变量的值只交给 Core。** `settings.json` 的 `env` 里每个变量连值报告给 Core，Core 拿值判断 Claude Code 里的变量是不是资源库写进去的、
+  导入时连值导入；值存进只有本人能读的 `library.json`，它自己的读回答只说有没有值。后端不把值写进日志和错误；值不是 Core 能存的文本
+  （不是字符串、超过 32 KiB、带 NUL）时只给名字，名字不是字母、数字和 `_`（不以数字开头）的不列。
 - **模型与供应商只回答地址，其余变量只给名字。** `settings.json` 的 `env` 块里，只有接口地址变量（`ANTHROPIC_BASE_URL` 和各内置供应商的地址变量）的值作为供应商地址给出，而且只在地址不带用户名、密码、查询串和片段时给出；其余变量（密钥、令牌、`ANTHROPIC_CUSTOM_HEADERS` 等）只给名字，密钥变量另外只回答有没有（`keySet`），`ANTHROPIC_CUSTOM_HEADERS` 只给每行冒号前的请求头名。模型变量 `ANTHROPIC_MODEL` 和推理强度变量 `CLAUDE_CODE_EFFORT_LEVEL` 的值是模型 ID 和推理强度，照样给出（推理强度只在是合规的 ID 时给出），`CLAUDE_CODE_DISABLE_FAST_MODE` 只看打开没有。`modelPicker.options` 的行给出模型 ID、名字和说明。后端不读自己的进程环境，也不运行 `claude`。
 - **只读声明的位置。** 资源库读取只打开 Core 传来的 `.claude.json` 和 `settings.json`（清单声明在 `$CLAUDE_CONFIG_DIR` 下，
   或 `~/.claude.json` 和 `~/.claude/settings.json`），以及 Claude Code 目录下的 `plugins/installed_plugins.json` 和其中记下的、
-  `enabledPlugins` 打开的插件目录；插件里的相对路径不能指到插件目录外面。调用方传来的参数不决定插件目录在哪里。
+  `enabledPlugins` 打开的插件目录；插件里的相对路径不能指到插件目录外面。子代理、命令和规则只读 Core 列出的文件，最多读 1 MiB。调用方传来的参数不决定插件目录在哪里。
   不读项目里的 `.claude/` 和 `.mcp.json`、`.claude.json` 里按项目记的服务器，也不读管理员下发的设置。
 - **只写 Core 给的副本。** 修改时后端只改 Core 放在暂存目录里的副本，不知道真实文件的路径；Core 重新读一遍副本、确认改动生效，
   再在原文件没被别人改过时替换它。会话记录的读取进度也由 Core 保存。后端不在磁盘上保存别的数据，插件目录在运行时保持只读。
@@ -147,6 +151,13 @@
   和 `env`，网络服务器是 `type`、`url` 和有请求头时的 `headers`），环境变量和请求头连同值换成资源库给的；Core 不会发的变量
   （缺值、名字不合规、请求头重名、stdio 带请求头等）整条拒绝，错误里不带值。新的 Hook 作为新的一组加在这个事件已有的组后面；
   删除 Hook 时，去掉匹配条件相同的组里运行这条命令的处理器，组空了就去掉组，事件没有组了就去掉事件。
+  环境变量只写进 `settings.json` 的 `env`：同名的就地换值，新的加在末尾，删除时只去掉这个键；名字不合规或值带 NUL 的整条拒绝，错误里不带值。
+- 子代理、命令和规则（Claude Code 2.1.335）：子代理用 front matter 的 `name` 命名，没有 `name` 或 `description` 的文件 Claude Code 不加载，也不列；
+  命令和规则用文件名命名（`/<文件名>` 运行命令），规则不报告说明。名字只列资源库能用的（小写字母、数字、`-`、`_`，最长 64 字节）。
+  `tools` 和 `skills` 可以写成逗号分隔的一行，也可以是 YAML 列表；规则的 `paths` 是列表，写成一行时当一个路径（路径里可能有逗号）。
+  front matter 解析不了时，按 Claude Code 的做法把每个顶层键的值当作文本再解析一次（`description: 用法: 很多` 这种带第二个冒号的写法）。
+  写入时 Core 给出整份文档：名字、说明和资源库的字段写成 YAML（需要时加双引号），列表写成每行一项，字段没给就删掉这个键；
+  不归资源库管的键、注释和顺序不变，正文整个换成资源库的。规则没有 `paths` 又没有别的键时写成纯 Markdown。Core 删除文档文件时不经后端。
 - 改写时其余内容原样保留：键的顺序、原来的缩进（没有缩进时用两个空格）、文件末尾有没有换行（和 Claude Code 写的一样，
   `.claude.json` 没有，`settings.json` 有）和每个数字的写法都不变，`.claude.json` 里的账号和项目历史也原样写回。
   Claude Code 插件带来的服务器、Hook 和技能都只显示。
@@ -207,8 +218,8 @@
 | --- | --- |
 | `session.writeFailed` | 写给 CLI 的一行没有送达（CLI 已退出时除外） |
 | `session.eventRefused` | Core 拒收了一个会话事件 |
-| `configuration.unreadableFiles` | 资源库读取时 `settings.json` 不是合法 JSON，或 Claude Code 插件的文件读不了、不是 JSON 对象，次数为这类文件的个数 |
-| `configuration.skippedItems` | 资源库读取时跳过了 Core 不接受或超出上限的条目，次数为条目个数 |
+| `configuration.unreadableFiles` | 资源库读取时 `settings.json` 不是合法 JSON，或 Claude Code 插件的文件、子代理、命令、规则的文件读不了、不是 JSON 对象，次数为这类文件的个数 |
+| `configuration.skippedItems` | 资源库读取时跳过了 Core 不接受或超出上限的条目（含不是资源库文档的子代理、命令、规则文件和名字不合规的环境变量），次数为条目个数 |
 
 函数调用出错时返回下面的错误码：
 

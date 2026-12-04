@@ -5,8 +5,11 @@
 //! user's MCP servers, and the user's `settings.json` (`settings`), whose
 //! `hooks` are the user's hooks and whose `enabledPlugins` turns Claude Code
 //! plugins on. `read` reports those servers and hooks and what the enabled
-//! plugins add: their servers, hooks and skills. Core reads the user's own
-//! skills and `CLAUDE.md` from the manifest's roots. `edit` applies one
+//! plugins add: their servers, hooks and skills, and the variables of
+//! `settings.json`'s `env`, which Claude Code gives the processes it starts.
+//! Core reads the user's own skills and `CLAUDE.md` from the manifest's
+//! roots; the subagents, commands and rules of the declared directories are
+//! read in [`crate::documents`]. `edit` applies one
 //! change to a staged copy of one file and keeps everything else it holds,
 //! in its order and layout; Core copies the file, checks that the change
 //! shows and replaces the file, so the backend never learns a file's own
@@ -26,6 +29,7 @@ use lithe_plugin_sdk::{FunctionError, PluginError};
 use serde::Serialize as _;
 use serde_json::{json, Map, Value};
 
+use crate::documents;
 use crate::launch::AGENT;
 use crate::text::one_line;
 
@@ -88,6 +92,7 @@ const MAX_PLUGINS: usize = 128;
 const MAX_SERVERS: usize = 256;
 const MAX_HOOKS: usize = 256;
 const MAX_SKILLS: usize = 512;
+const MAX_VARIABLES: usize = 256;
 const MAX_ARGS: usize = 64;
 const MAX_NAMES: usize = 64;
 /// The longest value of a variable or header Core keeps: 32 KiB.
@@ -262,6 +267,15 @@ fn variable_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// The name of a library environment variable: 1–128 ASCII letters, digits
+/// and `_`, not starting with a digit.
+fn library_variable(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_CHARS
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// `text` as a name to show: one line of at most 128 characters.
@@ -519,6 +533,28 @@ impl Found {
                 }
             }
         }
+    }
+
+    /// The variables of `settings.json`'s `env` with their values. A value
+    /// that is not text Core keeps is left out, and the variable goes by its
+    /// name alone; a name the library cannot hold is skipped. The values go
+    /// to Core and nowhere else: never into a log or an error.
+    fn environment(&mut self, env: &Value) -> Vec<Value> {
+        let mut variables = Vec::new();
+        for (name, value) in env.as_object().into_iter().flatten() {
+            if !library_variable(name) || variables.len() >= MAX_VARIABLES {
+                self.skipped += 1;
+                continue;
+            }
+            let mut variable = Map::new();
+            variable.insert("name".into(), name.clone().into());
+            if let Some(value) = value.as_str().filter(|value| value_ok(value, false)) {
+                variable.insert("value".into(), value.into());
+            }
+            variable.insert("origin".into(), "user".into());
+            variables.push(variable.into());
+        }
+        variables
     }
 
     /// The skills in `dir`, one directory with a `SKILL.md` each.
@@ -832,6 +868,7 @@ pub fn read(params: &Value, places: &Places) -> Result<Snapshot, FunctionError> 
     };
     let settings = Value::Object(settings);
     found.hooks(&settings["hooks"], &Origin::User);
+    let environment = found.environment(&settings["env"]);
 
     if let Some(config) = &places.config {
         for plugin in found.plugins(&settings, config) {
@@ -847,6 +884,10 @@ pub fn read(params: &Value, places: &Places) -> Result<Snapshot, FunctionError> 
     if settings_usable && settings["disableAllHooks"] != true {
         targets.insert("hooks".into(), SETTINGS.into());
     }
+    if settings_usable {
+        targets.insert("environment".into(), SETTINGS.into());
+    }
+    let documents = documents::read(params)?;
 
     Ok(Snapshot {
         answer: json!({
@@ -856,10 +897,14 @@ pub fn read(params: &Value, places: &Places) -> Result<Snapshot, FunctionError> 
             "hooks": found.hooks,
             "hookEvents": EVENTS.as_slice(),
             "skills": found.skills,
+            "environment": environment,
+            "subagents": documents.subagents,
+            "commands": documents.commands,
+            "rules": documents.rules,
             "targets": targets,
         }),
-        unreadable: found.unreadable,
-        skipped: found.skipped,
+        unreadable: found.unreadable + documents.unreadable,
+        skipped: found.skipped + documents.skipped,
     })
 }
 
@@ -1059,6 +1104,9 @@ enum Change {
     RemoveServer(String),
     PutHook(Hook),
     RemoveHook(Hook),
+    /// A variable of `env` and its value, which is never logged.
+    PutVariable(String, String),
+    RemoveVariable(String),
 }
 
 impl Change {
@@ -1072,6 +1120,22 @@ impl Change {
                 .ok_or_else(invalid_params),
             (Some("hooks"), Some("put")) => Hook::of(&change["hook"]).map(Self::PutHook),
             (Some("hooks"), Some("remove")) => Hook::of(&change["hook"]).map(Self::RemoveHook),
+            (Some("environment"), Some("put")) => {
+                let variable = &change["variable"];
+                match (variable["name"].as_str(), variable["value"].as_str()) {
+                    (Some(name), Some(value))
+                        if library_variable(name) && value_ok(value, false) =>
+                    {
+                        Ok(Self::PutVariable(name.to_string(), value.to_string()))
+                    }
+                    _ => Err(invalid_params()),
+                }
+            }
+            (Some("environment"), Some("remove")) => change["name"]
+                .as_str()
+                .filter(|name| library_variable(name))
+                .map(|name| Self::RemoveVariable(name.to_string()))
+                .ok_or_else(invalid_params),
             _ => Err(invalid_params()),
         }
     }
@@ -1081,6 +1145,9 @@ impl Change {
 /// the staged copy, or leaving it when it already holds what is asked.
 pub fn edit(params: &Value) -> Result<Value, FunctionError> {
     check_agent(params)?;
+    if !params["document"].is_null() {
+        return documents::edit(params);
+    }
     let file = &params["file"];
     let (Some(id), Some(staging), Some(exists)) = (
         file["id"].as_str(),
@@ -1112,6 +1179,8 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
         (STATE, Change::RemoveServer(name)) => remove_server(&mut root, name)?,
         (SETTINGS, Change::PutHook(hook)) => put_hook(&mut root, hook)?,
         (SETTINGS, Change::RemoveHook(hook)) => remove_hook(&mut root, hook)?,
+        (SETTINGS, Change::PutVariable(name, value)) => put_variable(&mut root, name, value)?,
+        (SETTINGS, Change::RemoveVariable(name)) => remove_variable(&mut root, name)?,
         _ => return Err(wrong_file()),
     };
     if changed {
@@ -1181,6 +1250,33 @@ fn remove_server(root: &mut Map<String, Value>, name: &str) -> Result<bool, Func
     root.get_mut("mcpServers")
         .and_then(Value::as_object_mut)
         .and_then(|servers| servers.shift_remove(name))
+        .ok_or_else(not_found)?;
+    Ok(true)
+}
+
+/// Makes `env.<name>` the value, where the variable stands when it is
+/// there.
+fn put_variable(
+    root: &mut Map<String, Value>,
+    name: &str,
+    value: &str,
+) -> Result<bool, FunctionError> {
+    let env = root
+        .entry("env")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(invalid_file)?;
+    if env.get(name).and_then(Value::as_str) == Some(value) {
+        return Ok(false);
+    }
+    env.insert(name.to_string(), value.into());
+    Ok(true)
+}
+
+fn remove_variable(root: &mut Map<String, Value>, name: &str) -> Result<bool, FunctionError> {
+    root.get_mut("env")
+        .and_then(Value::as_object_mut)
+        .and_then(|env| env.shift_remove(name))
         .ok_or_else(not_found)?;
     Ok(true)
 }
@@ -1355,6 +1451,9 @@ mod tests {
                     variable.as_object_mut().expect("variable").remove("value");
                 }
             }
+        }
+        for variable in answer["environment"].as_array_mut().into_iter().flatten() {
+            variable.as_object_mut().expect("variable").remove("value");
         }
         answer
     }
@@ -1585,7 +1684,13 @@ mod tests {
         );
         assert_eq!(
             answer["targets"],
-            json!({ "mcpServers": STATE, "hooks": SETTINGS })
+            json!({ "mcpServers": STATE, "hooks": SETTINGS, "environment": SETTINGS })
+        );
+        // `env` gives the processes Claude Code starts their variables, with
+        // the values Core compares with the library's.
+        assert_eq!(
+            answer["environment"],
+            json!([{ "name": "API_KEY_NAME", "value": "secret-env-value", "origin": "user" }])
         );
         // The WebSocket server and the URL without a transport.
         assert_eq!(snapshot.skipped, 2);
@@ -1613,7 +1718,10 @@ mod tests {
         let scratch = Scratch::new();
         scratch.write("claude/settings.json", "{ \"disableAllHooks\": true }\n");
         let targets = scratch.read().answer["targets"].clone();
-        assert_eq!(targets, json!({ "mcpServers": STATE }));
+        assert_eq!(
+            targets,
+            json!({ "mcpServers": STATE, "environment": SETTINGS })
+        );
 
         // A settings file the CLI cannot parse is shown as nothing, its
         // plugins included, and not edited.
@@ -2004,6 +2112,137 @@ mod tests {
             (Some("it''s".into()), Some("it's".into()))
         );
         assert_eq!(front_matter("no front matter\nname: x\n"), (None, None));
+    }
+
+    #[test]
+    fn environment_variables_are_put_into_and_removed_from_settings_env() {
+        let scratch = Scratch::new();
+        scratch.write(
+            "claude/settings.json",
+            "{\n    \"env\": { \"KEEP\": \"1\", \"API_TOKEN\": \"old\" },\n    \"model\": \"opus\"\n}\n",
+        );
+        let put = |name: &str, value: &str| json!({ "category": "environment", "op": "put", "variable": { "name": name, "value": value } });
+        assert_eq!(scratch.edit(SETTINGS, put("API_TOKEN", "new")), Ok(true));
+        assert_eq!(scratch.edit(SETTINGS, put("API_TOKEN", "new")), Ok(false));
+        assert_eq!(
+            scratch.edit(SETTINGS, put("PROXY_URL", "http://proxy")),
+            Ok(true)
+        );
+        assert_eq!(
+            scratch.text("claude/settings.json"),
+            "{\n    \"env\": {\n        \"KEEP\": \"1\",\n        \"API_TOKEN\": \"new\",\n        \"PROXY_URL\": \"http://proxy\"\n    },\n    \"model\": \"opus\"\n}\n"
+        );
+        let remove =
+            |name: &str| json!({ "category": "environment", "op": "remove", "name": name });
+        assert_eq!(scratch.edit(SETTINGS, remove("KEEP")), Ok(true));
+        assert_eq!(
+            scratch.edit(SETTINGS, remove("KEEP")),
+            Err("claude.configuration.notFound".into())
+        );
+        let environment = scratch.read().answer["environment"].clone();
+        assert_eq!(
+            environment,
+            json!([
+                { "name": "API_TOKEN", "value": "new", "origin": "user" },
+                { "name": "PROXY_URL", "value": "http://proxy", "origin": "user" },
+            ])
+        );
+        // Variables live in settings.json alone; names and values Core would
+        // not send are refused.
+        assert_eq!(
+            scratch.edit(STATE, put("API_TOKEN", "x")),
+            Err("claude.configuration.wrongFile".into())
+        );
+        for bad in [put("1BAD", "x"), put("MY-VAR", "x"), put("NUL", "a\0b")] {
+            assert_eq!(
+                scratch.edit(SETTINGS, bad),
+                Err("claude.configuration.invalidParams".into())
+            );
+        }
+    }
+
+    #[test]
+    fn documents_are_read_from_the_files_core_lists_and_written_whole() {
+        let scratch = Scratch::new();
+        scratch.write(
+            "claude/agents/reviewer.md",
+            "---\nname: reviewer\ndescription: Reviews code\ncolor: red\ntools: Read, Grep\n---\n\nReview it.\n",
+        );
+        scratch.write("claude/agents/notes.md", "Just notes, no subagent.\n");
+        scratch.write(
+            "claude/commands/ship.md",
+            "---\ndescription: Ship it\n---\nShip $ARGUMENTS\n",
+        );
+        scratch.write(
+            "claude/rules/go.md",
+            "---\npaths:\n  - \"**/*.go\"\n---\nUse gofmt.\n",
+        );
+        let listed = |category: &str, file: &str, dir: &str| json!({ "category": category, "file": file, "path": scratch.path(&format!("claude/{dir}/{file}")) });
+        let documents = json!([
+            listed("subagents", "reviewer.md", "agents"),
+            listed("subagents", "notes.md", "agents"),
+            listed("commands", "ship.md", "commands"),
+            listed("rules", "go.md", "rules"),
+        ]);
+        let snapshot = read(
+            &json!({ "agentID": AGENT, "files": scratch.files(), "documents": documents }),
+            &scratch.places(),
+        )
+        .unwrap_or_else(|error| panic!("{}", code(&error)));
+        let answer = &snapshot.answer;
+        assert_eq!(
+            answer["subagents"],
+            json!([{ "file": "reviewer.md", "name": "reviewer", "description": "Reviews code", "origin": "user" }])
+        );
+        assert_eq!(
+            answer["commands"],
+            json!([{ "file": "ship.md", "name": "ship", "description": "Ship it", "origin": "user" }])
+        );
+        assert_eq!(
+            answer["rules"],
+            json!([{ "file": "go.md", "name": "go", "origin": "user" }])
+        );
+        assert_eq!(snapshot.skipped, 1);
+
+        // With content, the one file Core asks about comes whole.
+        let whole = read(
+            &json!({ "agentID": AGENT, "files": scratch.files(), "content": true,
+                     "documents": [listed("subagents", "reviewer.md", "agents")] }),
+            &scratch.places(),
+        )
+        .unwrap_or_else(|error| panic!("{}", code(&error)));
+        assert_eq!(whole.answer["subagents"][0]["body"], "\nReview it.\n");
+        assert_eq!(
+            whole.answer["subagents"][0]["fields"],
+            json!({ "tools": ["Read", "Grep"] })
+        );
+
+        // A put replaces the document and keeps the CLI's other keys.
+        let answer = edit(&json!({ "agentID": AGENT,
+            "document": { "category": "subagents", "file": "reviewer.md",
+                          "staging": scratch.path("claude/agents/reviewer.md"), "exists": true },
+            "change": { "category": "subagents", "op": "put",
+                        "subagent": { "name": "reviewer", "description": "Reviews code", "body": "Review it twice.",
+                                      "fields": { "model": "opus" } } } }))
+        .unwrap_or_else(|error| panic!("{}", code(&error)));
+        assert_eq!(answer["changed"], true);
+        assert_eq!(
+            scratch.text("claude/agents/reviewer.md"),
+            "---\nname: reviewer\ndescription: Reviews code\ncolor: red\nmodel: opus\n---\n\nReview it twice.\n"
+        );
+        // A new file holds the document alone.
+        let answer = edit(&json!({ "agentID": AGENT,
+            "document": { "category": "commands", "file": "review.md",
+                          "staging": scratch.path("claude/commands/review.md"), "exists": false },
+            "change": { "category": "commands", "op": "put",
+                        "command": { "name": "review", "body": "Review $ARGUMENTS",
+                                     "fields": { "argumentHint": "[file]" } } } }))
+        .unwrap_or_else(|error| panic!("{}", code(&error)));
+        assert_eq!(answer["changed"], true);
+        assert_eq!(
+            scratch.text("claude/commands/review.md"),
+            "---\nargument-hint: \"[file]\"\n---\n\nReview $ARGUMENTS\n"
+        );
     }
 
     /// The configuration of this computer leaks none of its values, and an

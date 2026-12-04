@@ -149,6 +149,21 @@
             }
           }
         },
+        "subagents": {
+          "roots": ["${env:CLAUDE_CONFIG_DIR}/agents", "${userHome}/.claude/agents"],
+          "extension": "md",
+          "fields": ["model", "effort", "tools", "skills", "mcpServers"]
+        },
+        "commands": {
+          "roots": ["${env:CLAUDE_CONFIG_DIR}/commands", "${userHome}/.claude/commands"],
+          "extension": "md",
+          "fields": ["argumentHint", "model"]
+        },
+        "rules": {
+          "roots": ["${env:CLAUDE_CONFIG_DIR}/rules", "${userHome}/.claude/rules"],
+          "extension": "md",
+          "fields": ["paths"]
+        },
         "providers": {
           "read": "claude.providers.read",
           "edit": "claude.providers.edit",

@@ -161,6 +161,11 @@
             }
           }
         },
+        "subagents": {
+          "roots": ["${env:CODEX_HOME}/agents", "${userHome}/.codex/agents"],
+          "extension": "toml",
+          "fields": ["model", "effort"]
+        },
         "providers": {
           "read": "codex.providers.read",
           "edit": "codex.providers.edit",
