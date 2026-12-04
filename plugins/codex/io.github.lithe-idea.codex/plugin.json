@@ -123,6 +123,40 @@
         ],
         "read": "codex.configuration.read",
         "edit": "codex.configuration.edit",
+        "hooks": {
+          "events": {
+            "turn-end": {
+              "event": "Stop"
+            },
+            "after-tool": {
+              "event": "PostToolUse",
+              "matchers": {
+                "shell": "Bash",
+                "edit": "apply_patch"
+              }
+            },
+            "before-tool": {
+              "event": "PreToolUse",
+              "matchers": {
+                "shell": "Bash",
+                "edit": "apply_patch"
+              }
+            },
+            "prompt-submit": {
+              "event": "UserPromptSubmit"
+            },
+            "session-start": {
+              "event": "SessionStart",
+              "matchers": {
+                "startup": "startup",
+                "resume": "resume",
+                "clear": "clear",
+                "compact": "compact",
+                "fork": "fork"
+              }
+            }
+          }
+        },
         "providers": {
           "read": "codex.providers.read",
           "edit": "codex.providers.edit",

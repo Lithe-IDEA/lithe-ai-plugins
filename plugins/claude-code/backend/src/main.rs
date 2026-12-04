@@ -176,6 +176,21 @@ mod tests {
             library["providers"]["operations"],
             json!(providers::OPERATIONS)
         );
+        // 资源库的通用 Hook 事件都写成 Claude Code 运行的事件（read 的 hookEvents），
+        // 不然 Core 写入时以 unsupportedEvent 拒绝；Core 不认识的通用事件过不了校验。
+        let events = library["hooks"]["events"].as_object().expect("hook events");
+        assert_eq!(events.len(), 5);
+        for (portable, declared) in events {
+            let event = declared["event"].as_str().expect("event");
+            assert!(
+                configuration::EVENTS.contains(&event),
+                "{portable} is written as {event}"
+            );
+        }
+        let mut unknown = manifest.clone();
+        unknown["agents"][0]["configuration"]["hooks"]["events"]["turn-ends"] =
+            json!({"event": "Stop"});
+        assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
         let icon = manifest["agents"][0]["icon"]["path"]
             .as_str()
             .expect("icon");

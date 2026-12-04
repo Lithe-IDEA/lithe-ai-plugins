@@ -30,7 +30,7 @@ jsonc-parser = { version = "0.34", default-features = false, features = ["cst"] 
 # of PR #263; codex and claude-code pin it too. Once #268 merges, pin its merge
 # commit on main instead. No released Lithe desktop has them yet: requires a
 # host built with this Core revision or a later one.
-lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "78e2c8d25a3ef5919769f17543884695458f8eff" }
+lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "485e3fbadb70a7ddf28e84e8b08a4bcfc7226e26" }
 # latestVersion asks pi.dev, where `pi update` looks, for Pi's newest
 # version: one bounded HTTPS GET. native-tls uses the system's TLS and trust
 # store on macOS and Windows, so no C toolchain is needed for the Windows
@@ -47,13 +47,13 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 [dev-dependencies]
 # Core's own check of the manifest, the one every host runs before installing
 # the plugin; a test passes plugin.json through it. Same commit as the SDK.
-lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "78e2c8d25a3ef5919769f17543884695458f8eff" }
+lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "485e3fbadb70a7ddf28e84e8b08a4bcfc7226e26" }
 # Core's session cache, which checks and stores what the scan function
 # answers; a test reads session files through it the way Lithe does.
-lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "78e2c8d25a3ef5919769f17543884695458f8eff" }
+lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "485e3fbadb70a7ddf28e84e8b08a4bcfc7226e26" }
 # Core's rule for a page URL, which releaseNotesUrl and install.url follow.
-lithe-plugin-agents = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "78e2c8d25a3ef5919769f17543884695458f8eff" }
-lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "78e2c8d25a3ef5919769f17543884695458f8eff" }
+lithe-plugin-agents = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "485e3fbadb70a7ddf28e84e8b08a4bcfc7226e26" }
+lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "485e3fbadb70a7ddf28e84e8b08a4bcfc7226e26" }
 # Core's project-generator tests, reached through the manifest crate, use
 # zip 2's `ZipFile<'a>`; 2.6 changed the type and does not compile with them.
 zip = "=2.4.2"

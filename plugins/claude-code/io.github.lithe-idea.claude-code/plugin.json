@@ -111,6 +111,40 @@
         ],
         "read": "claude.configuration.read",
         "edit": "claude.configuration.edit",
+        "hooks": {
+          "events": {
+            "turn-end": {
+              "event": "Stop"
+            },
+            "after-tool": {
+              "event": "PostToolUse",
+              "matchers": {
+                "shell": "Bash",
+                "edit": "Edit|Write"
+              }
+            },
+            "before-tool": {
+              "event": "PreToolUse",
+              "matchers": {
+                "shell": "Bash",
+                "edit": "Edit|Write"
+              }
+            },
+            "prompt-submit": {
+              "event": "UserPromptSubmit"
+            },
+            "session-start": {
+              "event": "SessionStart",
+              "matchers": {
+                "startup": "startup",
+                "resume": "resume",
+                "clear": "clear",
+                "compact": "compact",
+                "fork": "fork"
+              }
+            }
+          }
+        },
         "providers": {
           "read": "claude.providers.read",
           "edit": "claude.providers.edit",

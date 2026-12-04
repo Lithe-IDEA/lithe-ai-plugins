@@ -166,6 +166,21 @@ mod tests {
             providers["operations"],
             serde_json::json!(providers::OPERATIONS)
         );
+        // 资源库的通用 Hook 事件都写成 Codex 运行的事件（read 的 hookEvents），
+        // 不然 Core 写入时以 unsupportedEvent 拒绝；Core 不认识的通用事件过不了校验。
+        let events = library["hooks"]["events"].as_object().expect("hook events");
+        assert_eq!(events.len(), 5);
+        for (portable, declared) in events {
+            let event = declared["event"].as_str().expect("event");
+            assert!(
+                configuration::EVENTS.contains(&event),
+                "{portable} is written as {event}"
+            );
+        }
+        let mut unknown = manifest.clone();
+        unknown["agents"][0]["configuration"]["hooks"]["events"]["turn-ends"] =
+            json!({"event": "Stop"});
+        assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
         // The newest version is looked up by the function the backend
         // serves, and the install page is one Core takes.
         assert_eq!(agent["latestVersion"]["function"], latest_version::FUNCTION);
