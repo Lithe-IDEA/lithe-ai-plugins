@@ -80,6 +80,7 @@
           "read": "claude.sessions.read"
         }
       ],
+      "usage": { "customPrices": true, "rateLimitAlerts": true },
       "configuration": {
         "instructions": {
           "roots": [

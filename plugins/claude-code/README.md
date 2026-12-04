@@ -50,6 +50,7 @@
 | 模型、推理强度和模式 | 会话开始时列出 Claude Code 提供的模型和每个模型支持的推理强度，以及权限模式（Manual、Accept edits、Plan、Auto、Don't Ask：名称和顺序照搬 Claude Code 自己的模式菜单），交给 Lithe 的模型菜单、推理强度滑块和模式菜单；用户选的值马上发给 CLI，读回生效的设置后再显示。CLI 不接受时提示用户，显示仍在生效的值 |
 | 权限 | Claude Code 要用工具时在 Lithe 里询问：允许、拒绝；Claude Code 给出建议时还有“总是允许”，按它给的建议更新它自己的权限规则。没有进行中的一轮、已有 16 个请求在等、或 Core 拒收了请求时，按拒绝回答，不让 CLI 一直等 |
 | 额度 | Claude Code 上报的 5 小时、7 天（含 Opus、Sonnet 单独的 7 天）额度窗口的已用比例和重置时间，交给 Lithe 显示 |
+| 用量功能 | 清单在 Agent 上声明 `usage`：`rateLimitAlerts` 让用户在 Lithe 的用量页给 Claude Code 的额度窗口设提醒（最多 4 个百分比），`customPrices` 让用户给 Claude Code 的模型设自己的价格；两者由 Core 保存在 Lithe 的数据目录，插件不参与。插件没有实现当场读取额度（`rateLimits`）和汇率（`exchangeRates`）的后端函数，Lithe 点这两项时提示插件不支持 |
 | 终端 | 在 Lithe 的终端里直接运行 `claude`；“更新”运行 `claude update`；在终端里继续一个已记录的会话时运行 `claude --resume <会话 ID>`（清单的 `terminal.resumeArguments`） |
 | 安装 CLI | 找不到 `claude` 时，Lithe 提示并打开插件管理，在 Claude Code 的 Agent 卡片上用 npm 安装 `@anthropic-ai/claude-code`：装进 Lithe 为插件管理的目录，或装到 npm 的全局目录；运行前显示完整命令行、会联网和安装位置，用户确认后才运行 |
 | 会话记录 | 读 `~/.claude/projects/**/*.jsonl`（设置了 `CLAUDE_CONFIG_DIR` 时也读 `$CLAUDE_CONFIG_DIR/projects`），给 Lithe 的用量统计、历史列表和全文搜索：每次模型调用的模型、输入、输出、缓存读取和 5 分钟、1 小时缓存写入；会话标题、工作目录和 CLI 版本；子代理的调用归到它所在的会话，Lithe 要线程时（`threads`）另报每个子代理线程：线程 ID（`agentId`）、类别（CLI 记下的 `agentType`，没有时取启动它的 `Agent` 调用的 `subagent_type`）、启动它的线程（子代理里再启动的子代理）、开始和最后改动的时间，以及标题（启动它时给的任务，即子代理文件里第一句回答之前的提示词；从上下文分叉出来的子代理没有自己的任务，不给标题）；Lithe 要提示范围时（`promptRanges`）每次调用另报同一会话里它之前最近一句用户提示所在的行：只算用户自己的话，工具结果、CLI 自己写的行和压缩摘要不算；Claude Code 不标轮次结束，提示一直有效到下一句，用户运行斜杠命令后的调用不报；Lithe 用它显示请求的提示开头、在会话里定位请求 |
