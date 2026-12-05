@@ -132,16 +132,31 @@ fn unknown_provider() -> FunctionError {
 
 /// A provider ID or header name: 1–128 bytes of ASCII letters, digits, `-`,
 /// `_` and `.`.
-fn identifier(name: &str) -> bool {
+pub(crate) fn identifier(name: &str) -> bool {
     (1..=128).contains(&name.len())
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+/// The presets Lithe offers when the user adds a provider: one for each basic
+/// protocol Pi speaks, by pi-ai 1.8.0's `KnownApi` names, without an address
+/// or a key, which the user gives. No vendor or relay is listed.
+fn presets() -> Vec<Value> {
+    [
+        ("openai-completions", "OpenAI Chat Completions"),
+        ("openai-responses", "OpenAI Responses"),
+        ("anthropic-messages", "Anthropic Messages"),
+        ("google-generative-ai", "Google Gemini"),
+    ]
+    .into_iter()
+    .map(|(api, name)| json!({ "id": api, "name": name, "protocol": api }))
+    .collect()
+}
+
 /// A protocol name Pi takes as `api`: 1–64 bytes of ASCII letters, digits,
 /// `-`, `_`, `.` and `+`.
-fn api_name(name: &str) -> bool {
+pub(crate) fn api_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()
@@ -150,7 +165,7 @@ fn api_name(name: &str) -> bool {
 
 /// An environment variable name: an ASCII letter or `_`, then ASCII letters,
 /// digits and `_`, at most 128 bytes.
-fn environment_name(name: &str) -> bool {
+pub(crate) fn environment_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     let Some(first) = bytes.next() else {
         return false;
@@ -171,7 +186,7 @@ pub(crate) fn model_name(name: &str) -> bool {
 /// An endpoint Lithe may show and Pi may use: `http` or `https` with a host,
 /// no credentials, query or fragment, no space or control character, at most
 /// 2048 bytes. Anything else may carry a secret and is not reported.
-fn endpoint(url: &str) -> bool {
+pub(crate) fn endpoint(url: &str) -> bool {
     let Some(rest) = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
@@ -188,7 +203,7 @@ fn endpoint(url: &str) -> bool {
 }
 
 /// The variable a `$NAME` or `${NAME}` key names.
-fn variable_reference(value: &str) -> Option<&str> {
+pub(crate) fn variable_reference(value: &str) -> Option<&str> {
     let name = value
         .strip_prefix("${")
         .and_then(|rest| rest.strip_suffix('}'))
@@ -240,7 +255,10 @@ fn read_file(path: &Path) -> Result<String, FunctionError> {
 }
 
 /// A declared file as a JSON object; `None` when Core did not pass the file.
-fn object_of(params: &Value, id: &str) -> Result<Option<Map<String, Value>>, FunctionError> {
+pub(crate) fn object_of(
+    params: &Value,
+    id: &str,
+) -> Result<Option<Map<String, Value>>, FunctionError> {
     let Some((path, exists)) = declared_file(params, id)? else {
         return Ok(None);
     };
@@ -358,6 +376,7 @@ pub fn read(params: &Value) -> Result<Value, FunctionError> {
         }
     }
     answer.insert("providers".into(), providers.into());
+    answer.insert("presets".into(), presets().into());
     answer.insert("models".into(), listed.into());
     answer.insert("efforts".into(), models::efforts().into());
     Ok(Value::Object(answer))
@@ -718,6 +737,22 @@ mod tests {
         assert_eq!(answer["model"]["id"], "model-a");
         assert_eq!(answer["provider"]["id"], "lab");
         assert_eq!(answer["targets"]["providers"], MODELS);
+        // Only the four basic protocols, no vendor.
+        let protocols: Vec<&str> = answer["presets"]
+            .as_array()
+            .expect("presets")
+            .iter()
+            .map(|preset| preset["protocol"].as_str().expect("protocol"))
+            .collect();
+        assert_eq!(
+            protocols,
+            [
+                "openai-completions",
+                "openai-responses",
+                "anthropic-messages",
+                "google-generative-ai"
+            ]
+        );
     }
 
     #[test]
@@ -915,9 +950,20 @@ mod tests {
                 "efforts",
                 "effort",
                 "targets",
+                "presets",
             ],
         );
         assert_eq!(answer["format"], "litheAgentProviders");
+        // Core's preset rules for what this plugin answers: an ID by the
+        // provider ID rule, unique, a name, and a protocol Pi takes.
+        let mut preset_ids = std::collections::BTreeSet::new();
+        for preset in answer["presets"].as_array().map_or(&[][..], Vec::as_slice) {
+            known(preset, &["id", "name", "protocol"]);
+            let id = preset["id"].as_str().expect("id");
+            assert!(identifier(id) && preset_ids.insert(id.to_string()), "{id}");
+            assert!(!preset["name"].as_str().expect("name").is_empty());
+            assert!(api_name(preset["protocol"].as_str().expect("protocol")));
+        }
         let level = |id: &str| {
             !id.is_empty()
                 && id.len() <= 64

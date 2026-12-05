@@ -39,7 +39,7 @@ pub const UNREADABLE_CERTIFICATES: &str = "latestVersion.unreadableCertificates"
 /// The `format` of a latest-version answer.
 const FORMAT: &str = "litheAgentLatestVersion";
 /// Sent with every request, as the place asks clients to name themselves.
-const USER_AGENT: &str = concat!("lithe-pi-plugin/", env!("CARGO_PKG_VERSION"));
+pub(crate) const USER_AGENT: &str = concat!("lithe-pi-plugin/", env!("CARGO_PKG_VERSION"));
 /// Where Pi's changes are written, version by version.
 const RELEASE_NOTES: &str = "https://pi.dev/changelog";
 /// The largest settings file read.
@@ -233,7 +233,7 @@ pub fn latest_version(
 /// The proxy and certificates Pi would use, from its environment (`set`
 /// gives a variable that is set and not blank) and its settings; a
 /// certificate file that cannot be read is left out and noted in `degraded`.
-fn network_of(
+pub(crate) fn network_of(
     set: &dyn Fn(&str) -> Option<String>,
     settings: Settings,
     degraded: &mut Vec<&'static str>,
