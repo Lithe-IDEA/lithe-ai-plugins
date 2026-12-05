@@ -215,6 +215,15 @@ mod tests {
             .is_some_and(|arguments| arguments
                 .iter()
                 .any(|argument| argument == "@earendil-works/pi-coding-agent")));
+        // The usage features Lithe offers for the agent: the user may price the agent's models; Pi reports no rate limits. This Core knows the
+        // declaration: one that names no feature is refused.
+        assert_eq!(
+            manifest["agents"][0]["usage"],
+            json!({ "customPrices": true })
+        );
+        let mut empty = manifest.clone();
+        empty["agents"][0]["usage"] = json!({});
+        assert!(lithe_plugin_manifest::validate_manifest_value(empty).is_err());
         if let Err(rejection) = lithe_plugin_manifest::validate_manifest_value(manifest) {
             panic!("{rejection:?}");
         }
