@@ -1,4 +1,5 @@
-//! One bounded HTTPS GET, as the latest-version function needs it.
+//! One bounded HTTPS GET, as the latest-version function needs it, and one
+//! bounded request of a provider probe (`probe.rs`).
 //!
 //! Core gives the function a budget: `timeoutMilliseconds` for the whole
 //! exchange (the name, the connection, the proxy, TLS, the request and the
@@ -29,8 +30,11 @@ use ureq::{Agent, Proxy};
 
 /// Core waits 30 seconds for the function; the exchange never waits longer.
 const MAX_TIMEOUT_MS: u64 = 30_000;
-/// Core asks for at most 1 MiB; no answer this backend reads is larger.
+/// Core asks for at most 1 MiB of a latest-version answer.
 const MAX_BODY_BYTES: u64 = 1024 * 1024;
+/// Core asks for at most 8 MiB of a probe's answer, a provider's list of
+/// models.
+const MAX_PROBE_BODY_BYTES: u64 = 8 * 1024 * 1024;
 /// Redirects followed before the exchange gives up.
 const MAX_REDIRECTS: u32 = 5;
 /// The largest certificate file read.
@@ -48,6 +52,16 @@ impl Budget {
     /// `maximumResponseBytes`, positive integers, held to Core's own
     /// limits. `None` when either is missing or not a positive integer.
     pub fn of(params: &Value) -> Option<Self> {
+        Self::within(params, MAX_BODY_BYTES)
+    }
+
+    /// The budget of a provider probe: the same fields, with Core's larger
+    /// limit for a list of models.
+    pub fn of_probe(params: &Value) -> Option<Self> {
+        Self::within(params, MAX_PROBE_BODY_BYTES)
+    }
+
+    fn within(params: &Value, max_body_bytes: u64) -> Option<Self> {
         let timeout = params["timeoutMilliseconds"]
             .as_u64()
             .filter(|ms| *ms > 0)?;
@@ -56,7 +70,7 @@ impl Budget {
             .filter(|bytes| *bytes > 0)?;
         Some(Self {
             timeout: Duration::from_millis(timeout.min(MAX_TIMEOUT_MS)),
-            max_bytes: max_bytes.min(MAX_BODY_BYTES),
+            max_bytes: max_bytes.min(max_body_bytes),
         })
     }
 }
@@ -180,16 +194,6 @@ pub fn get(
         }
         _ => None,
     };
-    let roots = if network.extra_roots.is_empty() {
-        RootCerts::PlatformVerifier
-    } else {
-        let mozilla = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-            .iter()
-            .map(|der| Certificate::from_der(der.as_ref()));
-        RootCerts::Specific(Arc::new(
-            mozilla.chain(network.extra_roots.iter().cloned()).collect(),
-        ))
-    };
     let agent: Agent = Agent::config_builder()
         .timeout_global(Some(budget.timeout))
         .https_only(https)
@@ -199,12 +203,7 @@ pub fn get(
         // environment by its own rules.
         .proxy(proxy)
         .user_agent(user_agent)
-        .tls_config(
-            TlsConfig::builder()
-                .provider(TlsProvider::NativeTls)
-                .root_certs(roots)
-                .build(),
-        )
+        .tls_config(tls(network))
         .build()
         .into();
     let mut request = agent.get(url);
@@ -230,6 +229,156 @@ pub fn get(
         .limit(budget.max_bytes)
         .read_to_vec()
         .map_err(failure)
+}
+
+/// A request of a provider probe (`probe.rs`): the method, the URL, the
+/// headers and the body.
+pub struct Request<'a> {
+    pub post: bool,
+    pub url: &'a str,
+    pub headers: &'a [(String, String)],
+    pub body: Option<&'a [u8]>,
+}
+
+/// A provider's answer to a probe: its status and as much of its body as the
+/// budget allows.
+#[derive(Debug)]
+pub struct Answer {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+/// Why a probe's exchange gave no whole answer, one category of the probe's
+/// result each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeFailure {
+    /// No whole answer within the budget.
+    Timeout,
+    /// The host name did not resolve.
+    DnsFailed,
+    /// No connection, directly or through the proxy, or it broke.
+    ConnectFailed,
+    /// The TLS handshake or the certificate check failed.
+    TlsFailed,
+    /// The answer was larger than the budget, with the status when it came.
+    TooLarge(Option<u16>),
+}
+
+/// Sends one probe request, HTTP or HTTPS, and returns the provider's
+/// answer whatever its status. A redirect is an answer: it is never followed,
+/// so the request reaches only the scheme, host and port of its URL. A host on
+/// this computer is reached without the proxy, which could not reach it.
+pub fn exchange(
+    request: &Request,
+    network: &Network,
+    budget: Budget,
+    user_agent: &str,
+) -> Result<Answer, ProbeFailure> {
+    let target: ureq::http::Uri = request
+        .url
+        .parse()
+        .map_err(|_| ProbeFailure::ConnectFailed)?;
+    let https = target.scheme_str() == Some("https");
+    let host = target.host().unwrap_or_default();
+    let port = target.port_u16().unwrap_or(if https { 443 } else { 80 });
+    let loopback = matches!(
+        host.trim_start_matches('[').trim_end_matches(']'),
+        "localhost" | "127.0.0.1" | "::1"
+    );
+    let proxy = match network.proxy.as_deref() {
+        Some(proxy) if !loopback && !bypasses(&network.no_proxy, host, port) => {
+            Some(Proxy::new(proxy).map_err(|_| ProbeFailure::ConnectFailed)?)
+        }
+        _ => None,
+    };
+    let agent: Agent = Agent::config_builder()
+        .timeout_global(Some(budget.timeout))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .proxy(proxy)
+        .user_agent(user_agent)
+        .tls_config(tls(network))
+        .build()
+        .into();
+    let mut response = if request.post {
+        let mut call = agent.post(request.url);
+        for (name, value) in request.headers {
+            call = call.header(name.as_str(), value.as_str());
+        }
+        call.send(request.body.unwrap_or_default())
+    } else {
+        let mut call = agent.get(request.url);
+        for (name, value) in request.headers {
+            call = call.header(name.as_str(), value.as_str());
+        }
+        call.call()
+    }
+    .map_err(|error| probe_failure(error, None))?;
+    let status = response.status().as_u16();
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(budget.max_bytes)
+        .read_to_vec()
+        .map_err(|error| probe_failure(error, Some(status)))?;
+    Ok(Answer { status, body })
+}
+
+/// The certificates an exchange trusts: the system's trust store, or
+/// Mozilla's roots and the extra certificates.
+fn tls(network: &Network) -> TlsConfig {
+    let roots = if network.extra_roots.is_empty() {
+        RootCerts::PlatformVerifier
+    } else {
+        let mozilla = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .map(|der| Certificate::from_der(der.as_ref()));
+        RootCerts::Specific(Arc::new(
+            mozilla.chain(network.extra_roots.iter().cloned()).collect(),
+        ))
+    };
+    TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(roots)
+        .build()
+}
+
+/// The category of a probe's failed exchange. The system resolver's failure
+/// comes as an I/O error, told apart by the words each system uses.
+fn probe_failure(error: ureq::Error, status: Option<u16>) -> ProbeFailure {
+    match error {
+        ureq::Error::Timeout(_) | ureq::Error::BodyStalled => ProbeFailure::Timeout,
+        ureq::Error::Io(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            ProbeFailure::Timeout
+        }
+        ureq::Error::BodyExceedsLimit(_) | ureq::Error::LargeResponseHeader(..) => {
+            ProbeFailure::TooLarge(status)
+        }
+        ureq::Error::HostNotFound => ProbeFailure::DnsFailed,
+        ureq::Error::Io(error) if unresolved(&error.to_string()) => ProbeFailure::DnsFailed,
+        ureq::Error::Tls(_)
+        | ureq::Error::NativeTls(_)
+        | ureq::Error::Pem(_)
+        | ureq::Error::Der(_)
+        | ureq::Error::TlsRequired => ProbeFailure::TlsFailed,
+        _ => ProbeFailure::ConnectFailed,
+    }
+}
+
+/// Whether an I/O error's text is the system resolver's: getaddrinfo on
+/// macOS and Linux, Winsock on Windows.
+fn unresolved(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    [
+        "failed to lookup address",
+        "nodename nor servname",
+        "name or service not known",
+        "no such host is known",
+        "temporary failure in name resolution",
+        "no address associated with hostname",
+    ]
+    .iter()
+    .any(|words| text.contains(words))
 }
 
 fn failure(error: ureq::Error) -> Failure {
@@ -263,6 +412,8 @@ pub(crate) mod tests {
         pub(crate) line: String,
         /// Header lines, lowercased names.
         pub(crate) headers: Vec<(String, String)>,
+        /// The body, as long as the request's `Content-Length` says.
+        pub(crate) body: Vec<u8>,
     }
 
     impl Seen {
@@ -290,9 +441,17 @@ pub(crate) mod tests {
             let (name, value) = header.split_once(':')?;
             headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
         }
+        let length = headers
+            .iter()
+            .find(|(name, _)| name == "content-length")
+            .and_then(|(_, value)| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).ok()?;
         Some(Seen {
             line: line.trim_end().to_string(),
             headers,
+            body,
         })
     }
 

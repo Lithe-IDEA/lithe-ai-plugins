@@ -29,7 +29,7 @@
 | `claude-latest-version` | AI 管理窗口的 Agent 页问 Claude Code CLI 的最新版本（按 Claude Code 自己的更新来源，走用户的代理和 `NODE_EXTRA_CA_CERTS`），给出发布说明；清单带安装说明页 `install.url` | implemented / pending | implemented / pending | 2026-12-04 macOS 本地后端测试通过（未发布工作区，固定 Core `78e2c8d2`，含 #268）；桌面端还没发布，没有在 Lithe 里运行过 |
 | `claude-session-records` | 会话文件交给 Lithe 统计用量、列出历史、全文搜索，Lithe 要线程时报出子代理线程，要提示范围时报出每次调用这一轮提示所在的行 | implemented / pending | implemented / pending | 2026-12-04 macOS 用本机 830 个真实会话文件经 Core `485e3fba`（含 #276）的会话缓存读取并要提示范围，0 个失败，180125 次调用里 172830 次带提示范围（未发布工作区）；2026-12-04 macOS 用本机 824 个真实会话文件经 Core `53649830` 的会话缓存读取，0 个失败，记下 347 个子代理线程（未发布工作区）；2026-11-28 macOS 用本机 756 个真实会话文件经 Core 会话缓存读取，0 个失败（插件 0.1.0）；当时 Agent Hub（已退役）的宿主端到端测试装上插件 0.2.0 的包，用量页的数字和会话一致；原生窗口和 Windows 未验收 |
 | `claude-agent-library` | Lithe 的 Agent 资源库读到 Claude Code 的 MCP 服务器、Hooks 和 Claude Code 插件带来的技能，用户要求时把资源库的 MCP 服务器和 Hook 写进 Claude Code 的配置 | implemented / pending | implemented / pending | 2026-12-04 清单的 `configuration.mcpServers`（stdio、http、sse；`environment`、`headers`）通过 Core `485e3fba` 的清单校验，服务器的变量和请求头连值读写，本机真实配置核对值只作为 `value` 出现（未发布工作区）；2026-12-04 清单的 `configuration.hooks` 通过 Core `485e3fba`（含 #272 和 #279）的清单校验，声明的事件都在 `hookEvents` 里（未发布工作区）；2026-11-29 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值、原样改写逐字节不变（插件 0.6.0）；宿主的资源库界面还没合入，没有在 Lithe 里运行过 |
-| `claude-providers` | Lithe 的 AI 管理窗口读到 Claude Code 的模型、推理强度、速度、`/model` 菜单、当前供应商、内置供应商和 `ANTHROPIC_BASE_URL` 自定义接口、登录账号，用 Anthropic 自己的接口时列出别名、订阅带来的额外模型和用户的菜单行，用户要求时换模型、推理强度、速度和菜单里的模型；Lithe 记保存的供应商列表，切换时写 `env` 的地址、密钥和模型，密钥存进本插件的系统凭据、只写不读回 | implemented / pending | implemented / pending | 2026-12-04 macOS 本地后端测试通过（未发布工作区，固定 Core `53649830`）；本机 `.claude.json` 只读核对：缓存 1 行额外模型，和内置阵容同一个模型，不另列；列出模型和换推理强度、速度、菜单的桌面端还没发布，没有在 Lithe 里运行过 |
+| `claude-providers` | Lithe 的 AI 管理窗口读到 Claude Code 的模型、推理强度、速度、`/model` 菜单、当前供应商、内置供应商和 `ANTHROPIC_BASE_URL` 自定义接口、登录账号，用 Anthropic 自己的接口时列出别名、订阅带来的额外模型和用户的菜单行，用户要求时换模型、推理强度、速度和菜单里的模型；Lithe 记保存的供应商列表，切换时写 `env` 的地址、密钥和模型，密钥存进本插件的系统凭据、只写不读回；加供应商时有 Anthropic Messages 协议预设，用户要求时列出供应商的模型或试连接 | implemented / pending | implemented / pending | 2026-12-05 协议预设和探测的 macOS 本地后端测试通过（未发布工作区，含 Core #266），探测只对本机测试服务器跑过；2026-12-04 macOS 本地后端测试通过（未发布工作区，固定 Core `53649830`）；本机 `.claude.json` 只读核对：缓存 1 行额外模型，和内置阵容同一个模型，不另列；列出模型和换推理强度、速度、菜单的桌面端还没发布，没有在 Lithe 里运行过 |
 
 ## claude-native-session
 
@@ -292,6 +292,7 @@ Core 传 `toolCalls: true` 时（历史分页），`tool_use` 和 `tool_result` 
     和不是 Claude 模型名的模型再看顶层的 `effortLevel`（来源 `user`，只认 low、medium、high、xhigh），否则列出的模型的默认值（来源 `default`）；
     速度：`env.CLAUDE_CODE_DISABLE_FAST_MODE` 打开时是 standard（来源 `environment`），否则顶层 `fastMode`（来源 `user`），否则 standard（来源 `default`）；
   - `modelMenu`：`modelPicker.replaceBuiltInOptions` 为 `true` 时是有行的模型，否则是列出的全部模型；
+  - 预设 `presets` 只有一个协议预设 `anthropic-messages`（名称 Anthropic Messages，不带协议、地址和密钥变量），不列厂商或中转站（[Lithe-core-rust#266](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/266)）；
 - `claude.providers.edit`（在 Core 的暂存副本上改，其余内容、键的顺序和缩进不变；密钥经宿主凭据服务存在本插件命名空间，键名 `provider:<供应商 ID>`）：
   - `addProvider` 有密钥时存凭据，`removeProvider` 删凭据，都不改文件；`updateProvider` 不在用时只改凭据；
   - `setProvider` 到保存的供应商：写 `env.ANTHROPIC_BASE_URL`，存了密钥时写 `env.ANTHROPIC_AUTH_TOKEN`，删掉 `env.ANTHROPIC_API_KEY`，没存密钥时两个密钥变量都删；
@@ -301,7 +302,13 @@ Core 传 `toolCalls: true` 时（历史分页），`tool_use` 和 `tool_result` 
   - `setEffort` 和 CLI 的 `/effort` 一样只写 `modelSettings.<规范名>.effortLevel`，不动顶层的 `effortLevel`（CLI 先读 `modelSettings`，同一个模型不会有两个生效值），规范名不确定时拒绝（`claude.providers.effortNeedsModel`）；`setSpeed` 换成 fast 写 `fastMode: true`，换回 standard 时只在原来是 `true` 时写 `false`；
   - `setModelMenu` 打开 `replaceBuiltInOptions` 并按列出的顺序留下显示的模型的行（没有行的别名和额外模型加一行 `{model, label}`），四个别名和全部额外模型都显示时恢复原样；要藏用户自己写的行时拒绝（`claude.providers.menuRowKept`）；
     修改只拿到 `settings.json`，额外模型用后端内存里最近一次读取的结果（Core 改之前总会先读）；没读过时照样写行，但不撤掉替换；
-- 令牌、密钥、请求头的值和带凭据的地址都不输出，密钥只写不读回：不进回答、错误和日志；不打开 `.credentials.json`，不读钥匙串里 Claude Code 的条目和进程环境，不运行 `claude`。
+- `claude.providers.probe`（`probes`：`fetchModels`、`testConnection`）：用户要求时 `GET <地址>/v1/models?limit=1000` 或向 `<地址>/v1/messages`
+  发 `{model, max_tokens: 1, messages: [{role: "user", content: "ping"}]}`，带 `anthropic-version: 2023-06-01`；密钥依次取这次填的、本插件凭据里保存的、
+  `env.ANTHROPIC_BASE_URL` 这个接口的 `ANTHROPIC_AUTH_TOKEN`（以上作为 Bearer）和 `ANTHROPIC_API_KEY`（作为 `x-api-key`），请求头取 `ANTHROPIC_CUSTOM_HEADERS`；
+  不跟随重定向，按状态码归类，只回答分类、状态码、服务器的错误代码和耗时；`firstParty` 没填密钥、云服务商和没有模型的试连接回答 `unsupported`，
+  找不到密钥回答 `noKey`，都不发请求；给的请求头没有值、这个接口也没有时拒绝（`claude.providers.unknownHeader`）；
+- 令牌、密钥、请求头的值和带凭据的地址都不输出，密钥只写不读回：不进回答、错误和日志；不打开 `.credentials.json`，不读钥匙串里 Claude Code 的条目，不运行 `claude`；
+  只有探测读进程环境（代理和证书）、联网。
 
 **证据**：`plugin.json` 的 `agents[].configuration.providers`；`the_manifest_passes_cores_validation` 交给 Core `53649830` 的清单校验，
 核对函数名和修改名单与代码一致，并确认不认识的修改会被拒。`backend/src/providers.rs`：`a_custom_endpoint_reports_its_address_and_only_names`、
@@ -311,17 +318,21 @@ Core 传 `toolCalls: true` 时（历史分页），`tool_use` 和 `tool_result` 
 `changes_claude_code_cannot_hold_are_refused`、`an_unparsable_settings_file_is_shown_but_not_changed`、`every_declared_operation_is_handled`、
 `anthropic_lists_the_aliases_and_the_users_menu_rows`、`effort_speed_and_model_edits_keep_the_rest_of_settings`、`the_clis_menu_follows_the_models_lithe_shows`、
 `the_subscriptions_extra_models_follow_the_aliases`、`hiding_an_extra_model_follows_in_the_clis_menu`、`the_top_level_effort_counts_where_claude_code_reads_it`；
+`backend/src/probe.rs` 的 5 个测试（本机回环测试服务器）：`the_configured_endpoint_lists_models_with_its_token_and_headers`、
+`a_saved_provider_tests_its_model_with_the_key_lithe_keeps`、`an_api_key_goes_as_x_api_key_and_errors_carry_only_the_code`、
+`nothing_is_sent_without_a_key_or_a_request_claude_code_can_make`、`requests_breaking_cores_rules_are_refused`；
 额外模型的去重和先后按 Claude Code 2.1.335 用合成的 `.claude.json` 跑 `initialize` 核对；`real_providers_list_the_subscriptions_extra_models`（默认忽略）只读本机 `.claude.json`，只输出计数，并核对文件一个字节都没变；
 每个回答先过一遍照抄 Core `ProvidersSnapshot::check` 的检查（含 #263 的模型、推理强度、速度和菜单），每次修改后再读一遍，像 Core `ProviderChange::shows_in`（Lithe 记列表时）那样核对改动显示出来；
 凭据用内存里的假实现，密钥只用合成的 `test-key-not-real`，每个回答和错误都核对不含它。
 
 **依赖的宿主能力**：Agent 资源库的模型与供应商（`agents` 0 内的补充 `configuration.providers`，
 [Lithe-core-rust#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248)，密钥和 `listKeptBy` 是 [#249](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/249)，Lithe 桌面端 0.8.25 起包含）；模型清单、推理强度、速度和菜单
-（[#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)，已合入 Core main，还没有发布的桌面端包含它）。
+（[#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)，已合入 Core main，还没有发布的桌面端包含它）；
+预设和探测（[#266](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/266)，已合入 Core main，还没有发布的桌面端包含它）。
 
 **已知限制**：
 
-- 只读用户 `settings.json`，不读项目设置、管理员下发的设置和进程环境，所以在 shell 里 `export` 的 `ANTHROPIC_*`、`CLAUDE_CODE_USE_*` 看不到；
+- 只读用户 `settings.json`，不读项目设置、管理员下发的设置和进程环境（探测只从进程环境取代理和证书），所以在 shell 里 `export` 的 `ANTHROPIC_*`、`CLAUDE_CODE_USE_*` 看不到；
   Claude Code 还按宿主策略选“Cloud gateway”，后端也看不到。
 - 保存的供应商按地址认：`env.ANTHROPIC_BASE_URL` 和某个保存的供应商地址相同才算在用它。不声明 `setProviderEnabled`；切到 Anthropic 以外的内置供应商要打开 `CLAUDE_CODE_USE_*`，插件不做。
 - 换到保存的供应商会删掉用户原来的 `env.ANTHROPIC_API_KEY`（原值在 Core 改文件前的备份里），免得它发到新地址。

@@ -34,7 +34,7 @@ Core 启动和回收进程，用户自己的提示、对话框回答和设置选
 | 回合中补充输入 | 支持 | 回合进行中发送的内容交给 Pi 的 `steer`；Pi 接受后才显示为已接受 |
 | 执行命令 | 支持 | Core 支持时，`bash`、`powershell`、`shell` 等执行类工具的命令行随工具调用显示 |
 | 模型与思考等级 | 支持 | 模型列表来自 `get_available_models`，思考等级来自 `get_available_thinking_levels` |
-| 模型与供应商 | 支持 | 读写 `models.json` 里的自定义供应商，以及 `settings.json` 里的默认模型和默认供应商；密钥只写入，不回显。`models.json` 的 `//` 注释和尾逗号照 Pi 的规则读取，修改时保留（见“配置文件的写法”） |
+| 模型与供应商 | 支持 | 读写 `models.json` 里的自定义供应商，以及 `settings.json` 里的默认模型和默认供应商；密钥只写入，不回显。`models.json` 的 `//` 注释和尾逗号照 Pi 的规则读取，修改时保留（见“配置文件的写法”）。加供应商时有四个协议预设：OpenAI Chat Completions（`openai-completions`）、OpenAI Responses（`openai-responses`）、Anthropic Messages（`anthropic-messages`）、Google Gemini（`google-generative-ai`），地址和密钥由用户填；不列厂商或中转站。用户要求时，插件替他列出供应商提供的模型，或按供应商的协议发一个最小的请求试连接，只回答结果分类、状态码和服务器的错误代码（见“已知限制”） |
 | 模型列表 | 部分 | 默认供应商是 `models.json` 里的自定义供应商时，列出它的模型、各自可用的思考等级和上下文长度；内置供应商不列（见“已知限制”） |
 | 默认思考等级 | 支持 | 读写 `settings.json` 的 `defaultThinkingLevel`，模型有自己的 `modelThinkingLevels` 条目时读写该条目 |
 | 速度 | 不适用 | Pi 没有速度设置 |
@@ -84,6 +84,16 @@ Core 启动和回收进程，用户自己的提示、对话框回答和设置选
 - **供应商密钥只写入，不读取。** `auth.json`（Pi 的登录凭据）从不打开。`apiKey` 为
   `!命令` 的，Lithe 不执行命令，也不显示其结果；`$NAME` 只显示变量名。Pi 没有供应商的启用开关，
   所以没有启用和停用。
+- **获取模型和测试连接只在用户要求时联网，只发 Pi 会发的请求。** `pi.providers.probe` 按供应商的 `api` 照 pi-ai 1.8.0
+  的写法发一个请求：OpenAI 两种协议是 `GET <baseUrl>/models`，以及 `POST <baseUrl>/chat/completions`（`max_completion_tokens`，
+  `compat.maxTokensField` 是 `max_tokens` 时用它）或 `POST <baseUrl>/responses`，最多 16 个输出令牌；Anthropic 是
+  `GET <baseUrl>/v1/models` 和 `POST <baseUrl>/v1/messages`（`x-api-key`，`sk-ant-oat` 令牌作为 Bearer，带 `anthropic-version`）；
+  Gemini 是 `GET <baseUrl>/models` 和 `POST <baseUrl>/models/<模型>:generateContent`（`x-goog-api-key`），后两种最多 1 个输出令牌。
+  `authHeader: true` 时另带 Bearer。密钥依次取这次填的、`apiKey` 指向的环境变量（没设就是 `noKey`，什么都不发）、写在
+  `apiKey` 里的值；`!命令` 形式的密钥或请求头从不执行，回答 `unsupported`。测试连接的模型用这次给的，没给时默认供应商用
+  `defaultModel`，否则用 `models.json` 里它的第一个模型。不跟随重定向；代理和证书与最新版本检查相同（`HTTPS_PROXY`、
+  `settings.json` 的 `httpProxy`、`NODE_EXTRA_CA_CERTS`、`NO_PROXY`）。密钥、请求头的值和服务器的消息不进回答、错误和日志；
+  `auth.json` 仍不打开，所以用 Pi 登录的内置供应商不能在 Lithe 里探测。
 - **扩展对话框的超时不单独计时。** Pi 可能按请求里的 `timeout` 自己选用默认值；
   此时再回答，Pi 会忽略，Lithe 的授权卡片会留到本回合结束。
 - **带注释的 `models.json` 个别修改会被拒绝。** 插件改完后按 Pi 的方式重新读一遍，结果不完全
@@ -173,7 +183,8 @@ Lithe 读取服务器名、命令、参数、URL，以及 stdio 服务器 `env` 
   （[#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)）、插件注入的模型列表、思考等级和速度
   （[#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)），以及回答 CLI 最新版本的 `latestVersion`
   和安装说明页 `install.url`（[#268](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/268)；Pi 问 `https://pi.dev/api/latest-version`，设了 `PI_OFFLINE` 时不问）。已发布的 Lithe 桌面端都还没有这三项
-  （`desktop-v0.8.26` 固定的是 Core `362cb813`），需要用这个或更新的 Core 构建的宿主。
+  （`desktop-v0.8.26` 固定的是 Core `362cb813`），需要用这个或更新的 Core 构建的宿主。供应商的协议预设和获取模型、测试连接
+  （[#266](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/266)）也在这个 Core 提交里。
 - Pi 1.7.0 的 RPC 协议。插件使用 `get_state`、`get_available_models`、`set_model`、
   `get_available_thinking_levels`、`set_thinking_level`、`prompt`、`steer`、`abort` 和扩展 UI 响应。
 - Pi 1.8.0 的 `models.json` 和 `settings.json`：模型列表、思考等级的取值和优先级、内置供应商 ID
