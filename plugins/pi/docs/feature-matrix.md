@@ -20,6 +20,7 @@
 | 模型选择 | 支持 | `get_available_models` / `set_model` |
 | 模型与供应商 | 支持 | `models.json` 的供应商、`settings.json` 的默认模型与供应商；密钥只写入 |
 | 协议预设 | 支持 | 加供应商时的四个协议预设，协议名照 pi-ai 1.8.0 的 `KnownApi`：`openai-completions`、`openai-responses`、`anthropic-messages`、`google-generative-ai`；不带地址和密钥，不列厂商或中转站（Lithe-core-rust#266） |
+| 获取模型 / 测试连接 | 支持 | `pi.providers.probe`（`fetchModels`、`testConnection`，Lithe-core-rust#266）：用户要求时按供应商的 `api` 发 Pi 会发的请求（`<base>/models`、`/chat/completions`、`/responses`，Anthropic 的 `/v1/models`、`/v1/messages`，Gemini 的 `/models`、`/models/<模型>:generateContent`），只回答分类、状态码、服务器的错误代码和耗时；`!命令` 形式的密钥或请求头不执行，回答 `unsupported`；变量没设回答 `noKey`；不跟随重定向，代理和证书同最新版本检查（2026-12-05 本地后端测试对本机测试服务器通过，桌面端未发布） |
 | 模型列表（设置） | 部分 | 默认供应商是 `models.json` 的自定义供应商时列出它的模型、可用等级和上下文长度；内置供应商不列 |
 | 思考等级 | 支持 | `get_available_thinking_levels` / `set_thinking_level` |
 | 默认思考等级（设置） | 支持 | `modelThinkingLevels` 的模型条目，否则 `defaultThinkingLevel`；其他内容原样保留 |

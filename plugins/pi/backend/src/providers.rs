@@ -132,7 +132,7 @@ fn unknown_provider() -> FunctionError {
 
 /// A provider ID or header name: 1–128 bytes of ASCII letters, digits, `-`,
 /// `_` and `.`.
-fn identifier(name: &str) -> bool {
+pub(crate) fn identifier(name: &str) -> bool {
     (1..=128).contains(&name.len())
         && name
             .bytes()
@@ -156,7 +156,7 @@ fn presets() -> Vec<Value> {
 
 /// A protocol name Pi takes as `api`: 1–64 bytes of ASCII letters, digits,
 /// `-`, `_`, `.` and `+`.
-fn api_name(name: &str) -> bool {
+pub(crate) fn api_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()
@@ -165,7 +165,7 @@ fn api_name(name: &str) -> bool {
 
 /// An environment variable name: an ASCII letter or `_`, then ASCII letters,
 /// digits and `_`, at most 128 bytes.
-fn environment_name(name: &str) -> bool {
+pub(crate) fn environment_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     let Some(first) = bytes.next() else {
         return false;
@@ -186,7 +186,7 @@ pub(crate) fn model_name(name: &str) -> bool {
 /// An endpoint Lithe may show and Pi may use: `http` or `https` with a host,
 /// no credentials, query or fragment, no space or control character, at most
 /// 2048 bytes. Anything else may carry a secret and is not reported.
-fn endpoint(url: &str) -> bool {
+pub(crate) fn endpoint(url: &str) -> bool {
     let Some(rest) = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
@@ -203,7 +203,7 @@ fn endpoint(url: &str) -> bool {
 }
 
 /// The variable a `$NAME` or `${NAME}` key names.
-fn variable_reference(value: &str) -> Option<&str> {
+pub(crate) fn variable_reference(value: &str) -> Option<&str> {
     let name = value
         .strip_prefix("${")
         .and_then(|rest| rest.strip_suffix('}'))
@@ -255,7 +255,10 @@ fn read_file(path: &Path) -> Result<String, FunctionError> {
 }
 
 /// A declared file as a JSON object; `None` when Core did not pass the file.
-fn object_of(params: &Value, id: &str) -> Result<Option<Map<String, Value>>, FunctionError> {
+pub(crate) fn object_of(
+    params: &Value,
+    id: &str,
+) -> Result<Option<Map<String, Value>>, FunctionError> {
     let Some((path, exists)) = declared_file(params, id)? else {
         return Ok(None);
     };

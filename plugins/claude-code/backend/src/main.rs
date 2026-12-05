@@ -21,6 +21,7 @@ mod latest_version;
 mod launch;
 mod models;
 mod network;
+mod probe;
 mod providers;
 mod records;
 mod session;
@@ -78,6 +79,15 @@ fn backend() -> Result<Backend, SdkError> {
         .function(providers::READ, move |params, _| reader.read(&params))?
         .function(providers::EDIT, move |params, context| {
             editor.edit(&params, &context.credentials())
+        })?
+        // Only when the user asks to list models or test a provider.
+        .function(probe::FUNCTION, |params, context| {
+            context.check_cancelled()?;
+            probe::probe(
+                &params,
+                &|name| std::env::var(name).ok(),
+                &context.credentials(),
+            )
         })?
         // Core asks at most every six hours, or when the user checks.
         .function(latest_version::FUNCTION, |params, context| {
@@ -176,6 +186,8 @@ mod tests {
             library["providers"]["operations"],
             json!(providers::OPERATIONS)
         );
+        assert_eq!(library["providers"]["probe"], probe::FUNCTION);
+        assert_eq!(library["providers"]["probes"], json!(probe::PROBES));
         // 资源库的通用 Hook 事件都写成 Claude Code 运行的事件（read 的 hookEvents），
         // 不然 Core 写入时以 unsupportedEvent 拒绝；Core 不认识的通用事件过不了校验。
         let events = library["hooks"]["events"].as_object().expect("hook events");

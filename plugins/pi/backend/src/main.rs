@@ -21,6 +21,7 @@ mod latest_version;
 mod launch;
 mod models;
 mod network;
+mod probe;
 mod providers;
 mod records;
 mod session;
@@ -69,6 +70,12 @@ fn backend() -> Result<Backend, SdkError> {
         })?
         .function(providers::READ, |params, _| providers::read(&params))?
         .function(providers::EDIT, |params, _| providers::edit(&params))?
+        // Core calls it only when the user asks to list models or test a
+        // provider; nothing of the request or the answer is logged.
+        .function(probe::FUNCTION, |params, context| {
+            context.check_cancelled()?;
+            probe::probe(&params, &|name| std::env::var(name).ok())
+        })?
         // Core asks at most every six hours, or when the user checks.
         .function(latest_version::FUNCTION, |params, context| {
             context.check_cancelled()?;
@@ -188,6 +195,8 @@ mod tests {
             .map(|operation| operation.as_str().expect("operation"))
             .collect();
         assert_eq!(operations, providers::OPERATIONS);
+        assert_eq!(providers["probe"], probe::FUNCTION);
+        assert_eq!(providers["probes"], json!(probe::PROBES));
         let package = concat!(env!("CARGO_MANIFEST_DIR"), "/../io.github.lithe-idea.pi");
         for key in ["path", "darkPath"] {
             let file = agent["icon"][key].as_str().expect("icon file");

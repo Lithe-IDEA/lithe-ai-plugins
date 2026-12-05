@@ -136,7 +136,9 @@
             "setModel",
             "setEffort",
             "setProvider"
-          ]
+          ],
+          "probe": "pi.providers.probe",
+          "probes": ["fetchModels", "testConnection"]
         }
       }
     }
