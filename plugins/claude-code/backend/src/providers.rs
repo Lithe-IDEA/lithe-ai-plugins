@@ -431,6 +431,13 @@ fn read_with_extras(params: &Value) -> Result<(Value, Option<Vec<models::Extra>>
         && !settings.contains_key("apiKeyHelper");
     answer.insert("provider".into(), current);
     answer.insert("providers".into(), providers.into());
+    // 预设只有协议预设，不列厂商或中转站。Claude Code 只说 Anthropic Messages，
+    // 也不给协议起名字，所以只有这一个，不带协议、地址：由用户填端点，密钥
+    // 存进本插件的凭据（`listKeptBy: "lithe"` 的供应商不带密钥变量）。
+    answer.insert(
+        "presets".into(),
+        json!([{ "id": "anthropic-messages", "name": "Anthropic Messages" }]),
+    );
     answer.insert("profiles".into(), json!([]));
     if signed_in {
         if let Some(label) = state.as_ref().and_then(account_label) {
@@ -1200,9 +1207,22 @@ mod tests {
                 "speed",
                 "modelMenu",
                 "targets",
+                "presets",
             ],
         );
         assert_eq!(answer["format"], "litheAgentProviders");
+        // Core 对预设的规则里本插件会用到的：ID 合供应商 ID 规则且不重复、有
+        // 名字；`listKeptBy: "lithe"` 的预设不带密钥变量。
+        let mut preset_ids = std::collections::BTreeSet::new();
+        for preset in answer["presets"].as_array().map_or(&[][..], Vec::as_slice) {
+            known(
+                preset,
+                &["id", "name", "baseUrl", "model", "keysUrl", "kind"],
+            );
+            let id = preset["id"].as_str().expect("id");
+            assert!(provider_id(id) && preset_ids.insert(id.to_string()), "{id}");
+            assert!(name_ok(preset["name"].as_str().expect("name")));
+        }
         assert_eq!(answer["version"], 0);
         if !answer["model"].is_null() {
             known(&answer["model"], &["id", "source"]);
@@ -1421,6 +1441,11 @@ mod tests {
         );
         // 用的不是自己登录的账号，就不给账号。
         assert!(answer.get("account").is_none());
+        // 只有 Anthropic Messages 这一个协议预设。
+        assert_eq!(
+            answer["presets"],
+            json!([{ "id": "anthropic-messages", "name": "Anthropic Messages" }])
+        );
         let text = answer.to_string();
         for secret in [
             "synthetic-token-value",

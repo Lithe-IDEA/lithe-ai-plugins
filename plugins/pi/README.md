@@ -34,7 +34,7 @@ Core 启动和回收进程，用户自己的提示、对话框回答和设置选
 | 回合中补充输入 | 支持 | 回合进行中发送的内容交给 Pi 的 `steer`；Pi 接受后才显示为已接受 |
 | 执行命令 | 支持 | Core 支持时，`bash`、`powershell`、`shell` 等执行类工具的命令行随工具调用显示 |
 | 模型与思考等级 | 支持 | 模型列表来自 `get_available_models`，思考等级来自 `get_available_thinking_levels` |
-| 模型与供应商 | 支持 | 读写 `models.json` 里的自定义供应商，以及 `settings.json` 里的默认模型和默认供应商；密钥只写入，不回显。`models.json` 的 `//` 注释和尾逗号照 Pi 的规则读取，修改时保留（见“配置文件的写法”） |
+| 模型与供应商 | 支持 | 读写 `models.json` 里的自定义供应商，以及 `settings.json` 里的默认模型和默认供应商；密钥只写入，不回显。`models.json` 的 `//` 注释和尾逗号照 Pi 的规则读取，修改时保留（见“配置文件的写法”）。加供应商时有四个协议预设：OpenAI Chat Completions（`openai-completions`）、OpenAI Responses（`openai-responses`）、Anthropic Messages（`anthropic-messages`）、Google Gemini（`google-generative-ai`），地址和密钥由用户填；不列厂商或中转站 |
 | 模型列表 | 部分 | 默认供应商是 `models.json` 里的自定义供应商时，列出它的模型、各自可用的思考等级和上下文长度；内置供应商不列（见“已知限制”） |
 | 默认思考等级 | 支持 | 读写 `settings.json` 的 `defaultThinkingLevel`，模型有自己的 `modelThinkingLevels` 条目时读写该条目 |
 | 速度 | 不适用 | Pi 没有速度设置 |

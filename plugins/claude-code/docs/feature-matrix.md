@@ -292,6 +292,7 @@ Core 传 `toolCalls: true` 时（历史分页），`tool_use` 和 `tool_result` 
     和不是 Claude 模型名的模型再看顶层的 `effortLevel`（来源 `user`，只认 low、medium、high、xhigh），否则列出的模型的默认值（来源 `default`）；
     速度：`env.CLAUDE_CODE_DISABLE_FAST_MODE` 打开时是 standard（来源 `environment`），否则顶层 `fastMode`（来源 `user`），否则 standard（来源 `default`）；
   - `modelMenu`：`modelPicker.replaceBuiltInOptions` 为 `true` 时是有行的模型，否则是列出的全部模型；
+  - 预设 `presets` 只有一个协议预设 `anthropic-messages`（名称 Anthropic Messages，不带协议、地址和密钥变量），不列厂商或中转站（[Lithe-core-rust#266](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/266)）；
 - `claude.providers.edit`（在 Core 的暂存副本上改，其余内容、键的顺序和缩进不变；密钥经宿主凭据服务存在本插件命名空间，键名 `provider:<供应商 ID>`）：
   - `addProvider` 有密钥时存凭据，`removeProvider` 删凭据，都不改文件；`updateProvider` 不在用时只改凭据；
   - `setProvider` 到保存的供应商：写 `env.ANTHROPIC_BASE_URL`，存了密钥时写 `env.ANTHROPIC_AUTH_TOKEN`，删掉 `env.ANTHROPIC_API_KEY`，没存密钥时两个密钥变量都删；

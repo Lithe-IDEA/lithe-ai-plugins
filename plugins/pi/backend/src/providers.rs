@@ -139,6 +139,21 @@ fn identifier(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+/// The presets Lithe offers when the user adds a provider: one for each basic
+/// protocol Pi speaks, by pi-ai 1.8.0's `KnownApi` names, without an address
+/// or a key, which the user gives. No vendor or relay is listed.
+fn presets() -> Vec<Value> {
+    [
+        ("openai-completions", "OpenAI Chat Completions"),
+        ("openai-responses", "OpenAI Responses"),
+        ("anthropic-messages", "Anthropic Messages"),
+        ("google-generative-ai", "Google Gemini"),
+    ]
+    .into_iter()
+    .map(|(api, name)| json!({ "id": api, "name": name, "protocol": api }))
+    .collect()
+}
+
 /// A protocol name Pi takes as `api`: 1–64 bytes of ASCII letters, digits,
 /// `-`, `_`, `.` and `+`.
 fn api_name(name: &str) -> bool {
@@ -358,6 +373,7 @@ pub fn read(params: &Value) -> Result<Value, FunctionError> {
         }
     }
     answer.insert("providers".into(), providers.into());
+    answer.insert("presets".into(), presets().into());
     answer.insert("models".into(), listed.into());
     answer.insert("efforts".into(), models::efforts().into());
     Ok(Value::Object(answer))
@@ -718,6 +734,22 @@ mod tests {
         assert_eq!(answer["model"]["id"], "model-a");
         assert_eq!(answer["provider"]["id"], "lab");
         assert_eq!(answer["targets"]["providers"], MODELS);
+        // Only the four basic protocols, no vendor.
+        let protocols: Vec<&str> = answer["presets"]
+            .as_array()
+            .expect("presets")
+            .iter()
+            .map(|preset| preset["protocol"].as_str().expect("protocol"))
+            .collect();
+        assert_eq!(
+            protocols,
+            [
+                "openai-completions",
+                "openai-responses",
+                "anthropic-messages",
+                "google-generative-ai"
+            ]
+        );
     }
 
     #[test]
@@ -915,9 +947,20 @@ mod tests {
                 "efforts",
                 "effort",
                 "targets",
+                "presets",
             ],
         );
         assert_eq!(answer["format"], "litheAgentProviders");
+        // Core's preset rules for what this plugin answers: an ID by the
+        // provider ID rule, unique, a name, and a protocol Pi takes.
+        let mut preset_ids = std::collections::BTreeSet::new();
+        for preset in answer["presets"].as_array().map_or(&[][..], Vec::as_slice) {
+            known(preset, &["id", "name", "protocol"]);
+            let id = preset["id"].as_str().expect("id");
+            assert!(identifier(id) && preset_ids.insert(id.to_string()), "{id}");
+            assert!(!preset["name"].as_str().expect("name").is_empty());
+            assert!(api_name(preset["protocol"].as_str().expect("protocol")));
+        }
         let level = |id: &str| {
             !id.is_empty()
                 && id.len() <= 64
