@@ -52,7 +52,7 @@ pub const UNREADABLE_CERTIFICATES: &str = "latestVersion.unreadableCertificates"
 /// The `format` of a latest-version answer.
 const FORMAT: &str = "litheAgentLatestVersion";
 /// Sent with every request, as the places ask clients to name themselves.
-const USER_AGENT: &str = concat!("lithe-claude-code-plugin/", env!("CARGO_PKG_VERSION"));
+pub(crate) const USER_AGENT: &str = concat!("lithe-claude-code-plugin/", env!("CARGO_PKG_VERSION"));
 /// Where Claude Code's changes are written, version by version.
 const RELEASE_NOTES: &str = "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md";
 /// The largest settings file read.
@@ -264,20 +264,7 @@ pub fn latest_version(
     if env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").is_some_and(|value| truthy(&value)) {
         return Err(disabled());
     }
-    let first = |names: &[&str]| names.iter().find_map(|name| env(name));
-    let extra_roots = match env("NODE_EXTRA_CA_CERTS") {
-        Some(path) => network::certificates(Path::new(path.trim())).unwrap_or_else(|_| {
-            degraded.push(UNREADABLE_CERTIFICATES);
-            Vec::new()
-        }),
-        None => Vec::new(),
-    };
-    let network = Network {
-        proxy: first(&["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"])
-            .map(|proxy| proxy.trim().to_string()),
-        no_proxy: first(&["no_proxy", "NO_PROXY"]).unwrap_or_default(),
-        extra_roots,
-    };
+    let network = network_of(&env, &mut degraded);
     let channel = settings.channel.unwrap_or(Channel::Latest);
     let source = source(tool_path.as_deref());
     let url = match source {
@@ -361,6 +348,30 @@ pub fn is_version(version: &str) -> bool {
         && version
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+}
+
+/// The proxy and certificates Claude Code would use, from `env`: the
+/// variables of its environment, else of the `env` of its settings, blank
+/// ones left out. A certificate file that cannot be read is skipped, as
+/// Claude Code skips it, and reported in `degraded`.
+pub(crate) fn network_of(
+    env: &dyn Fn(&str) -> Option<String>,
+    degraded: &mut Vec<&'static str>,
+) -> Network {
+    let first = |names: &[&str]| names.iter().find_map(|name| env(name));
+    let extra_roots = match env("NODE_EXTRA_CA_CERTS") {
+        Some(path) => network::certificates(Path::new(path.trim())).unwrap_or_else(|_| {
+            degraded.push(UNREADABLE_CERTIFICATES);
+            Vec::new()
+        }),
+        None => Vec::new(),
+    };
+    Network {
+        proxy: first(&["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"])
+            .map(|proxy| proxy.trim().to_string()),
+        no_proxy: first(&["no_proxy", "NO_PROXY"]).unwrap_or_default(),
+        extra_roots,
+    }
 }
 
 #[cfg(test)]

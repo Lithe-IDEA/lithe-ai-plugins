@@ -163,7 +163,9 @@
             "setSpeed",
             "setModelMenu"
           ],
-          "listKeptBy": "lithe"
+          "listKeptBy": "lithe",
+          "probe": "claude.providers.probe",
+          "probes": ["fetchModels", "testConnection"]
         }
       }
     }
