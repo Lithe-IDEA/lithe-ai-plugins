@@ -32,9 +32,18 @@
 //!   回答里只有 `keySet`，说明表里有没有非空的密钥。
 //!
 //! 密钥、请求头值和查询参数值一律不读出：`env_key` 只回答变量名，
-//! `http_headers`、`env_http_headers` 只回答请求头名，`query_params` 只回答
-//! 参数名；`env_http_headers` 指向的变量名放进 `environmentNames`。带用户名、
-//! 密码、查询串或片段的地址不回答。后端从不打开 `auth.json`。
+//! `http_headers`、`env_http_headers` 只回答请求头名（`headers`：写了值的
+//! 标 `valueSet`，取自环境变量的带上变量名），`query_params` 只回答参数名；
+//! `env_http_headers` 指向的变量名放进 `environmentNames`。带用户名、密码、
+//! 查询串或片段的地址不回答。后端从不打开 `auth.json`。
+//!
+//! - 请求头可以在 Lithe 里改（清单声明 `editsHeaders`）：加、改供应商时带上
+//!   `headers`，就是改完之后的整组请求头。给了值的写进 `http_headers`（同名的
+//!   `env_http_headers` 一并去掉），没给值的原样留着（不管原来在哪张表），
+//!   没列出的从两张表里都删掉；不带 `headers` 的修改不碰请求头。
+//! - 预设（`presets`）只有协议预设，不列厂商或中转站。Codex 只说 OpenAI
+//!   Responses，所以只有一个 `openai-responses`：不带地址，由用户填端点；也不带
+//!   密钥变量，在 Lithe 里填的密钥写进 `experimental_bearer_token`。
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -42,7 +51,7 @@ use std::path::{Path, PathBuf};
 
 use lithe_plugin_sdk::FunctionError;
 use serde_json::{json, Map, Value};
-use toml_edit::{DocumentMut, Item, Table, TableLike};
+use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike};
 
 use crate::configuration::{
     check_agent, display_name, given_files, implicit_table, invalid_file, invalid_params, name_ok,
@@ -73,14 +82,14 @@ const SPEED: &str = "service_tier";
 /// 供应商表里直接写密钥的键：Codex 把它的值作为 `Authorization: Bearer`
 /// 请求头发送（`codex-rs/model-provider-info/src/lib.rs`）。`env_key` 优先于
 /// 它，`auth`、`aws` 不能和它同时写。
-const BEARER_TOKEN: &str = "experimental_bearer_token";
+pub(crate) const BEARER_TOKEN: &str = "experimental_bearer_token";
 /// Core 对密钥的限制：1–1024 字节，没有控制字符。
-const MAX_KEY_BYTES: usize = 1024;
+pub(crate) const MAX_KEY_BYTES: usize = 1024;
 
 /// Codex 不写 `model_provider` 时用的供应商。
-const DEFAULT_PROVIDER: &str = "openai";
+pub(crate) const DEFAULT_PROVIDER: &str = "openai";
 /// Codex 认得的唯一线路协议。
-const RESPONSES: &str = "responses";
+pub(crate) const RESPONSES: &str = "responses";
 /// 配置档文件名的后缀。
 const PROFILE_SUFFIX: &str = ".config.toml";
 /// 一个配置档文件最多读这么多；更大的配置档只列名字。
@@ -93,6 +102,22 @@ const MAX_PROFILES: usize = 64;
 const MAX_NAMES: usize = 64;
 const MAX_ID_BYTES: usize = 128;
 const MAX_URL_BYTES: usize = 2048;
+const MAX_HEADERS: usize = 64;
+const MAX_HEADER_VALUE_BYTES: usize = 8192;
+
+/// HTTP 客户端自己设置的请求头（小写）：Core 不收这些名字，回答里不出现，
+/// 修改里也不接受。
+const CLIENT_HEADERS: [&str; 9] = [
+    "host",
+    "connection",
+    "content-length",
+    "transfer-encoding",
+    "proxy-authorization",
+    "proxy-connection",
+    "upgrade",
+    "trailer",
+    "te",
+];
 
 /// 内置供应商：ID、名字，以及地址不靠配置时的默认地址。
 ///
@@ -100,7 +125,7 @@ const MAX_URL_BYTES: usize = 2048;
 /// 这里按它们连接的本地程序显示为 Ollama 和 LM Studio。它们的默认端口可以
 /// 被 `CODEX_OSS_PORT`、`CODEX_OSS_BASE_URL` 改掉，那是 Codex 进程的环境，
 /// 后端看不到，所以只回答默认地址。
-const BUILT_IN: [(&str, &str, Option<&str>); 6] = [
+pub(crate) const BUILT_IN: [(&str, &str, Option<&str>); 6] = [
     ("openai", "OpenAI", None),
     ("amazon-bedrock", "Amazon Bedrock", None),
     ("gcp", "Google Cloud Vertex AI", None),
@@ -165,6 +190,13 @@ fn key_not_allowed() -> FunctionError {
     )
 }
 
+pub(crate) fn unknown_header() -> FunctionError {
+    refusal(
+        "codex.providers.unknownHeader",
+        "A header without a value is not one the provider has.",
+    )
+}
+
 fn in_use() -> FunctionError {
     refusal(
         "codex.providers.inUse",
@@ -194,6 +226,18 @@ pub(crate) fn environment_name(name: &str) -> bool {
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && name.len() <= MAX_ID_BYTES
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// 供应商的请求头名：供应商 ID 的规则，且不是 HTTP 客户端自己设置的。
+pub(crate) fn header_name(name: &str) -> bool {
+    provider_id(name) && !CLIENT_HEADERS.contains(&name.to_ascii_lowercase().as_str())
+}
+
+/// 请求头的值：1–8192 字节，没有控制字符和换行。
+pub(crate) fn header_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_HEADER_VALUE_BYTES
+        && !value.chars().any(char::is_control)
 }
 
 /// 可以回答的接口地址：`http` 或 `https`，有主机，没有用户名、密码、查询串
@@ -260,11 +304,9 @@ fn provider_answer(
     if key_set || !built_in {
         provider.insert("keySet".into(), key_set.into());
     }
-    let mut headers = Vec::new();
-    key_names(&entry["http_headers"], &mut headers);
-    key_names(&entry["env_http_headers"], &mut headers);
+    let headers = header_answers(entry);
     if !headers.is_empty() {
-        provider.insert("headerNames".into(), headers.into());
+        provider.insert("headers".into(), headers.into());
     }
     // `env_http_headers` 的值是变量名，不是请求头的值。
     for variable in entry["env_http_headers"]
@@ -291,6 +333,53 @@ fn provider_answer(
         },
     );
     Value::Object(provider)
+}
+
+/// 供应商的请求头：`http_headers` 里写了值的标 `valueSet`，
+/// `env_http_headers` 取值的带上变量名；两张表里同名（不分大小写）的合成一个，
+/// 最多 64 个。HTTP 客户端自己设置的请求头 Core 不收，不回答；值一律不读出。
+fn header_answers(entry: &Value) -> Vec<Value> {
+    let mut answers: Vec<Map<String, Value>> = Vec::new();
+    for (table, from_environment) in [("http_headers", false), ("env_http_headers", true)] {
+        for (name, value) in entry[table].as_object().into_iter().flatten() {
+            if !header_name(name) {
+                continue;
+            }
+            let index = match answers.iter().position(|header| {
+                header["name"]
+                    .as_str()
+                    .is_some_and(|known| known.eq_ignore_ascii_case(name))
+            }) {
+                Some(index) => index,
+                None if answers.len() < MAX_HEADERS => {
+                    let mut header = Map::new();
+                    header.insert("name".into(), name.as_str().into());
+                    answers.push(header);
+                    answers.len() - 1
+                }
+                None => continue,
+            };
+            let header = &mut answers[index];
+            match value.as_str() {
+                Some(variable) if from_environment => {
+                    if environment_name(variable) {
+                        header.insert("variable".into(), variable.into());
+                    }
+                }
+                Some(value) if !value.is_empty() => {
+                    header.insert("valueSet".into(), true.into());
+                }
+                _ => {}
+            }
+        }
+    }
+    answers.into_iter().map(Value::Object).collect()
+}
+
+/// 预设：Codex 只说 OpenAI Responses 协议，所以只有这一个协议预设，不带
+/// 地址，由用户填自己的端点。不列厂商或中转站。
+pub(crate) fn presets() -> Vec<Value> {
+    vec![json!({ "id": "openai-responses", "name": "OpenAI Responses", "protocol": RESPONSES })]
 }
 
 /// 用户配置的供应商显示的名字：`name`，没写或不合规则时用 ID。
@@ -450,6 +539,8 @@ pub fn read(params: &Value, places: &Places) -> Result<Value, FunctionError> {
             .into(),
     );
 
+    answer.insert("presets".into(), presets().into());
+
     // 清单是 OpenAI 的模型：只在用 OpenAI 自己的接口时列出。
     let catalog = Catalog::load(places.codex.as_deref());
     let official = config
@@ -559,9 +650,57 @@ enum Key {
     Clear,
 }
 
+/// 修改里的一个请求头：名字，和新值（没有就留着原来的值）。值只在内存里，
+/// 不进回答、错误和日志。
+struct HeaderInput {
+    name: String,
+    value: Option<String>,
+}
+
+impl HeaderInput {
+    /// 修改里的 `headers`：没有是 `None`（不碰请求头），有就是改完之后的
+    /// 整组请求头，名字不分大小写不重复，最多 64 个。
+    fn list(headers: &Value) -> Result<Option<Vec<Self>>, FunctionError> {
+        let items = match headers {
+            Value::Null => return Ok(None),
+            Value::Array(items) if items.len() <= MAX_HEADERS => items,
+            _ => return Err(invalid_params()),
+        };
+        let mut seen = BTreeSet::new();
+        let mut list = Vec::with_capacity(items.len());
+        for item in items {
+            let object = item.as_object().ok_or_else(invalid_params)?;
+            // Core 读回的 `valueSet` 可以原样带回来，不算数。
+            if object
+                .keys()
+                .any(|key| !["name", "value", "valueSet"].contains(&key.as_str()))
+            {
+                return Err(invalid_params());
+            }
+            let name = item["name"]
+                .as_str()
+                .filter(|name| header_name(name))
+                .ok_or_else(invalid_params)?;
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return Err(invalid_params());
+            }
+            let value = match &item["value"] {
+                Value::Null => None,
+                Value::String(value) if header_value(value) => Some(value.clone()),
+                _ => return Err(invalid_params()),
+            };
+            list.push(Self {
+                name: name.to_string(),
+                value,
+            });
+        }
+        Ok(Some(list))
+    }
+}
+
 enum Change {
-    Add(Provider, Key),
-    Update(Provider, Key),
+    Add(Provider, Key, Option<Vec<HeaderInput>>),
+    Update(Provider, Key, Option<Vec<HeaderInput>>),
     Remove(String),
     /// 换模型，可以同时换推理强度和速度。
     Model {
@@ -613,12 +752,20 @@ impl Change {
         };
         match change["op"].as_str() {
             Some("addProvider") => {
-                only(&["provider", "key"])?;
-                Ok(Self::Add(Provider::of(&change["provider"])?, key()?))
+                only(&["provider", "key", "headers"])?;
+                Ok(Self::Add(
+                    Provider::of(&change["provider"])?,
+                    key()?,
+                    HeaderInput::list(&change["headers"])?,
+                ))
             }
             Some("updateProvider") => {
-                only(&["provider", "key", "clearKey"])?;
-                Ok(Self::Update(Provider::of(&change["provider"])?, key()?))
+                only(&["provider", "key", "clearKey", "headers"])?;
+                Ok(Self::Update(
+                    Provider::of(&change["provider"])?,
+                    key()?,
+                    HeaderInput::list(&change["headers"])?,
+                ))
             }
             Some("removeProvider") => {
                 only(&["id"])?;
@@ -699,21 +846,27 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
 fn apply(text: &str, change: &Change) -> Result<String, FunctionError> {
     let mut doc = toml_doc(text)?;
     match change {
-        Change::Add(provider, key) => {
+        Change::Add(provider, key, headers) => {
             let providers = providers_mut(&mut doc)?;
             if providers.contains_key(&provider.id) {
                 return Err(provider_exists());
             }
             let mut entry = Table::new();
             fill(&mut entry, provider, key)?;
+            if let Some(headers) = headers {
+                write_headers(&mut entry, headers)?;
+            }
             providers.insert(&provider.id, Item::Table(entry));
         }
-        Change::Update(provider, key) => {
+        Change::Update(provider, key, headers) => {
             let entry = providers_mut(&mut doc)?
                 .get_mut(&provider.id)
                 .and_then(Item::as_table_like_mut)
                 .ok_or_else(not_found)?;
             fill(entry, provider, key)?;
+            if let Some(headers) = headers {
+                write_headers(entry, headers)?;
+            }
         }
         Change::Remove(id) => {
             if doc.get("model_provider").and_then(Item::as_str) == Some(id.as_str()) {
@@ -832,6 +985,85 @@ fn fill(entry: &mut dyn TableLike, provider: &Provider, key: &Key) -> Result<(),
     Ok(())
 }
 
+/// 把供应商的请求头改成 `headers`：给了值的写进 `http_headers`，同名的
+/// `env_http_headers` 去掉；没给值的留在原来的表里、名字照原样；没列出的从
+/// 两张表里都删掉。名字都不分大小写。删空的表整个去掉，免得留下空表头。
+fn write_headers(entry: &mut dyn TableLike, headers: &[HeaderInput]) -> Result<(), FunctionError> {
+    const TABLES: [&str; 2] = ["http_headers", "env_http_headers"];
+    let names = |entry: &dyn TableLike, table: &str| -> Result<Vec<String>, FunctionError> {
+        match entry.get(table) {
+            None => Ok(Vec::new()),
+            Some(item) => item
+                .as_table_like()
+                .map(|table| table.iter().map(|(name, _)| name.to_string()).collect())
+                .ok_or_else(invalid_file),
+        }
+    };
+    let written = [names(entry, TABLES[0])?, names(entry, TABLES[1])?];
+    let has = |name: &str| {
+        written
+            .iter()
+            .flatten()
+            .any(|known| known.eq_ignore_ascii_case(name))
+    };
+    if headers
+        .iter()
+        .any(|header| header.value.is_none() && !has(&header.name))
+    {
+        return Err(unknown_header());
+    }
+    for (table, known) in TABLES.iter().zip(&written) {
+        for name in known {
+            let stays = headers
+                .iter()
+                .find(|header| header.name.eq_ignore_ascii_case(name));
+            let goes = match stays {
+                None => true,
+                // 给了值的只留 `http_headers` 里那个、按新给的名字写。
+                Some(header) => {
+                    header.value.is_some() && (*table != TABLES[0] || header.name != *name)
+                }
+            };
+            if goes {
+                if let Some(table) = entry.get_mut(table).and_then(Item::as_table_like_mut) {
+                    table.remove(name);
+                }
+            }
+        }
+    }
+    let values: Vec<(&str, &str)> = headers
+        .iter()
+        .filter_map(|header| {
+            header
+                .value
+                .as_deref()
+                .map(|value| (header.name.as_str(), value))
+        })
+        .collect();
+    if !values.is_empty() {
+        let table = entry
+            .entry(TABLES[0])
+            .or_insert(Item::Value(toml_edit::Value::InlineTable(
+                InlineTable::new(),
+            )))
+            .as_table_like_mut()
+            .ok_or_else(invalid_file)?;
+        for (name, value) in values {
+            set(table, name, value);
+        }
+    }
+    for table in TABLES {
+        if entry
+            .get(table)
+            .and_then(Item::as_table_like)
+            .is_some_and(|table| table.is_empty())
+        {
+            entry.remove(table);
+        }
+    }
+    Ok(())
+}
+
 fn fill_fields(entry: &mut dyn TableLike, provider: &Provider) {
     set(entry, "name", &provider.name);
     set_optional(entry, "base_url", provider.base_url.as_deref(), endpoint);
@@ -928,6 +1160,61 @@ mod tests {
             .to_string()
     }
 
+    const MAX_PRESETS: usize = 128;
+    const MAX_PRESET_HEADERS: usize = 16;
+    const MAX_DESCRIPTION_CHARS: usize = 1024;
+
+    /// 一个预设是否合 Core 的规则。
+    fn preset_ok(preset: &Value) -> bool {
+        let Some(object) = preset.as_object() else {
+            return false;
+        };
+        let known = [
+            "id",
+            "name",
+            "description",
+            "kind",
+            "baseUrl",
+            "protocol",
+            "model",
+            "keyVariable",
+            "keyOptional",
+            "headerNames",
+            "keysUrl",
+        ];
+        let optional = |key: &str, valid: &dyn Fn(&str) -> bool| match &preset[key] {
+            Value::Null => true,
+            Value::String(text) => valid(text),
+            _ => false,
+        };
+        let mut names = BTreeSet::new();
+        object.keys().all(|key| known.contains(&key.as_str()))
+            && preset["id"].as_str().is_some_and(provider_id)
+            && preset["name"].as_str().is_some_and(name_ok)
+            && optional("description", &|text| {
+                !text.contains('\0') && text.chars().count() <= MAX_DESCRIPTION_CHARS
+            })
+            && optional("kind", &|kind| matches!(kind, "vendor" | "relay" | "local"))
+            && optional("baseUrl", &endpoint)
+            && optional("protocol", &|protocol| protocol == RESPONSES)
+            && optional("model", &name_ok)
+            && optional("keyVariable", &environment_name)
+            && optional("keysUrl", &endpoint)
+            && matches!(preset["keyOptional"], Value::Null | Value::Bool(_))
+            && match &preset["headerNames"] {
+                Value::Null => true,
+                Value::Array(items) => {
+                    items.len() <= MAX_PRESET_HEADERS
+                        && items.iter().all(|item| {
+                            item.as_str().is_some_and(|name| {
+                                header_name(name) && names.insert(name.to_ascii_lowercase())
+                            })
+                        })
+                }
+                _ => false,
+            }
+    }
+
     /// Core `ProvidersSnapshot::check` 的主要规则：字段齐全、没有未知字段、
     /// 名字和地址合乎规则、来源的组合合法、目标是声明的文件。
     fn check_snapshot(answer: &Value) {
@@ -974,6 +1261,7 @@ mod tests {
                 "speed",
                 "modelMenu",
                 "targets",
+                "presets",
             ],
         );
         assert_eq!(answer["format"], "litheAgentProviders");
@@ -1002,12 +1290,29 @@ mod tests {
                     "keyVariable",
                     "keySet",
                     "headerNames",
+                    "headers",
                     "queryParameterNames",
                     "enabled",
                     "builtIn",
                     "source",
                 ],
             );
+            // `headers` 和 `headerNames` 只回答一个；请求头名不分大小写不重复。
+            assert!(provider["headers"].is_null() || provider["headerNames"].is_null());
+            let headers = provider["headers"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            assert!(headers.len() <= MAX_HEADERS);
+            let mut header_names = BTreeSet::new();
+            for header in headers {
+                known(header, &["name", "valueSet", "variable"]);
+                let name = header["name"].as_str().expect("name");
+                assert!(header_name(name) && header_names.insert(name.to_ascii_lowercase()));
+                assert!(header["valueSet"].is_null() || header["valueSet"].is_boolean());
+                if let Some(variable) = header["variable"].as_str() {
+                    assert!(environment_name(variable));
+                }
+            }
             let id = provider["id"].as_str().expect("id");
             assert!(provider_id(id) && ids.insert(id.to_string()));
             assert!(name_ok(provider["name"].as_str().expect("name")));
@@ -1035,6 +1340,13 @@ mod tests {
             assert!(environment_name(name.as_str().expect("name")));
         }
         check_models(answer, &ids);
+        let presets = answer["presets"].as_array().map_or(&[][..], Vec::as_slice);
+        assert!(presets.len() <= MAX_PRESETS);
+        let mut preset_ids = BTreeSet::new();
+        for preset in presets {
+            assert!(preset_ok(preset), "{preset}");
+            assert!(preset_ids.insert(preset["id"].as_str().expect("id").to_string()));
+        }
         known(
             &answer["targets"],
             &["providers", "model", "provider", "profile", "modelMenu"],
@@ -1138,6 +1450,20 @@ mod tests {
                         .all(|key| found[key] == given[key])
                         && (change["key"].is_null() || found["keySet"] == true)
                         && (change["clearKey"] != true || found["keySet"] != true)
+                        && change["headers"].as_array().is_none_or(|headers| {
+                            let shown = found["headers"].as_array().map_or(&[][..], Vec::as_slice);
+                            headers.len() == shown.len()
+                                && headers.iter().all(|header| {
+                                    let name = header["name"].as_str().expect("name");
+                                    shown.iter().any(|seen| {
+                                        seen["name"]
+                                            .as_str()
+                                            .is_some_and(|seen| seen.eq_ignore_ascii_case(name))
+                                            && (header["value"].is_null()
+                                                || seen["valueSet"] == true)
+                                    })
+                                })
+                        })
                 }),
             "removeProvider" => find(answer, change["id"].as_str().expect("id")).is_none(),
             "setModel" => {
@@ -1216,7 +1542,9 @@ base_url = "https://bedrock.example.test/v1"
             Some(&json!({
                 "id": "team", "name": "Team gateway",
                 "baseUrl": "https://gateway.example.test/v1", "protocol": "responses",
-                "keyVariable": "TEAM_KEY", "keySet": false, "headerNames": ["X-Team", "X-Org"],
+                "keyVariable": "TEAM_KEY", "keySet": false,
+                "headers": [{ "name": "X-Team", "valueSet": true },
+                    { "name": "X-Org", "variable": "TEAM_ORG" }],
                 "queryParameterNames": ["api-version"], "builtIn": false,
                 "source": { "layer": "user", "file": "config" } }))
         );
@@ -1416,6 +1744,100 @@ base_url = "https://bedrock.example.test/v1"
 
     /// 合成的密钥，绝不是真的；它只能出现在 config.toml 里。
     const KEY: &str = "test-key-not-real";
+
+    #[test]
+    fn request_headers_are_written_kept_and_removed_as_listed() {
+        let scratch = Scratch::new();
+        scratch.write(
+            "config.toml",
+            r#"[model_providers.gateway]
+name = "Gateway"
+base_url = "https://gateway.example.test/v1"
+http_headers = { "X-Team" = "team-not-real", "X-Gone" = "gone-not-real" }
+env_http_headers = { "X-Org" = "GATEWAY_ORG", "X-Moved" = "GATEWAY_MOVED" }
+"#,
+        );
+        let gateway = json!({ "id": "gateway", "name": "Gateway",
+            "baseUrl": "https://gateway.example.test/v1" });
+        // 没给值的留着原来的值（名字大小写不同也认），给了值的写进
+        // `http_headers` 并从 `env_http_headers` 去掉，没列出的删掉。
+        assert_eq!(
+            scratch.edit(
+                json!({ "op": "updateProvider", "provider": gateway, "headers": [
+                { "name": "x-team", "valueSet": true },
+                { "name": "X-Org" },
+                { "name": "X-Moved", "value": "moved-not-real" },
+                { "name": "X-New", "value": "new-not-real" },
+            ] })
+            ),
+            Ok(true)
+        );
+        let text = scratch.text();
+        assert!(
+            text.contains("team-not-real") && !text.contains("gone-not-real"),
+            "{text}"
+        );
+        assert!(
+            text.contains("GATEWAY_ORG") && !text.contains("GATEWAY_MOVED"),
+            "{text}"
+        );
+        let answer = scratch.read();
+        assert_eq!(
+            find(&answer, "gateway").expect("gateway")["headers"],
+            json!([
+                { "name": "X-Team", "valueSet": true },
+                { "name": "X-Moved", "valueSet": true },
+                { "name": "X-New", "valueSet": true },
+                { "name": "X-Org", "variable": "GATEWAY_ORG" },
+            ])
+        );
+        // 不带 `headers` 的修改不碰请求头；`[]` 全部删掉，连空表一起。
+        let renamed = json!({ "id": "gateway", "name": "Team gateway",
+            "baseUrl": "https://gateway.example.test/v1" });
+        assert_eq!(
+            scratch.edit(json!({ "op": "updateProvider", "provider": renamed })),
+            Ok(true)
+        );
+        assert!(scratch.text().contains("new-not-real"));
+        assert_eq!(
+            scratch.edit(json!({ "op": "updateProvider", "provider": renamed, "headers": [] })),
+            Ok(true)
+        );
+        let text = scratch.text();
+        assert!(!text.contains("http_headers"), "{text}");
+        // 新的供应商只能带有值的请求头。
+        let other = json!({ "id": "other", "name": "Other",
+            "baseUrl": "https://other.example.test/v1" });
+        assert_eq!(
+            scratch.edit(json!({ "op": "addProvider", "provider": other,
+                "headers": [{ "name": "X-Team" }] })),
+            Err("codex.providers.unknownHeader".into())
+        );
+        assert_eq!(
+            scratch.edit(json!({ "op": "addProvider", "provider": other,
+                "headers": [{ "name": "X-Team", "value": "team-not-real" }] })),
+            Ok(true)
+        );
+        for headers in [
+            json!([{ "name": "Host", "value": "x" }]),
+            json!([{ "name": "X-A", "value": "1" }, { "name": "x-a", "value": "2" }]),
+            json!([{ "name": "X-A", "value": "line\nbreak" }]),
+            json!([{ "name": "X-A", "value": "" }]),
+            json!([{ "name": "X-A", "secret": "x" }]),
+        ] {
+            assert_eq!(
+                scratch
+                    .edit(json!({ "op": "updateProvider", "provider": other, "headers": headers })),
+                Err("codex.configuration.invalidParams".into()),
+                "{headers}"
+            );
+        }
+        // 读回答带上 Codex 唯一的协议预设。
+        assert_eq!(
+            scratch.read()["presets"],
+            json!([{ "id": "openai-responses", "name": "OpenAI Responses", "protocol": "responses" }])
+        );
+    }
 
     #[test]
     fn a_key_is_written_into_config_toml_and_never_read_back() {

@@ -34,6 +34,7 @@
 > [#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)（`providers.read` 列出模型、推理强度和速度，修改 `setEffort`、`setSpeed`，`setModel` 带上推理强度和速度）。
 > [#268](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/268)（清单的 `latestVersion.function` 回答 CLI 的最新版本，`install.url` 给出安装说明页；插件按 CLI 自己的更新来源去问，走用户的代理设置）。
 > [#272](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/272)（清单的 `configuration.hooks` 声明资源库的通用 Hook 事件在 Codex 里的事件名和匹配条件）。
+> [#266](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/266)（`providers.read` 的协议预设 `presets` 和带 `valueSet`、`variable` 的 `headers`，清单的 `editsHeaders` 让加、改供应商时带上请求头，`probe` 函数替用户列出供应商的模型和试连接）。
 > #262、#263、#268 和 #272 还没有发布的桌面端版本包含（0.8.26 固定的 Core 是 `362cb813`），要用这个 Core 提交或更新的 Core 构建的桌面端。
 > 按 Codex CLI 0.172.0 的真实输出和源码核对过，模型与供应商按 0.173 的源码核对，密钥字段按 openai/codex main `350d8a47` 核对；
 > 子代理线程、继续会话的参数、模型清单、推理强度和速度按本机 Codex CLI 0.173.0 的会话文件、`codex resume --help`、
@@ -52,7 +53,7 @@
 | 安装 CLI | 找不到 `codex` 时，Lithe 提示并打开插件管理，在 Codex 的 Agent 卡片上用 npm 安装 `@openai/codex`：装进 Lithe 为插件管理的目录，或装到 npm 的全局目录；运行前显示完整命令行、会联网和安装位置，用户确认后才运行 |
 | 会话记录 | 读 `~/.codex/sessions` 和 `~/.codex/archived_sessions` 下的 `**/*.jsonl`（设置了 `CODEX_HOME` 时读它下面的同名目录），给 Lithe 的用量统计、历史列表和全文搜索：每次模型调用的模型、输入、输出和缓存读取；会话标题（第一句提示词）、工作目录、CLI 版本、从哪个会话分叉；子代理线程的调用归到启动它的会话，Lithe 要线程时（`threads`）另报每个子代理线程：线程 ID、类别（`source.subagent` 的 `review`、`compact` 等取值，`{"other": 名字}` 的名字，或别的线程启动的子代理的 `agent_role`）、启动它的线程（只在不是会话主线程时给出）、开始和最后改动的时间；子代理收到的任务在开发者消息或固定的审查模板里，所以线程不给标题；分叉出来的子代理文件开头抄着上级线程的历史，这部分不再收录，避免同一段对话在搜索里出现两次；只调用一次模型的轮次带上首个令牌时间和时长，给 Lithe 的输出速度排行；Lithe 要提示范围时（`promptRanges`）每次调用另报这一轮用户提示所在的行：用户自己输入的最后一句，Codex 作为用户消息加进去的环境和指令不算，轮次结束或中止后清掉，没有提示的轮次（如子代理继承来的）不报；Lithe 用它显示请求的提示开头、在会话里定位请求 |
 | 资源库 | Lithe 的 Agent 资源库（指令、技能、MCP 服务器、Hooks）读到 Codex 现在的配置：`config.toml` 的 MCP 服务器（`enabled = false` 的标为已关闭），`hooks.json` 和 `config.toml` 的 `[hooks]` 里的 Hook，Codex 自带的技能和旧技能目录里的技能（按 `skills.config` 去掉停用的），以及启用的 Codex 插件带来的 MCP 服务器、Hook 和技能（标出来自哪个插件，只显示，不修改）。用户在资源库里给 Codex 打开或关掉一个 MCP 服务器或 Hook 时，插件改 Codex 自己的配置文件，其余内容、注释和格式原样保留。资源库里用通用事件写的 Hook（答完一轮、工具调用前后、发出提示时、会话开始时）按清单的 `configuration.hooks` 写成 Codex 的 `Stop`、`PostToolUse`、`PreToolUse`、`UserPromptSubmit`、`SessionStart`，“运行命令”匹配 `Bash`，“修改文件”匹配 `apply_patch`，会话开始的五种方式（`startup`、`resume`、`clear`、`compact`、`fork`）同名；翻译由 Core 按声明完成，后端收到的就是 Codex 的写法。指令写进 `AGENTS.md`、技能链接进 `~/.agents/skills` 由 Core 完成，不经后端 |
-| 模型与供应商 | Lithe 的 AI 管理窗口读到 Codex `config.toml` 里的默认模型（`model`）、当前供应商（`model_provider`，没写时是内置的 `openai`）、Codex 内置的 6 个供应商和用户在 `[model_providers.<ID>]` 里定义的供应商（名称、地址、密钥变量、有没有写在配置里的密钥、协议，请求头和查询参数只给名字），以及 `$CODEX_HOME/<名字>.config.toml` 配置档里的模型和供应商（只显示）。用户在 Lithe 里加、改、删一个自定义供应商（可以填密钥，只写不读回），或换默认模型、推理强度、速度和当前供应商时，插件改 `config.toml`，其余内容、注释和格式原样保留 |
+| 模型与供应商 | Lithe 的 AI 管理窗口读到 Codex `config.toml` 里的默认模型（`model`）、当前供应商（`model_provider`，没写时是内置的 `openai`）、Codex 内置的 6 个供应商和用户在 `[model_providers.<ID>]` 里定义的供应商（名称、地址、密钥变量、有没有写在配置里的密钥、协议，请求头和查询参数只给名字），以及 `$CODEX_HOME/<名字>.config.toml` 配置档里的模型和供应商（只显示）。用户在 Lithe 里加、改、删一个自定义供应商（可以填密钥，只写不读回），或换默认模型、推理强度、速度和当前供应商时，插件改 `config.toml`，其余内容、注释和格式原样保留。请求头可以在 Lithe 里连值加、改、删（值只写不读回）；加供应商时有一个协议预设 OpenAI Responses（Codex 只说这一种协议），地址由用户填。用户要求时，插件替他列出供应商提供的模型，或发一个最小的 Responses 请求试连接，只回答结果分类、状态码和服务器的错误代码 |
 | 模型清单、推理强度和速度 | 用 OpenAI 自己的接口（`model_provider` 是 `openai`，也没有用 `openai_base_url` 换地址）时，AI 管理窗口列出 Codex 选择器里的模型（名字、说明、上下文窗口、支持的推理强度和速度及默认值），当前推理强度（`model_reasoning_effort`）和速度（`service_tier`，标准速度是 `default`）没写时用所选模型的默认值；用别的供应商时不列模型，Lithe 就不限制设哪个模型。清单的来源见下面的“工作方式”。Codex 没有能配置的模型菜单，所以不声明 `setModelMenu` |
 
 只显示会话自己的线程：子代理在自己的线程里运行，它们的消息不进窗口，启动子代理的调用显示成一次工具调用。
@@ -73,7 +74,7 @@
 - **只读声明的位置。** 资源库读取只打开 Core 传来的 `config.toml` 和 `hooks.json`（清单声明在 `$CODEX_HOME` 或 `~/.codex` 下），
   以及 Codex 目录下的 `skills/.system`、旧的用户技能目录 `skills` 和 `plugins/cache` 里启用的插件；插件里的相对路径不能指到插件目录外面。
   不读项目里的 `.codex/`，也不读管理员的 `/etc/codex`。
-- **模型与供应商也只给名字。** 供应商的地址只在不带用户名、密码、查询串和片段时给出；`http_headers`、`env_http_headers` 只给请求头名，`query_params` 只给参数名，`env_http_headers` 引用的环境变量只给名字；请求头、查询参数和环境变量的值都不输出。供应商表里的 `experimental_bearer_token` 只回答有没有（`keySet`），值不进回答、错误和日志。配置档只读 `$CODEX_HOME`（没设时 `~/.codex`）下的 `*.config.toml`，最多 64 个。模型清单另读 `$CODEX_HOME`（没设时 `~/.codex`）下的 `models_cache.json`，只取模型的 ID、名字、说明、推理强度、速度和上下文窗口。不读进程环境，也不运行 `codex`。
+- **模型与供应商也只给名字。** 供应商的地址只在不带用户名、密码、查询串和片段时给出；`http_headers`、`env_http_headers` 只给请求头名，`query_params` 只给参数名，`env_http_headers` 引用的环境变量只给名字；请求头、查询参数和环境变量的值都不输出。供应商表里的 `experimental_bearer_token` 只回答有没有（`keySet`），值不进回答、错误和日志。配置档只读 `$CODEX_HOME`（没设时 `~/.codex`）下的 `*.config.toml`，最多 64 个。模型清单另读 `$CODEX_HOME`（没设时 `~/.codex`）下的 `models_cache.json`，只取模型的 ID、名字、说明、推理强度、速度和上下文窗口。不运行 `codex`。读取不读进程环境、不联网；只有用户在 Lithe 里点了“获取模型”或“测试连接”时，`codex.providers.probe` 才从进程环境取这个供应商的密钥变量、`env_http_headers` 指向的变量和代理、证书设置，向供应商的地址发一个请求（不跟随重定向）；密钥、请求头的值和服务器的消息不进回答、错误和日志。
 - **只写 Core 给的副本。** 修改时后端只改 Core 放在暂存目录里的副本，不知道真实文件的路径；Core 重新读一遍副本、确认改动生效，
   再在原文件没被别人改过时替换它。会话记录的读取进度也由 Core 保存。后端不在磁盘上保存别的数据，插件目录在运行时保持只读。
 
@@ -84,7 +85,7 @@
 | `agents.native` | 在 Agent 工具窗口里运行原生会话（`codex.launch` 给出命令行，后端翻译 app-server 协议） |
 | `agents.run` | 在终端里运行 `codex` 和 `codex update` |
 | `agents.sessions.read` | 用户在 **设置 → AI → Agent** 里打开“读取会话文件”后，Core 读取会话文件，交给 `codex.sessions.scan` 和 `codex.sessions.read` 解析 |
-| `agents.configuration` | 用户允许后，Core 读写 Codex 的 `AGENTS.md`、把资源库的技能链接进 `~/.agents/skills`；后端经 `codex.configuration.read` 读 `config.toml` 和 `hooks.json`，经 `codex.configuration.edit` 改它们的暂存副本；模型与供应商经 `codex.providers.read` 读 `config.toml` 和配置档，经 `codex.providers.edit` 改 `config.toml` 的暂存副本 |
+| `agents.configuration` | 用户允许后，Core 读写 Codex 的 `AGENTS.md`、把资源库的技能链接进 `~/.agents/skills`；后端经 `codex.configuration.read` 读 `config.toml` 和 `hooks.json`，经 `codex.configuration.edit` 改它们的暂存副本；模型与供应商经 `codex.providers.read` 读 `config.toml` 和配置档，经 `codex.providers.edit` 改 `config.toml` 的暂存副本；用户要求时经 `codex.providers.probe` 联网列出供应商的模型或试连接 |
 | `backend.launch` | 启动后端 |
 | `commands.install` | 用户在插件管理里确认后，用 npm 安装 `codex`（`commandInstallers`），不做别的 |
 
@@ -135,7 +136,7 @@
   后端读的可能是 Core 的副本，对不上这个键。
 - 删除只对目标文件里的条目有效：Hook 同时放在两个文件里时，另一个文件里的 Hook 只显示，删除时回答 `codex.configuration.notFound`。
   Codex 插件带来的服务器、Hook 和技能都只显示。
-- 模型与供应商（`codex.providers.read`、`codex.providers.edit`）按 Codex 0.173 的格式：内置供应商是 `openai`、`amazon-bedrock`、`gcp`、`amazon-bedrock-runtime`、`ollama`、`lmstudio`，只显示，不能改、删；`[model_providers]` 里用内置 ID 的表不当成新的供应商。Codex 只支持 `responses` 协议，供应商也没有开关，所以加、改时带别的协议或开关都被拒。正在用的供应商（`model_provider`）不能删，要先换一个。改一个供应商只写 `name`、`base_url`、`env_key`、`wire_api` 和密钥，请求头、查询参数等别的键原样留着；原来的地址不能显示（带凭据）而请求里没给地址时也留着它。配置档只能用 `codex --profile <名字>` 选，`config.toml` 里没有“当前配置档”，所以只显示，不修改。
+- 模型与供应商（`codex.providers.read`、`codex.providers.edit`）按 Codex 0.173 的格式：内置供应商是 `openai`、`amazon-bedrock`、`gcp`、`amazon-bedrock-runtime`、`ollama`、`lmstudio`，只显示，不能改、删；`[model_providers]` 里用内置 ID 的表不当成新的供应商。Codex 只支持 `responses` 协议，供应商也没有开关，所以加、改时带别的协议或开关都被拒。正在用的供应商（`model_provider`）不能删，要先换一个。改一个供应商只写 `name`、`base_url`、`env_key`、`wire_api`、密钥，以及请求里带了 `headers` 时的请求头，查询参数等别的键原样留着；原来的地址不能显示（带凭据）而请求里没给地址时也留着它。配置档只能用 `codex --profile <名字>` 选，`config.toml` 里没有“当前配置档”，所以只显示，不修改。
 - 模型清单（`codex.providers.read` 的 `models`、`efforts`、`speeds`）先用 Codex 自己的缓存 `$CODEX_HOME/models_cache.json`（Codex 联网时从 OpenAI 取来存下的，`{client_version, fetched_at, etag, models}`），
   只在写它的 Codex 不比插件快照的版本旧时用：旧版 Codex 写的缓存缺新模型。缓存没有、读不了或太旧时，用插件维护的快照
   `backend/src/model-catalog.json`（Codex 0.173.0 自带的清单）。两者都只取 `visibility` 是 `list` 的模型，按 `priority` 排序，字段照 Codex 的：
@@ -152,6 +153,9 @@
 - 换推理强度写顶层的 `model_reasoning_effort`，换速度写顶层的 `service_tier`，`setModel` 带着推理强度和速度时三项一起写；
   其余内容、注释和格式原样保留。列出了模型时，Core 按清单核对模型、推理强度和速度，插件只核对 ID 的格式。
 - 供应商的密钥（清单 `listKeptBy` 是默认的 `cli`：供应商列表就在 `config.toml` 里）写进它那张表的 `experimental_bearer_token`。依据 openai/codex main `350d8a47` 的 `codex-rs/model-provider-info/src/lib.rs`（字段说明：“Value to use with `Authorization: Bearer <token>` header. Use of this config is discouraged in favor of `env_key`…”）和 `codex-rs/core/config.schema.json`：加、改时给了 `key` 就写，给了 `clearKey: true` 就删，都没给就原样留着；读取只回答 `keySet`。Codex 对有 `env_key` 的供应商先用变量（变量没设时报错，不退回这个字段），所以这次修改会让两者并存时拒绝（`codex.providers.keyWithVariable`）；`auth`、`aws` 登录的供应商不能同时写这个字段，Codex 会拒绝整个配置，所以也拒绝（`codex.providers.keyNotAllowed`）。密钥写在 `config.toml` 里，文件权限保持原样，不另收紧；Core 改文件前的备份里也会有它，只留在本机的 Lithe 资源库目录。
+- 请求头（清单 `editsHeaders`）：读取时 `http_headers` 里写了值的请求头标 `valueSet`，`env_http_headers` 取值的带上变量名，两张表同名（不分大小写）的合成一个。加、改供应商时带上 `headers`，就是改完之后的整组请求头：给了值的写进 `http_headers`（同名的 `env_http_headers` 一并去掉），没给值的原样留着，没列出的从两张表里都删掉，删空的表整个去掉；不带 `headers` 的修改不碰请求头。值只写不读回。
+- 预设（`presets`）只有协议预设，不列厂商或中转站：Codex 只说 OpenAI Responses，所以只有一个 `openai-responses`，不带地址和密钥变量，由用户填端点和密钥。
+- 探测（`codex.providers.probe`，清单的 `probe` 和 `probes`）：只在用户点了“获取模型”或“测试连接”时运行，按 Codex 的做法发一个请求。获取模型是 `GET <base_url>/models`，读 OpenAI 格式的 `data`；测试连接是 `POST <base_url>/responses`，内容是 `{model, input: "ping", max_output_tokens: 16, store: false}`，模型用这次给的，没给时只有正在用的供应商才用顶层的 `model`。密钥依次取这次填的、`env_key` 指向的环境变量（变量没设就是 `noKey`，什么都不发）、表里的 `experimental_bearer_token`，作为 `Authorization: Bearer` 发送；请求头取供应商自己的，这次给了 `headers` 就按它；查询参数带上 `query_params`。代理和证书和最新版本查询一样（`HTTPS_PROXY`、`NO_PROXY`、`CODEX_CA_CERTIFICATE`），本机地址不走代理。不跟随重定向（3xx 是 `redirected`），回答按状态码分类，出错时只取服务器 `error.code`（没有就 `error.type`）这类代码。内置的 `openai` 用 ChatGPT 登录或 `auth.json` 里的密钥，插件不读 `auth.json`，所以没填密钥时回答 `unsupported`；Amazon Bedrock 和 Vertex AI 用云厂商的签名，也是 `unsupported`。
 - 指令写进 Codex 目录下的 `AGENTS.md`。Codex 优先读同一目录的 `AGENTS.override.md`，有这个文件时 Lithe 写的指令不生效。
 
 ## 诊断日志
@@ -202,8 +206,9 @@
 | `codex.providers.inUse` | 要删的供应商是 `model_provider` 正在用的 |
 | `codex.providers.keyWithVariable` | 改完后供应商同时有 `env_key` 和写在配置里的密钥，Codex 只会用变量 |
 | `codex.providers.keyNotAllowed` | 要给用 `auth` 或 `aws` 登录的供应商写密钥 |
+| `codex.providers.unknownHeader` | 加、改或探测时，一个没给值的请求头不是这个供应商已有的 |
 
-模型与供应商的两个函数对 Agent、参数、文件 ID 和读写失败沿用上表 `codex.configuration.*` 的错误码。
+模型与供应商的三个函数对 Agent、参数、文件 ID 和读写失败沿用上表 `codex.configuration.*` 的错误码。探测连不上、被拒或超时不是错误，是回答里的结果分类（`connectFailed`、`unauthorized`、`timeout` 等）。
 
 ## 安装
 
@@ -234,7 +239,8 @@ node --test scripts/package/*.test.mjs         # 核对 dist/ 里的每个包
   令牌和受信任目录不出现；关闭的服务器带 `enabled: false`、禁用工具和超时，停用的技能和插件不列，Codex 插件带来的条目标出来源；
 - 资源库修改：改 MCP 服务器和 Hook 后，`config.toml` 的注释、`[hooks.state]` 和其余内容不变，别的 Hook 的组序号不变，没有文件时新建；
   带全部字段的服务器写入后再读一遍和写入的一样，同样内容换个写法不算改动；Core 不会发的请求被拒，错误里没有值；
-- 模型与供应商：回答先过一遍照抄 Core 的检查；示例配置里放了请求头、查询参数和带密码、查询串的地址，回答里只有名字，带凭据的地址不给；加、改、删供应商和换模型、供应商后 `config.toml` 的注释和其余内容逐字不变，改完再读一遍能看到改动；合成密钥 `test-key-not-real` 写进、留着、清掉后读回的 `keySet` 对得上，它不出现在任何回答和错误里；Codex 存不下的修改被拒；清单声明的每种修改都有处理；用 OpenAI 自己的接口时列出快照里的模型、推理强度和速度，回答过一遍照抄 Core 的模型检查，换推理强度、速度和带着它们换模型后 `config.toml` 的注释和其余内容逐字不变；
+- 模型与供应商：回答先过一遍照抄 Core 的检查；示例配置里放了请求头、查询参数和带密码、查询串的地址，回答里只有名字，带凭据的地址不给；加、改、删供应商和换模型、供应商后 `config.toml` 的注释和其余内容逐字不变，改完再读一遍能看到改动；合成密钥 `test-key-not-real` 写进、留着、清掉后读回的 `keySet` 对得上，它不出现在任何回答和错误里；Codex 存不下的修改被拒；清单声明的每种修改都有处理；用 OpenAI 自己的接口时列出快照里的模型、推理强度和速度，回答过一遍照抄 Core 的模型检查，换推理强度、速度和带着它们换模型后 `config.toml` 的注释和其余内容逐字不变；请求头按给了值、没给值、没列出三种情况写进、留着、删掉，名字不分大小写，读回来对得上；
+- 探测：用本机回环地址上的测试服务器，核对获取模型的请求行、密钥、请求头和查询参数，列出的模型去重并跳过不合规则的；测试连接发的请求体；401、403、404、429、400、500、302 和不是 JSON 的回答各归到对应分类，只带合规则的错误代码，回答里没有密钥和服务器消息，重定向不跟随；超出大小、端口关闭；没有密钥和 Codex 发不出的请求什么都不发；Core 不会发的请求被拒；
 - 模型清单：快照的模型顺序和字段；比快照新的 `models_cache.json` 优先，旧的、坏的缓存退回快照。
 
 Codex 改了会话文件或配置格式时，用本机的真实数据再跑一次（只输出计数，不输出路径、名称或内容）：

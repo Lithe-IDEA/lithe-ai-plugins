@@ -41,7 +41,7 @@ pub const FUNCTION: &str = "codex.latestVersion";
 /// The `format` of a latest-version answer.
 const FORMAT: &str = "litheAgentLatestVersion";
 /// Sent with every request, as the places ask clients to name themselves.
-const USER_AGENT: &str = concat!("lithe-codex-plugin/", env!("CARGO_PKG_VERSION"));
+pub(crate) const USER_AGENT: &str = concat!("lithe-codex-plugin/", env!("CARGO_PKG_VERSION"));
 /// The release tag of a Codex version is this prefix and the version.
 const TAG_PREFIX: &str = "rust-v";
 /// The largest integer a JSON number carries exactly.
@@ -187,7 +187,7 @@ pub fn latest_version(
 }
 
 /// The proxy and certificates Codex would use, from its environment.
-fn network_of(env: &dyn Fn(&str) -> Option<String>) -> Result<Network, FunctionError> {
+pub(crate) fn network_of(env: &dyn Fn(&str) -> Option<String>) -> Result<Network, FunctionError> {
     let first = |names: &[&str]| {
         names
             .iter()
