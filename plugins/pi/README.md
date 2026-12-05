@@ -47,6 +47,8 @@ Core 启动和回收进程，用户自己的提示、对话框回答和设置选
 | MCP 服务器 | 支持 | 读、增、删用户级 `mcp.json`；环境变量和请求头连同值交给 Core，资源库能连值写入和导入 |
 | 指令文件 | 支持 | 资源库写 `~/.pi/agent/AGENTS.md` |
 | 技能目录 | 支持 | 资源库链接到 `~/.pi/agent/skills` |
+| 斜杠命令 | 支持 | 资源库的命令写成 `~/.pi/agent/prompts/<名字>.md` 提示模板（`$PI_CODING_AGENT_DIR` 下时跟着走），读写 `description` 和 `argument-hint`，其余 front matter 键原样保留 |
+| 子代理、规则、环境变量 | 不支持 | Pi 没有子代理和规则，也没有给它启动的进程设变量的设置 |
 | 终端 / 更新 | 支持 | 在终端里运行 `pi`，恢复会话运行 `pi --session <id>`；更新运行 `pi update` |
 
 ## 已知限制
@@ -152,6 +154,13 @@ Lithe 读取服务器名、命令、参数、URL，以及 stdio 服务器 `env` 
 值只交给 Core（Core 存进只有本人能读的 `library.json`，它自己的读回答不再给值），不写进日志和错误。名字不是 Core 收的写法
 （ASCII 字母、数字、`_`、`-`，最长 128）的变量不列；值不是 Core 能存的文本时只给名字。资源库写入时变量和请求头连同值换成资源库给的，
 另一种随传输方式去掉；`description`、`exposure`、`toolExposure`、`oauth` 等 Pi 自己的键原样保留，但不在资源库里显示。
+
+清单的 `configuration.commands`（[Lithe-core-rust#273](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/273)）声明 Pi 的提示模板目录
+`prompts`、扩展名 `md` 和字段 `argumentHint`。Core 列目录，`pi.configuration.read` 按 Pi 1.8.0 的读法读 Core 列出的文件（最多 1 MiB）：
+命令用文件名命名，开头 `---` 到下一个 `\n---` 之间是 YAML front matter，之后去掉首尾空白是正文；front matter 解析不了的文件 Pi 不加载，也不列；
+名字只列资源库能用的（小写字母、数字、`-`、`_`，最长 64 字节）。没写 `description` 时 Pi 显示正文第一行，资源库不当作说明。
+`pi.configuration.edit` 把整份命令写进暂存副本：`description` 和 `argument-hint` 就地改值（需要时加双引号），没给就删掉，
+其余键和注释不变，正文整个换成资源库的；没有 front matter 键时写成纯 Markdown。Core 删除命令文件时不经后端。
 
 ## 配置文件的写法
 
