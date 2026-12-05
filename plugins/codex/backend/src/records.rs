@@ -112,6 +112,9 @@ fn token_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 struct State {
     session: Option<String>,
     thread: Option<String>,
+    /// What a subagent's thread is for (`subagent_purpose`); the main
+    /// thread's calls are `main`.
+    purpose: Option<String>,
     /// The first record ordinal a subagent's file holds of its own.
     history_start: Option<u64>,
     started: bool,
@@ -180,6 +183,7 @@ impl State {
         Self {
             session: id("session"),
             thread: id("thread"),
+            purpose: id("purpose"),
             history_start: value["historyStart"].as_u64(),
             started: value["started"] == true,
             titled: value["titled"] == true,
@@ -208,6 +212,7 @@ impl State {
         for (key, value) in [
             ("session", &self.session),
             ("thread", &self.thread),
+            ("purpose", &self.purpose),
             ("model", &self.model),
             ("effort", &self.effort),
             ("provider", &self.provider),
@@ -337,10 +342,12 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
             chunk.record.insert("updatedAtMs".into(), at.into());
         }
     }
-    // The response that compacted the context is a call of its own.
+    // The response that compacted the context is a call of its own, and that
+    // is what it was for.
     for key in &chunk.compactions {
         if let Some(call) = chunk.calls.get_mut(key) {
             call["compaction"] = true.into();
+            call["purpose"] = "compact".into();
         }
     }
     // Only a Core that asks takes the prompts: an older one refuses the field.
@@ -506,6 +513,7 @@ fn meta(state: &mut State, chunk: &mut Chunk, payload: &Value) {
     state.provider = token_of(payload, "model_provider").map(str::to_string);
     state.history_start = payload["subagent_history_start_ordinal"].as_u64();
     if state.subagent() {
+        state.purpose = Some(subagent_purpose(payload).to_string());
         chunk.thread = subagent_thread(payload, session, thread);
         return;
     }
@@ -522,6 +530,25 @@ fn meta(state: &mut State, chunk: &mut Chunk, payload: &Value) {
         record.insert("parentSessionID".into(), parent.into());
     }
 }
+
+/// What a subagent's thread is for, as Codex names what started it: its word
+/// (`review`, `compact`, `memory_consolidation`), its other name (such as
+/// `guardian`, the reviewer of approvals), or `subagent` for an agent another
+/// thread spawned, whatever its role. A source that is none of these is a
+/// `subagent` too.
+fn subagent_purpose(payload: &Value) -> &str {
+    let source = &payload["source"]["subagent"];
+    match source {
+        Value::String(kind) if token(kind) => kind,
+        Value::Object(_) => string(source, "other")
+            .filter(|name| token(name))
+            .unwrap_or(SUBAGENT),
+        _ => SUBAGENT,
+    }
+}
+
+/// The purpose of an agent another thread spawned.
+const SUBAGENT: &str = "subagent";
 
 /// The parent and kind of a subagent's thread `thread` in session `session`,
 /// from its `session_meta` payload. A parent that is the session's main thread
@@ -585,7 +612,8 @@ fn call(state: &State, payload: &Value, at: Option<i64>, range: Range) -> Option
     let session = token_of(payload, "session_id").or(state.session.as_deref())?;
     let mut call = json!({ "key": key, "sessionID": session, "startedAtMs": at,
         "tokens": Value::Object(Counts::snake(&payload["usage"]).tokens()),
-        "compaction": false, "range": range.json() });
+        "compaction": false, "range": range.json(),
+        "purpose": state.purpose.as_deref().unwrap_or("main") });
     let thread = token_of(payload, "thread_id").or(state.thread.as_deref());
     if let Some(thread) = thread.filter(|thread| *thread != session) {
         call["threadID"] = thread.into();
@@ -1426,7 +1454,7 @@ mod tests {
             answer["calls"],
             json!([{ "key": "resp_1", "sessionID": S, "startedAtMs": 1_795_824_004_000_i64,
                 "tokens": { "input": 40, "output": 30, "cacheRead": 60, "reasoning": 10 },
-                "compaction": false, "model": "gpt-5.5", "effort": "high", "provider": "openai", "toolUses": 0,
+                "compaction": false, "purpose": "main", "model": "gpt-5.5", "effort": "high", "provider": "openai", "toolUses": 0,
                 "range": { "start": lines[6]["offset"],
                     "end": lines[6]["offset"].as_u64().unwrap() + lines[6]["length"].as_u64().unwrap() } }])
         );
@@ -1474,6 +1502,7 @@ mod tests {
         assert_eq!(session["updatedAtMs"], 1_795_827_602_000_i64);
         assert_eq!(next["calls"][0]["model"], "gpt-5.5");
         assert_eq!(next["calls"][0]["compaction"], true);
+        assert_eq!(next["calls"][0]["purpose"], "compact");
         assert!(next.get("rateLimits").is_none());
         assert!(!next["state"].to_string().contains("more"));
     }
@@ -1508,11 +1537,57 @@ mod tests {
         assert_eq!(call["sessionID"], S);
         assert_eq!(call["threadID"], SUB);
         assert_eq!(call["model"], "gpt-5.5-mini");
+        // A source Codex does not name is an agent another thread spawned.
+        assert_eq!(call["purpose"], "subagent");
         // A provider the user named is not a models.dev ID.
         assert!(call.get("provider").is_none());
         assert!(call.get("effort").is_none());
         // Core did not ask for threads: an older Core refuses the field.
         assert!(answer.get("threads").is_none());
+    }
+
+    #[test]
+    fn a_subagent_thread_reports_what_started_it_as_its_purpose() {
+        for (source, purpose) in [
+            (json!({ "other": "guardian" }), "guardian"),
+            (json!("review"), "review"),
+            (json!("memory_consolidation"), "memory_consolidation"),
+            (
+                json!({ "thread_spawn": { "parent_thread_id": S, "agent_role": "explorer" } }),
+                "subagent",
+            ),
+            (json!({ "other": "not a label" }), "subagent"),
+        ] {
+            let first = scan(&params(
+                "archived",
+                chunk(
+                    0,
+                    &[
+                        line(
+                            "2026-11-28T00:00:00.000Z",
+                            "session_meta",
+                            json!({ "id": SUB, "session_id": S, "cwd": "/w/app",
+                                "source": { "subagent": source } }),
+                        ),
+                        usage_record("2026-11-28T00:00:02.000Z", "resp_s", SUB, 5),
+                    ],
+                ),
+                None,
+            ))
+            .expect("scan");
+            assert_eq!(first["calls"][0]["purpose"], purpose, "{source}");
+            // A later chunk has no session_meta: the state keeps the purpose.
+            let later = scan(&params(
+                "archived",
+                chunk(
+                    5000,
+                    &[usage_record("2026-11-28T00:00:09.000Z", "resp_t", SUB, 5)],
+                ),
+                Some(first["state"].clone()),
+            ))
+            .expect("later");
+            assert_eq!(later["calls"][0]["purpose"], purpose, "{source}");
+        }
     }
 
     /// A subagent's `session_meta` the way Codex 0.173 writes it, with

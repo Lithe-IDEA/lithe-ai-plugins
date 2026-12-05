@@ -348,6 +348,17 @@ fn assistant_model(message: &Value) -> Option<String> {
 /// Most tool calls Core takes for one model call.
 const MAX_TOOL_USES: usize = 1_000_000;
 
+/// The purpose a call reports, which Core groups and filters usage by: `main`
+/// for the conversation, `compact` for a summary Pi made of it (a compaction
+/// or the summary of a branch the user left). Pi has no subagents.
+fn purpose(compaction: bool) -> &'static str {
+    if compaction {
+        "compact"
+    } else {
+        "main"
+    }
+}
+
 fn call_of(
     state: &State,
     value: &Value,
@@ -372,6 +383,7 @@ fn call_of(
         "key": call_key(value, range),
         "tokens": Value::Object(counts.tokens()),
         "compaction": compaction,
+        "purpose": purpose(compaction),
         "range": range.json(),
     });
     if let Some(model) = assistant_model(message) {
@@ -433,6 +445,7 @@ fn usage_call(
         "key": call_key(value, range),
         "tokens": Value::Object(counts.tokens()),
         "compaction": compaction,
+        "purpose": purpose(compaction),
         "range": range.json(),
     });
     if let Some(model) = string(value, "model") {
@@ -763,6 +776,9 @@ mod tests {
         };
         assert_eq!(call("a2")["promptRange"], prompt);
         assert!(call("c1").get("promptRange").is_none());
+        // The conversation and the summary Pi made of it are told apart.
+        assert_eq!(call("a2")["purpose"], "main");
+        assert_eq!(call("c1")["purpose"], "compact");
     }
 
     #[test]

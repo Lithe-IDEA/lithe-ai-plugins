@@ -688,7 +688,12 @@ fn call(line: &Value, session: &str, at: Option<i64>, range: Range) -> Option<(S
     call.insert("startedAtMs".into(), at.into());
     call.insert("compaction".into(), false.into());
     call.insert("range".into(), range.json());
-    if let Some(thread) = token_of(line, "agentId") {
+    // The purpose Core groups usage by: the conversation, or a subagent's
+    // thread. The session file names no other kind of call.
+    let thread = token_of(line, "agentId");
+    let purpose = if thread.is_some() { "subagent" } else { "main" };
+    call.insert("purpose".into(), purpose.into());
+    if let Some(thread) = thread {
         call.insert("threadID".into(), thread.into());
     }
     Some((key.to_string(), Value::Object(call)))
@@ -1196,6 +1201,8 @@ mod tests {
         let answer = scan(&params(path, first, None)).expect("scan");
         let calls = calls_of(&answer);
         assert_eq!(calls["msg_a"]["toolUses"], 2);
+        // The main conversation's calls are its own purpose.
+        assert!(calls.values().all(|call| call["purpose"] == "main"));
         assert_eq!(calls["msg_b"]["toolUses"], 0);
         assert_eq!(calls["msg_c"]["toolUses"], 1);
         assert!(calls.values().all(|call| call.get("cancelled").is_none()));
@@ -1343,6 +1350,7 @@ mod tests {
         assert_eq!(answer["sessions"], json!([]));
         assert_eq!(answer["calls"][0]["threadID"], "a1b2");
         assert_eq!(answer["calls"][0]["sessionID"], S);
+        assert_eq!(answer["calls"][0]["purpose"], "subagent");
         // Core did not ask for threads: an older Core refuses the field.
         assert!(answer.get("threads").is_none());
     }
