@@ -27,16 +27,16 @@
 > 0.0.2 需要 Lithe 桌面端 0.8.23 或更新版本：对话中排进下一轮、立即补充、回答提问和按实时样式回显历史里的工具调用，用到 0.8.23 在 `agents` 0 内新增的请求和事件；
 > 清单的 `toolDefinitions` 1（`npm` 归到“包管理器”一组）需要 0.8.22。
 > 0.0.3 在 Lithe 桌面端 0.8.24 或更新版本上把命令类工具调用的命令行单独发给 Lithe（`agents` 0 内的 `toolCommands`）；更早的桌面端不声明它，工具调用照旧只有标题。
-> 下一版（未发布）的后端固定 Core main `b6957ad613cb4afe49190cd6e033f01cce2b2558`，用到其中五项 `agents` 0 内的补充：
+> 0.0.4 需要 Lithe 桌面端 `desktop-v0.8.27` 或更新版本（后端固定 Core main `b6957ad613cb4afe49190cd6e033f01cce2b2558`，`0.8.27` 固定的 Core `ea8bf0d7` 已包含以下全部 `agents` 0 内的补充）：
 > [Lithe-core-rust#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248) 和 [#249](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/249)
 > （给 AI 管理窗口回答模型与供应商，`configuration.providers`，密钥只写不读；Lithe 桌面端 0.8.25 起包含）、
-> [#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)（清单的 `terminal.resumeArguments`，`scan` 回答子代理线程 `threads`）和
-> [#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)（`providers.read` 列出模型、推理强度和速度，修改 `setEffort`、`setSpeed`，`setModel` 带上推理强度和速度）。
-> [#268](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/268)（清单的 `latestVersion.function` 回答 CLI 的最新版本，`install.url` 给出安装说明页；插件按 CLI 自己的更新来源去问，走用户的代理设置）。
-> [#272](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/272)（清单的 `configuration.hooks` 声明资源库的通用 Hook 事件在 Codex 里的事件名和匹配条件）。
-> [#273](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/273)（清单的 `configuration.subagents` 声明子代理目录，`read` 报告子代理和 `environment`，`targets.environment` 指出变量写在哪个文件）。
-> [#266](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/266)（`providers.read` 的协议预设 `presets` 和带 `valueSet`、`variable` 的 `headers`，清单的 `editsHeaders` 让加、改供应商时带上请求头，`probe` 函数替用户列出供应商的模型和试连接）。
-> #262、#263、#268 和 #272 还没有发布的桌面端版本包含（0.8.26 固定的 Core 是 `362cb813`），要用这个 Core 提交或更新的 Core 构建的桌面端。
+> [#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)（清单的 `terminal.resumeArguments`，`scan` 回答子代理线程 `threads`）、
+> [#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)（`providers.read` 列出模型、推理强度和速度，修改 `setEffort`、`setSpeed`，`setModel` 带上推理强度和速度）、
+> [#266](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/266)（`providers.read` 的协议预设 `presets` 和带 `valueSet`、`variable` 的 `headers`，清单的 `editsHeaders` 让加、改供应商时带上请求头，`probe` 函数替用户列出供应商的模型和试连接）、
+> [#267](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/267) 与 [#276](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/276)（`usage` 声明，`scan` 报告 `promptRange`、`toolUses` 和 `purpose`）、
+> [#268](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/268)（清单的 `latestVersion.function` 回答 CLI 的最新版本，`install.url` 给出安装说明页；插件按 CLI 自己的更新来源去问，走用户的代理设置）、
+> [#272](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/272)（清单的 `configuration.hooks` 声明资源库的通用 Hook 事件在 Codex 里的事件名和匹配条件）和
+> [#273](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/273)（清单的 `configuration.subagents` 声明子代理目录，`read` 报告子代理和 `environment`，`targets.environment` 指出变量写在哪个文件）。较早的桌面端会拒绝 0.0.4 的清单。
 > 按 Codex CLI 0.172.0 的真实输出和源码核对过，模型与供应商按 0.173 的源码核对，密钥字段按 openai/codex main `350d8a47` 核对；
 > 子代理线程、继续会话的参数、模型清单、推理强度和速度按本机 Codex CLI 0.173.0 的会话文件、`codex resume --help`、
 > `codex debug models --bundled` 和 `codex app-server generate-json-schema` 核对。

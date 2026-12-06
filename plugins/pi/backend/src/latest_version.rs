@@ -292,7 +292,7 @@ mod tests {
 
     fn request() -> Value {
         json!({ "agentID": "pi", "installedVersion": "1.7.0",
-            "toolPath": "/usr/local/bin/pi",
+            "toolPath": std::env::temp_dir().join("pi"),
             "timeoutMilliseconds": 20000, "maximumResponseBytes": 1048576 })
     }
 

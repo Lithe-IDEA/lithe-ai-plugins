@@ -2,7 +2,7 @@
 name = "claude-code-backend"
 description = "The Claude Code plugin's backend: translates the CLI's stream-json sessions for Lithe, parses its session files, and reads and edits its configuration for Lithe's agent library."
 # Kept equal to the plugin's version; scripts/package.mjs refuses a mismatch.
-version = "0.0.3"
+version = "0.0.4"
 edition = "2021"
 license = "MIT"
 rust-version = "1.88"
@@ -15,13 +15,12 @@ path = "src/main.rs"
 [dependencies]
 # Session files time every line in RFC 3339.
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-# The SDK has no release tag yet. Pin the head of Lithe-core-rust PR #268
-# (branch feat/agent-cli-versions, not merged yet), which has the latestVersion
-# function and install page of agents on top of main 53649830: the session
-# threads and resume arguments of PR #262 and the listed models, efforts and
-# speeds of PR #263. Once #268 merges, pin its merge commit on main instead.
-# No released Lithe desktop has them yet: requires a host built with this Core
-# revision or a later one.
+# The SDK has no release tag yet. Pin Lithe-core-rust main b6957ad6 (#279),
+# which has the session threads and resume arguments of PR #262, the listed
+# models, efforts and speeds of PR #263, the presets and probes of providers
+# of PR #266, usage/scan fields of PR #267, latestVersion of PR #268, portable
+# hooks of PR #272, library documents and environment of PR #273 and prompt
+# ranges of PR #276. Included in Lithe desktop 0.8.27 and later.
 lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b6957ad613cb4afe49190cd6e033f01cce2b2558" }
 # The images of a prompt go to the CLI in base64, scaled down when the
 # Messages API takes them smaller.

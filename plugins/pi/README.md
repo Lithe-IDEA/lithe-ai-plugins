@@ -188,13 +188,14 @@ Lithe 读取服务器名、命令、参数、URL，以及 stdio 服务器 `env` 
 
 ## 兼容性
 
-- 插件契约 v0（`schemaVersion 0`、`pluginAPIVersion 0`）。后端固定 Core main 的提交
+- 插件契约 v0（`schemaVersion 0`、`pluginAPIVersion 0`）。0.0.2 的后端固定 Core main 的提交
   `b6957ad613cb4afe49190cd6e033f01cce2b2558`，与 Codex、Claude Code 插件相同；它含终端恢复参数和子代理线程
-  （[#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)）、插件注入的模型列表、思考等级和速度
-  （[#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)），以及回答 CLI 最新版本的 `latestVersion`
-  和安装说明页 `install.url`（[#268](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/268)；Pi 问 `https://pi.dev/api/latest-version`，设了 `PI_OFFLINE` 时不问）。已发布的 Lithe 桌面端都还没有这三项
-  （`desktop-v0.8.26` 固定的是 Core `362cb813`），需要用这个或更新的 Core 构建的宿主。供应商的协议预设和获取模型、测试连接
-  （[#266](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/266)）也在这个 Core 提交里。
+  （[#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)）、插件注入的模型列表与思考等级
+  （[#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)）、供应商协议预设和获取模型与测试连接
+  （[#266](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/266)）、用量功能与会话扫描扩展
+  （[#267](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/267)、[#276](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/276)）、回答 CLI 最新版本的 `latestVersion`
+  和安装说明页 `install.url`（[#268](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/268)；Pi 问 `https://pi.dev/api/latest-version`，设了 `PI_OFFLINE` 时不问），以及斜杠命令
+  （[#273](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/273)）。以上能力均已包含在 Lithe 桌面端 `desktop-v0.8.27` 及更新版本中（`0.8.27` 固定 Core `ea8bf0d7`）；较早的桌面端会拒绝 0.0.2 的清单。
 - Pi 1.7.0 的 RPC 协议。插件使用 `get_state`、`get_available_models`、`set_model`、
   `get_available_thinking_levels`、`set_thinking_level`、`prompt`、`steer`、`abort` 和扩展 UI 响应。
 - Pi 1.8.0 的 `models.json` 和 `settings.json`：模型列表、思考等级的取值和优先级、内置供应商 ID

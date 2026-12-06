@@ -2,7 +2,7 @@
 name = "codex-backend"
 description = "The Codex plugin's backend: translates the CLI's app-server sessions for Lithe, parses its session files, and reads and edits its configuration for Lithe's agent library."
 # Kept equal to the plugin's version; scripts/package.mjs refuses a mismatch.
-version = "0.0.3"
+version = "0.0.4"
 edition = "2021"
 license = "MIT"
 rust-version = "1.88"
@@ -18,9 +18,9 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 # The SDK has no release tag yet. Pin Lithe-core-rust main b6957ad6 (#279),
 # which has the session threads and resume arguments of PR #262, the listed
 # models, efforts and speeds of PR #263, the request headers, presets and
-# probes of providers of PR #266 and the latestVersion function of PR #268.
-# No released Lithe desktop has them yet: requires a host built with this Core
-# revision or a later one.
+# probes of providers of PR #266, usage/scan fields of PR #267, latestVersion
+# of PR #268, portable hooks of PR #272, library documents and environment of
+# PR #273 and prompt ranges of PR #276. Included in Lithe desktop 0.8.27 and later.
 lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b6957ad613cb4afe49190cd6e033f01cce2b2558" }
 # latestVersion asks where Codex is published (npm, Homebrew or GitHub
 # Releases) for its newest version: one bounded HTTPS GET. native-tls uses the

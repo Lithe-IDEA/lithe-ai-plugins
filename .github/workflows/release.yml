@@ -86,7 +86,7 @@ jobs:
           done
           notes="plugins/$DIRECTORY/docs/releases/v$VERSION.md"
           {
-            echo "兼容性：按插件契约 v0（schemaVersion 0、pluginAPIVersion 0）编写，需要 Lithe 桌面端 desktop-v0.8.21 或更新版本；更早的桌面端会拒绝这个插件的清单。"
+            echo "兼容性：按插件契约 v0（schemaVersion 0、pluginAPIVersion 0）编写，需要 Lithe 桌面端 desktop-v0.8.27 或更新版本；更早的桌面端会拒绝这个插件的清单。"
             echo
             if [[ -s "$notes" ]]; then
               cat "$notes"

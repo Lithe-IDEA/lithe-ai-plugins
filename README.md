@@ -46,10 +46,10 @@ Codex、Claude Code 和 Pi 都按插件契约 v0 编写，后端固定 Core main
 - 列出的模型、推理强度和速度（`models`、`efforts`、`speeds`，修改 `setEffort`、`setSpeed`、`setModelMenu`），
   [#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)；
 - 回答 CLI 的最新版本（`latestVersion.function`）和安装说明页（`install.url`），[#268](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/268)；
-- 资源库 Hook 的通用事件（`configuration.hooks`，Codex 和 Claude Code 声明，Pi 没有 Hook），[#272](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/272)。
+- 资源库 Hook 的通用事件（`configuration.hooks`，Codex 和 Claude Code 声明，Pi 没有 Hook），[#272](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/272)；
+- 资源库子代理、斜杠命令、规则与环境变量（[#273](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/273)），供应商协议预设、请求头与探测（[#266](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/266)），以及会话提示范围、工具调用次数、已取消调用、调用用途和用量功能声明（[#267](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/267)、[#276](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/276)）。
 
-#262、#263、#268 和 #272 已经合入 Core main，但还没有发布的桌面端版本包含它们（0.8.26 固定的 Core 是 `362cb813`），
-要用这个 Core 提交或更新的 Core 构建的桌面端。各插件需要的其余 Core 改动写在各自 README 的“兼容性”里。
+以上能力均已包含在 Lithe 桌面端 `desktop-v0.8.27` 及更新版本中（`0.8.27` 固定的 Core 为 `ea8bf0d7`）；较早的桌面端会拒绝当前版本的清单。各插件需要的其余说明写在各自 README 的“兼容性”里。
 
 ## 构建和测试
 
