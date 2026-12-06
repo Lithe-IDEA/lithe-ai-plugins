@@ -1,0 +1,273 @@
+{
+  "schemaVersion": 0,
+  "id": "io.github.lithe-idea.antigravity",
+  "displayName": "Antigravity",
+  "version": "0.0.1",
+  "pluginAPIVersion": 0,
+  "requires": {
+    "agents": 0,
+    "backend": 0,
+    "toolDefinitions": 1
+  },
+  "requiresTools": [
+    "io.github.lithe-idea.antigravity:agy"
+  ],
+  "vendor": {
+    "id": "io.github.lithe-idea",
+    "displayName": "Lithe Community",
+    "signatureRequirement": "none"
+  },
+  "repository": "https://github.com/Lithe-IDEA/lithe-ai-plugins",
+  "permissions": [
+    "agents.configuration",
+    "agents.native",
+    "agents.run",
+    "agents.sessions.read",
+    "backend.launch",
+    "credentials.store"
+  ],
+  "activationEvents": [
+    "onAgent:antigravity"
+  ],
+  "agents": [
+    {
+      "id": "antigravity",
+      "displayName": "Antigravity",
+      "icon": {
+        "path": "icons/antigravity.svg",
+        "darkPath": "icons/antigravity-dark.svg",
+        "mode": "original"
+      },
+      "tool": "io.github.lithe-idea.antigravity:agy",
+      "native": {
+        "function": "antigravity.launch",
+        "imageTypes": [
+          "image/png",
+          "image/jpeg",
+          "image/gif",
+          "image/webp"
+        ]
+      },
+      "terminal": {
+        "arguments": [],
+        "resumeArguments": [
+          "--conversation",
+          "${sessionID}"
+        ]
+      },
+      "update": {
+        "arguments": [
+          "update"
+        ]
+      },
+      "install": {
+        "url": "https://antigravity.google/docs/install?tab=cli"
+      },
+      "sessionSources": [
+        {
+          "id": "brain",
+          "roots": [
+            "${userHome}/.gemini/antigravity-cli/brain"
+          ],
+          "include": [
+            "*/.system_generated/logs/transcript.jsonl"
+          ],
+          "format": "jsonLines",
+          "scan": "antigravity.sessions.scan",
+          "read": "antigravity.sessions.read"
+        }
+      ],
+      "usage": {
+        "customPrices": true
+      },
+      "configuration": {
+        "instructions": {
+          "roots": [
+            "${userHome}/.gemini/GEMINI.md",
+            "${userHome}/.gemini/config/AGENTS.md"
+          ]
+        },
+        "skills": {
+          "roots": [
+            "${userHome}/.gemini/config/skills"
+          ]
+        },
+        "files": [
+          {
+            "id": "mcp",
+            "roots": [
+              "${userHome}/.gemini/config/mcp_config.json"
+            ]
+          },
+          {
+            "id": "hooks",
+            "roots": [
+              "${userHome}/.gemini/config/hooks.json"
+            ]
+          },
+          {
+            "id": "settings",
+            "roots": [
+              "${userHome}/.gemini/antigravity-cli/settings.json"
+            ]
+          }
+        ],
+        "read": "antigravity.configuration.read",
+        "edit": "antigravity.configuration.edit",
+        "mcpServers": {
+          "transports": [
+            "stdio",
+            "http"
+          ],
+          "fields": [
+            "environment",
+            "headers"
+          ]
+        },
+        "hooks": {
+          "events": {
+            "turn-end": {
+              "event": "Stop"
+            },
+            "after-tool": {
+              "event": "PostToolUse",
+              "matchers": {
+                "shell": "run_command",
+                "edit": "edit_file|write_file"
+              }
+            },
+            "before-tool": {
+              "event": "PreToolUse",
+              "matchers": {
+                "shell": "run_command",
+                "edit": "edit_file|write_file"
+              }
+            }
+          }
+        },
+        "providers": {
+          "read": "antigravity.providers.read",
+          "edit": "antigravity.providers.edit",
+          "operations": [
+            "addProvider",
+            "updateProvider",
+            "removeProvider",
+            "setProvider",
+            "setModel"
+          ],
+          "listKeptBy": "lithe",
+          "probe": "antigravity.providers.probe",
+          "probes": [
+            "fetchModels",
+            "testConnection"
+          ]
+        }
+      }
+    }
+  ],
+  "toolDefinitions": [
+    {
+      "id": "io.github.lithe-idea.antigravity:agy",
+      "displayName": "Antigravity CLI",
+      "executableLayouts": [
+        {
+          "path": "bin/agy",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
+          "path": "agy.exe",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "bin/agy.exe",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "agy.cmd",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "bin/agy.cmd",
+          "platforms": [
+            "windows"
+          ]
+        }
+      ],
+      "executables": [
+        {
+          "id": "shell",
+          "kind": "command",
+          "command": "agy"
+        },
+        {
+          "id": "detected",
+          "kind": "toolchain",
+          "scope": "installed"
+        }
+      ],
+      "version": {
+        "arguments": [
+          "--version"
+        ],
+        "pattern": "(\\d+(?:\\.\\d+)*)"
+      },
+      "discovery": [
+        {
+          "root": {
+            "kind": "home"
+          },
+          "pattern": ".local"
+        },
+        {
+          "root": {
+            "kind": "home"
+          },
+          "pattern": ".gemini/antigravity-cli"
+        },
+        {
+          "root": {
+            "kind": "absolute",
+            "path": "/opt"
+          },
+          "pattern": "homebrew",
+          "platforms": [
+            "macos"
+          ]
+        },
+        {
+          "root": {
+            "kind": "absolute",
+            "path": "/usr"
+          },
+          "pattern": "local",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        }
+      ],
+      "commands": [
+        "agy"
+      ],
+      "launch": [
+        "${executable}",
+        "${arguments}"
+      ]
+    }
+  ],
+  "backend": {
+    "launch": {
+      "kind": "packaged",
+      "path": "bin/backend"
+    }
+  }
+}
