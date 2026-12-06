@@ -15,12 +15,14 @@
 mod configuration;
 #[cfg(test)]
 mod core_cache;
+mod documents;
 mod images;
 mod jsonc;
 mod latest_version;
 mod launch;
 mod models;
 mod network;
+mod probe;
 mod providers;
 mod records;
 mod session;
@@ -69,6 +71,12 @@ fn backend() -> Result<Backend, SdkError> {
         })?
         .function(providers::READ, |params, _| providers::read(&params))?
         .function(providers::EDIT, |params, _| providers::edit(&params))?
+        // Core calls it only when the user asks to list models or test a
+        // provider; nothing of the request or the answer is logged.
+        .function(probe::FUNCTION, |params, context| {
+            context.check_cancelled()?;
+            probe::probe(&params, &|name| std::env::var(name).ok())
+        })?
         // Core asks at most every six hours, or when the user checks.
         .function(latest_version::FUNCTION, |params, context| {
             context.check_cancelled()?;
@@ -178,6 +186,14 @@ mod tests {
             library["mcpServers"],
             json!({"transports": ["stdio", "http"], "fields": ["environment", "headers"]})
         );
+        // 资源库的斜杠命令是 Pi 的提示模板（agent 目录下的 prompts/*.md），只保存 argument-hint；
+        // Pi 没有子代理和规则，也没有给它启动的进程设变量的设置，所以不声明这几类。
+        assert_eq!(
+            library["commands"],
+            json!({"roots": ["${env:PI_CODING_AGENT_DIR}/prompts", "${userHome}/.pi/agent/prompts"],
+                   "extension": "md", "fields": ["argumentHint"]})
+        );
+        assert!(library.get("subagents").is_none() && library.get("rules").is_none());
         let providers = &agent["configuration"]["providers"];
         assert_eq!(providers["read"], providers::READ);
         assert_eq!(providers["edit"], providers::EDIT);
@@ -188,6 +204,8 @@ mod tests {
             .map(|operation| operation.as_str().expect("operation"))
             .collect();
         assert_eq!(operations, providers::OPERATIONS);
+        assert_eq!(providers["probe"], probe::FUNCTION);
+        assert_eq!(providers["probes"], json!(probe::PROBES));
         let package = concat!(env!("CARGO_MANIFEST_DIR"), "/../io.github.lithe-idea.pi");
         for key in ["path", "darkPath"] {
             let file = agent["icon"][key].as_str().expect("icon file");
@@ -206,6 +224,15 @@ mod tests {
             .is_some_and(|arguments| arguments
                 .iter()
                 .any(|argument| argument == "@earendil-works/pi-coding-agent")));
+        // The usage features Lithe offers for the agent: the user may price the agent's models; Pi reports no rate limits. This Core knows the
+        // declaration: one that names no feature is refused.
+        assert_eq!(
+            manifest["agents"][0]["usage"],
+            json!({ "customPrices": true })
+        );
+        let mut empty = manifest.clone();
+        empty["agents"][0]["usage"] = json!({});
+        assert!(lithe_plugin_manifest::validate_manifest_value(empty).is_err());
         if let Err(rejection) = lithe_plugin_manifest::validate_manifest_value(manifest) {
             panic!("{rejection:?}");
         }
