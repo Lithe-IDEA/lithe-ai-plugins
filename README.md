@@ -7,6 +7,7 @@
 | [`plugins/codex`](plugins/codex) | Codex | `io.github.lithe-idea.codex` | 在 Lithe 的 Agent 工具窗口里使用 Codex CLI，交出会话记录，读写 Codex 自己的 MCP 服务器和钩子配置，以及模型和供应商 |
 | [`plugins/claude-code`](plugins/claude-code) | Claude Code | `io.github.lithe-idea.claude-code` | 在 Lithe 的 Agent 工具窗口里使用 Claude Code，交出会话记录，读写 Claude Code 自己的 MCP 服务器和钩子配置，以及模型和供应商 |
 | [`plugins/pi`](plugins/pi) | Pi | `io.github.lithe-idea.pi` | 在 Lithe 的 Agent 工具窗口里使用 Pi，交出会话记录，读写 Pi 自己的 MCP 服务器配置，以及模型、供应商和思考等级 |
+| [`plugins/antigravity`](plugins/antigravity) | Antigravity | `io.github.lithe-idea.antigravity` | 在 Lithe 的 Agent 工具窗口里通过 `agy acp` 使用 Antigravity CLI，交出会话记录（含只读 SQLite 元数据补全），读写 MCP、Hooks 及自定义 Gemini 兼容供应商 |
 
 > English: Lithe's AI plugins, one directory each under `plugins/`: Codex and Claude Code run the CLIs inside Lithe's
 > Agent tool window, hand their session records to Lithe Core, and read and edit the CLIs' own MCP server and hook

@@ -1,0 +1,39 @@
+# Antigravity for Lithe
+
+让 [Lithe](https://github.com/1lck/Lithe-IDEA) 的 Agent 工具窗口直接使用 Google Antigravity CLI（`agy`）：
+在 Lithe 里通过官方 `agy acp`（Agent Client Protocol v1）流式对话、审批工具调用、切换模型/推理强度/模式和查看计划；
+在终端里运行 `agy` 与继续会话；把本机 `transcript.jsonl`（并用只读方式从 `conversation_summaries.db` 补全标题、工作目录与父子线程）交给 Lithe 统计用量、历史与全文搜索；
+在 Lithe 资源库读写 `~/.gemini/config/mcp_config.json`（`serverUrl`）和 `~/.gemini/config/hooks.json`；
+在 AI 管理窗口管理自定义 Gemini 兼容端点（`modelProvider: "gemini"` + `customModelsConfig`）。
+
+插件不携带 `agy` 本体，直接调用用户本机已安装的 `agy`。
+
+## 隐私与账号安全
+
+- **绝不接触谷歌账号凭据**：不读取、不修改、不拷贝 `~/.gemini/antigravity-cli/antigravity-oauth-token`、`~/.gemini/oauth_creds.json`、`~/.gemini/google_accounts.json` 或系统钥匙串中的 Google 登录条目；不自动执行 `--login`；不调用任何未公开的 Google 内部接口。
+- **只读 SQLite**：`conversation_summaries.db` 仅在扫描会话时以严格只读模式（`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`）查询标题、工作目录和父子会话 ID，绝不写入；不存在或被占用时自动降级为纯 `transcript.jsonl`。
+- **自定义供应商密钥隔离**：用户在 Lithe 中保存的自定义 Gemini 兼容端点密钥仅存在本插件独立的宿主凭据命名空间（`provider:<id>`），仅在用户显式切换到 `modelProvider: "gemini"` 时以环境变量 `GEMINI_API_KEY` 注入原生 `agy acp` 子进程；Google Account 模式下不注入任何环境变量，也不执行 `providers.probe` 探测。
+
+## 权限
+
+| 权限 | 用途 |
+| --- | --- |
+| `agents.native` | 通过官方 `agy acp` 在 Agent 窗口运行流式原生会话 |
+| `agents.run` | 在终端运行 `agy`、`agy --conversation <id>` 和 `agy update` |
+| `agents.sessions.read` | 读取 `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`（并只读查询 `conversation_summaries.db` 补全元数据） |
+| `agents.configuration` | 声明指令、技能目录，读写 `mcp_config.json`、`hooks.json` 和 `settings.json` 的暂存副本 |
+| `backend.launch` | 启动 Rust 后端 |
+| `credentials.store` | 仅在本插件命名空间内存储自定义 Gemini 兼容端点的 API Key |
+
+## 诊断日志
+
+| 操作 | 成功 | 失败 / 降级类别 |
+| --- | --- | --- |
+| `antigravity.sessions.scan` / `read` | 关闭成功记录（高频） | 返回结构化 `PluginError` |
+| `antigravity.configuration.read` | INFO | `configuration.unreadableFiles`、`configuration.skippedItems`（WARN） |
+| `antigravity.launch` / `configuration.edit` / `providers.*` | INFO | 返回结构化 `PluginError` |
+| 原生 ACP 会话通知 | — | `session.writeFailed`、`session.eventRefused`、`session.imageSkipped`（WARN，每会话每类一次） |
+
+## 兼容性
+
+按插件契约 v0（`schemaVersion: 0`、`pluginAPIVersion: 0`）编写，后端固定 Core main `b6957ad613cb4afe49190cd6e033f01cce2b2558`，需要 Lithe 桌面端 `desktop-v0.8.27` 或更新版本。按本机 `agy 1.5.25` 核对。

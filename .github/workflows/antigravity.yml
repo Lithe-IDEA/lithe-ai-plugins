@@ -1,0 +1,24 @@
+name: Antigravity
+
+on:
+  pull_request:
+    paths:
+      - plugins/antigravity/**
+      - .github/workflows/antigravity.yml
+      - .github/workflows/plugin.yml
+  push:
+    branches: [main]
+    paths:
+      - plugins/antigravity/**
+      - .github/workflows/antigravity.yml
+      - .github/workflows/plugin.yml
+
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    uses: ./.github/workflows/plugin.yml
+    with:
+      directory: antigravity
+      package: io.github.lithe-idea.antigravity

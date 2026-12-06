@@ -10,7 +10,7 @@ name: Release
 # changes.
 on:
   push:
-    tags: ["codex-v*", "claude-code-v*", "pi-v*"]
+    tags: ["codex-v*", "claude-code-v*", "pi-v*", "antigravity-v*"]
 
 permissions:
   contents: read
@@ -34,6 +34,7 @@ jobs:
             codex-v*) directory=codex package=io.github.lithe-idea.codex name=Codex ;;
             claude-code-v*) directory=claude-code package=io.github.lithe-idea.claude-code name="Claude Code" ;;
             pi-v*) directory=pi package=io.github.lithe-idea.pi name=Pi ;;
+            antigravity-v*) directory=antigravity package=io.github.lithe-idea.antigravity name=Antigravity ;;
             *) echo "::error::$TAG names no plugin of this repository"; exit 1 ;;
           esac
           {
