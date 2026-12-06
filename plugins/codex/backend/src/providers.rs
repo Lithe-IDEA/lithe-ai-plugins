@@ -1103,7 +1103,7 @@ mod tests {
         }
 
         fn config(&self) -> PathBuf {
-            self.0.join("codex/config.toml")
+            self.0.join("codex").join("config.toml")
         }
 
         fn write(&self, name: &str, text: &str) {
@@ -1118,7 +1118,7 @@ mod tests {
             let answer = read(
                 &json!({ "agentID": "codex", "files": [
                     { "id": CONFIG, "path": self.config(), "exists": self.config().exists() },
-                    { "id": HOOKS, "path": self.0.join("codex/hooks.json"), "exists": false },
+                    { "id": HOOKS, "path": self.0.join("codex").join("hooks.json"), "exists": false },
                 ] }),
                 &Places {
                     codex: Some(self.0.join("codex")),
@@ -1568,7 +1568,7 @@ base_url = "https://bedrock.example.test/v1"
             answer["profiles"],
             json!([{ "name": "work", "model": "gpt-5.5-mini", "provider": "team",
                 "source": { "layer": "profile", "profile": "work",
-                    "path": scratch.0.join("codex/work.config.toml") } }])
+                    "path": scratch.0.join("codex").join("work.config.toml") } }])
         );
         assert!(answer.get("profile").is_none());
         assert_eq!(
