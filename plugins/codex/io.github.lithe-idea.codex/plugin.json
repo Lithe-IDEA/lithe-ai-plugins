@@ -93,6 +93,7 @@
           "read": "codex.sessions.read"
         }
       ],
+      "usage": { "customPrices": true, "rateLimitAlerts": true },
       "configuration": {
         "instructions": {
           "roots": [
@@ -160,6 +161,11 @@
               }
             }
           }
+        },
+        "subagents": {
+          "roots": ["${env:CODEX_HOME}/agents", "${userHome}/.codex/agents"],
+          "extension": "toml",
+          "fields": ["model", "effort"]
         },
         "providers": {
           "read": "codex.providers.read",

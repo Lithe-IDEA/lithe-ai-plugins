@@ -1425,6 +1425,7 @@ dependencies = [
  "lithe-plugin-sdk",
  "lithe-protocol",
  "serde_json",
+ "serde_yaml_ng",
  "ureq",
  "webpki-root-certs",
  "zip",

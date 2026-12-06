@@ -40,6 +40,9 @@ webpki-root-certs = "1"
 # float_roundtrip a number of 17 digits can come back one digit shorter.
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+# Subagents, commands and rules are Markdown with YAML front matter, read as
+# Claude Code reads it.
+serde_yaml_ng = "0.10"
 
 [dev-dependencies]
 # Core's own check of the manifest, the one every host runs before installing

@@ -68,27 +68,27 @@ pub const OPERATIONS: [&str; 8] = [
 /// `env.ANTHROPIC_BASE_URL` 这个供应商的 ID 和显示名。CLI 不给它起名字，
 /// 这里直接用变量名，不需要翻译。Lithe 保存的供应商在用时，Core 会换成
 /// 保存的 ID 和名字。
-const CUSTOM: &str = "custom";
+pub(crate) const CUSTOM: &str = "custom";
 const CUSTOM_NAME: &str = "ANTHROPIC_BASE_URL";
-const FIRST_PARTY: &str = "firstParty";
-const BASE_URL: &str = "ANTHROPIC_BASE_URL";
-const MODEL: &str = "ANTHROPIC_MODEL";
-const CUSTOM_HEADERS: &str = "ANTHROPIC_CUSTOM_HEADERS";
+pub(crate) const FIRST_PARTY: &str = "firstParty";
+pub(crate) const BASE_URL: &str = "ANTHROPIC_BASE_URL";
+pub(crate) const MODEL: &str = "ANTHROPIC_MODEL";
+pub(crate) const CUSTOM_HEADERS: &str = "ANTHROPIC_CUSTOM_HEADERS";
 /// Lithe 写入密钥的变量：`Authorization: Bearer <值>`。
-const TOKEN: &str = "ANTHROPIC_AUTH_TOKEN";
+pub(crate) const TOKEN: &str = "ANTHROPIC_AUTH_TOKEN";
 /// CLI 的另一个密钥变量：`X-Api-Key: <值>`。
-const API_KEY: &str = "ANTHROPIC_API_KEY";
+pub(crate) const API_KEY: &str = "ANTHROPIC_API_KEY";
 const KEY_VARIABLES: [&str; 2] = [TOKEN, API_KEY];
 /// 凭据键名的前缀，后面接供应商 ID。
 const CREDENTIAL_PREFIX: &str = "provider:";
 /// 宿主凭据键名最长 128 字节。
 const MAX_CREDENTIAL_KEY: usize = 128;
 /// Core 对密钥的限制：1–1024 字节，没有控制字符。
-const MAX_KEY_BYTES: usize = 1024;
+pub(crate) const MAX_KEY_BYTES: usize = 1024;
 
 /// 内置供应商：CLI 里的 ID、显示名、选中它的变量，以及它的接口地址变量
 /// （按 CLI 查找的先后）。
-const BUILT_IN: [(&str, &str, Option<&str>, &[&str]); 7] = [
+pub(crate) const BUILT_IN: [(&str, &str, Option<&str>, &[&str]); 7] = [
     (FIRST_PARTY, "Anthropic", None, &[]),
     (
         "bedrock",
@@ -201,7 +201,7 @@ impl KeyStore for Credentials {
 
 /// 供应商密钥的凭据键名：`provider:<ID>`。ID 只有 ASCII 字母、数字、`-`、
 /// `_`、`.`，都是凭据键名允许的字符；键名最长 128 字节，所以 ID 最长 119。
-fn credential_key(id: &str) -> Result<String, FunctionError> {
+pub(crate) fn credential_key(id: &str) -> Result<String, FunctionError> {
     let key = format!("{CREDENTIAL_PREFIX}{id}");
     if key.len() > MAX_CREDENTIAL_KEY {
         return Err(id_too_long());
@@ -213,7 +213,7 @@ fn credential_key(id: &str) -> Result<String, FunctionError> {
 // Core 对回答的检查，照抄过来：回答里的每一项都要先过这些检查。
 
 /// 供应商 ID 或请求头名：1–128 字节的 ASCII 字母、数字、`-`、`_`、`.`。
-fn provider_id(id: &str) -> bool {
+pub(crate) fn provider_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ID_BYTES
         && id
@@ -223,7 +223,7 @@ fn provider_id(id: &str) -> bool {
 
 /// 环境变量名：ASCII 字母或 `_` 开头，后面是 ASCII 字母、数字、`_`，最多
 /// 128 字节。
-fn environment_name(name: &str) -> bool {
+pub(crate) fn environment_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()
@@ -235,7 +235,7 @@ fn environment_name(name: &str) -> bool {
 /// 可以回答的接口地址：`http` 或 `https`，有主机，没有用户名、密码、查询串
 /// 和片段，没有空白或控制字符，最多 2048 字节。别的地址可能带着凭据，
 /// 一律不回答。
-fn endpoint(url: &str) -> bool {
+pub(crate) fn endpoint(url: &str) -> bool {
     if url.len() > MAX_URL_BYTES
         || url
             .chars()
@@ -258,7 +258,7 @@ fn endpoint(url: &str) -> bool {
 }
 
 /// CLI 判断开关变量的方式。
-fn truthy(value: &Value) -> bool {
+pub(crate) fn truthy(value: &Value) -> bool {
     match value {
         Value::Bool(on) => *on,
         Value::String(text) => {
@@ -274,7 +274,7 @@ fn truthy(value: &Value) -> bool {
 
 /// 读 `settings.json`；CLI 会跳过解析不了的设置文件，这里也当它是空的。
 /// 第二项是它能否修改。
-fn settings(
+pub(crate) fn settings(
     file: Option<&crate::configuration::Given>,
 ) -> Result<(Map<String, Value>, bool), FunctionError> {
     let Some(file) = file else {
@@ -311,7 +311,7 @@ fn account_label(state: &Map<String, Value>) -> Option<String> {
 }
 
 /// `env` 块里的非空字符串变量。
-fn variable<'a>(env: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
+pub(crate) fn variable<'a>(env: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
     env.get(name)
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
@@ -431,6 +431,13 @@ fn read_with_extras(params: &Value) -> Result<(Value, Option<Vec<models::Extra>>
         && !settings.contains_key("apiKeyHelper");
     answer.insert("provider".into(), current);
     answer.insert("providers".into(), providers.into());
+    // 预设只有协议预设，不列厂商或中转站。Claude Code 只说 Anthropic Messages，
+    // 也不给协议起名字，所以只有这一个，不带协议、地址：由用户填端点，密钥
+    // 存进本插件的凭据（`listKeptBy: "lithe"` 的供应商不带密钥变量）。
+    answer.insert(
+        "presets".into(),
+        json!([{ "id": "anthropic-messages", "name": "Anthropic Messages" }]),
+    );
     answer.insert("profiles".into(), json!([]));
     if signed_in {
         if let Some(label) = state.as_ref().and_then(account_label) {
@@ -1200,9 +1207,22 @@ mod tests {
                 "speed",
                 "modelMenu",
                 "targets",
+                "presets",
             ],
         );
         assert_eq!(answer["format"], "litheAgentProviders");
+        // Core 对预设的规则里本插件会用到的：ID 合供应商 ID 规则且不重复、有
+        // 名字；`listKeptBy: "lithe"` 的预设不带密钥变量。
+        let mut preset_ids = std::collections::BTreeSet::new();
+        for preset in answer["presets"].as_array().map_or(&[][..], Vec::as_slice) {
+            known(
+                preset,
+                &["id", "name", "baseUrl", "model", "keysUrl", "kind"],
+            );
+            let id = preset["id"].as_str().expect("id");
+            assert!(provider_id(id) && preset_ids.insert(id.to_string()), "{id}");
+            assert!(name_ok(preset["name"].as_str().expect("name")));
+        }
         assert_eq!(answer["version"], 0);
         if !answer["model"].is_null() {
             known(&answer["model"], &["id", "source"]);
@@ -1421,6 +1441,11 @@ mod tests {
         );
         // 用的不是自己登录的账号，就不给账号。
         assert!(answer.get("account").is_none());
+        // 只有 Anthropic Messages 这一个协议预设。
+        assert_eq!(
+            answer["presets"],
+            json!([{ "id": "anthropic-messages", "name": "Anthropic Messages" }])
+        );
         let text = answer.to_string();
         for secret in [
             "synthetic-token-value",

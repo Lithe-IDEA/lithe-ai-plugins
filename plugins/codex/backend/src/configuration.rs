@@ -5,7 +5,10 @@
 //! `[hooks]` may hold hooks inline, and `hooks.json` (`hooks`). `read`
 //! reports the servers and hooks they configure, what the enabled Codex
 //! plugins add, and the skills Codex keeps outside the user's skills
-//! directory. `edit` applies one change to a staged copy of one file and
+//! directory, and the variables `[shell_environment_policy.set]` gives the
+//! commands Codex runs; the subagents of the declared directory are read in
+//! [`crate::documents`]. `edit` applies one change to a staged copy of one
+//! file and
 //! keeps everything else it holds; Core copies the file, checks that the
 //! change shows and replaces the file, so the backend never learns a file's
 //! own path from `edit` and writes only the copy.
@@ -27,6 +30,7 @@ use lithe_plugin_sdk::{FunctionError, PluginError};
 use serde_json::{json, Map, Value};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
 
+use crate::documents;
 use crate::launch::AGENT;
 use crate::text::one_line;
 
@@ -66,6 +70,7 @@ const MAX_PLUGINS: usize = 128;
 const MAX_SERVERS: usize = 256;
 const MAX_HOOKS: usize = 256;
 const MAX_SKILLS: usize = 512;
+const MAX_VARIABLES: usize = 256;
 const MAX_ARGS: usize = 64;
 const MAX_NAMES: usize = 64;
 /// The longest value of a variable or header Core keeps: 32 KiB.
@@ -238,6 +243,15 @@ fn variable_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// The name of a library environment variable: 1–128 ASCII letters, digits
+/// and `_`, not starting with a digit.
+fn library_variable(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_CHARS
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// `text` as a name to show: one line of at most 128 characters.
@@ -645,6 +659,28 @@ impl Found {
         taken
     }
 
+    /// The variables of `[shell_environment_policy.set]` with their values.
+    /// A value that is not text Core keeps is left out, and the variable goes
+    /// by its name alone; a name the library cannot hold is skipped. The
+    /// values go to Core and nowhere else: never into a log or an error.
+    fn environment(&mut self, set: &Value) -> Vec<Value> {
+        let mut variables = Vec::new();
+        for (name, value) in set.as_object().into_iter().flatten() {
+            if !library_variable(name) || variables.len() >= MAX_VARIABLES {
+                self.skipped += 1;
+                continue;
+            }
+            let mut variable = Map::new();
+            variable.insert("name".into(), name.clone().into());
+            if let Some(value) = value.as_str().filter(|value| value_ok(value, false)) {
+                variable.insert("value".into(), value.into());
+            }
+            variable.insert("origin".into(), "user".into());
+            variables.push(variable.into());
+        }
+        variables
+    }
+
     /// The skills in `dir`, one directory with a `SKILL.md` each.
     fn skills_in(&mut self, dir: &Path, provider: Option<&str>, disabled: &Disabled) {
         for (entry, path) in directories(dir) {
@@ -1020,6 +1056,7 @@ pub fn read(params: &Value, places: &Places) -> Result<Snapshot, FunctionError> 
     }
     // `[hooks]` holds the events beside `state`, which is no event.
     let inline_hooks = found.hooks(&config["hooks"], &Origin::User);
+    let environment = found.environment(&config["shell_environment_policy"]["set"]);
 
     let disabled = Disabled::of(&config);
     if let Some(codex) = &places.codex {
@@ -1036,6 +1073,7 @@ pub fn read(params: &Value, places: &Places) -> Result<Snapshot, FunctionError> 
     let mut targets = Map::new();
     if config_file.is_some() {
         targets.insert("mcpServers".into(), CONFIG.into());
+        targets.insert("environment".into(), CONFIG.into());
     }
     // Hooks go where the user keeps them: `config.toml` when only it holds
     // hooks, otherwise `hooks.json`. With hooks turned off they are only
@@ -1055,6 +1093,8 @@ pub fn read(params: &Value, places: &Places) -> Result<Snapshot, FunctionError> 
         }
     }
 
+    let documents = documents::read(params)?;
+
     Ok(Snapshot {
         answer: json!({
             "format": "litheAgentConfiguration",
@@ -1063,10 +1103,12 @@ pub fn read(params: &Value, places: &Places) -> Result<Snapshot, FunctionError> 
             "hooks": found.hooks,
             "hookEvents": EVENTS,
             "skills": found.skills,
+            "environment": environment,
+            "subagents": documents.subagents,
             "targets": targets,
         }),
-        unreadable: found.unreadable,
-        skipped: found.skipped,
+        unreadable: found.unreadable + documents.unreadable,
+        skipped: found.skipped + documents.skipped,
     })
 }
 
@@ -1244,6 +1286,10 @@ enum Change {
     RemoveServer(String),
     PutHook(Hook),
     RemoveHook(Hook),
+    /// A variable of `[shell_environment_policy.set]` and its value, which
+    /// is never logged.
+    PutVariable(String, String),
+    RemoveVariable(String),
 }
 
 impl Change {
@@ -1257,6 +1303,22 @@ impl Change {
                 .ok_or_else(invalid_params),
             (Some("hooks"), Some("put")) => Hook::of(&change["hook"]).map(Self::PutHook),
             (Some("hooks"), Some("remove")) => Hook::of(&change["hook"]).map(Self::RemoveHook),
+            (Some("environment"), Some("put")) => {
+                let variable = &change["variable"];
+                match (variable["name"].as_str(), variable["value"].as_str()) {
+                    (Some(name), Some(value))
+                        if library_variable(name) && value_ok(value, false) =>
+                    {
+                        Ok(Self::PutVariable(name.to_string(), value.to_string()))
+                    }
+                    _ => Err(invalid_params()),
+                }
+            }
+            (Some("environment"), Some("remove")) => change["name"]
+                .as_str()
+                .filter(|name| library_variable(name))
+                .map(|name| Self::RemoveVariable(name.to_string()))
+                .ok_or_else(invalid_params),
             _ => Err(invalid_params()),
         }
     }
@@ -1266,6 +1328,9 @@ impl Change {
 /// the staged copy, or leaving it when it already holds what is asked.
 pub fn edit(params: &Value) -> Result<Value, FunctionError> {
     check_agent(params)?;
+    if !params["document"].is_null() {
+        return documents::edit(params);
+    }
     let file = &params["file"];
     let (Some(id), Some(staging), Some(exists)) = (
         file["id"].as_str(),
@@ -1298,7 +1363,15 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
         (CONFIG, Change::RemoveHook(hook)) => toml_remove_hook(&text, hook)?,
         (_, Change::PutHook(hook)) => json_put_hook(&text, hook)?,
         (_, Change::RemoveHook(hook)) => json_remove_hook(&text, hook)?,
-        (_, Change::PutServer(_) | Change::RemoveServer(_)) => return Err(wrong_file()),
+        (CONFIG, Change::PutVariable(name, value)) => toml_put_variable(&text, name, value)?,
+        (CONFIG, Change::RemoveVariable(name)) => toml_remove_variable(&text, name)?,
+        (
+            _,
+            Change::PutServer(_)
+            | Change::RemoveServer(_)
+            | Change::PutVariable(..)
+            | Change::RemoveVariable(_),
+        ) => return Err(wrong_file()),
     };
     let changed = match edited {
         Some(text) => {
@@ -1519,6 +1592,55 @@ fn toml_remove_server(text: &str, name: &str) -> Result<Option<String>, Function
     doc.get_mut("mcp_servers")
         .and_then(Item::as_table_like_mut)
         .and_then(|servers| servers.remove(name))
+        .ok_or_else(not_found)?;
+    Ok(Some(doc.to_string()))
+}
+
+/// Makes `shell_environment_policy.set.<name>` the value, where the
+/// variable stands when it is there; a new `set` is a table of its own, or
+/// an inline one inside an inline policy.
+fn toml_put_variable(text: &str, name: &str, value: &str) -> Result<Option<String>, FunctionError> {
+    let mut doc = toml_doc(text)?;
+    let policy = doc
+        .entry("shell_environment_policy")
+        .or_insert(implicit_table());
+    let inline = policy.is_inline_table();
+    let policy = policy.as_table_like_mut().ok_or_else(invalid_file)?;
+    if policy.get("set").is_none() {
+        let set = if inline {
+            toml_edit::value(toml_edit::InlineTable::new())
+        } else {
+            Item::Table(Table::new())
+        };
+        policy.insert("set", set);
+    }
+    let set = policy
+        .get_mut("set")
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(invalid_file)?;
+    match set.get_mut(name) {
+        Some(item) if item.as_str() == Some(value) => return Ok(None),
+        Some(item) if item.is_value() => {
+            let decor = item.as_value().map(|old| old.decor().clone());
+            *item = toml_edit::value(value);
+            if let (Some(decor), Some(new)) = (decor, item.as_value_mut()) {
+                *new.decor_mut() = decor;
+            }
+        }
+        _ => {
+            set.insert(name, toml_edit::value(value));
+        }
+    }
+    Ok(Some(doc.to_string()))
+}
+
+fn toml_remove_variable(text: &str, name: &str) -> Result<Option<String>, FunctionError> {
+    let mut doc = toml_doc(text)?;
+    doc.get_mut("shell_environment_policy")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|policy| policy.get_mut("set"))
+        .and_then(Item::as_table_like_mut)
+        .and_then(|set| set.remove(name))
         .ok_or_else(not_found)?;
     Ok(Some(doc.to_string()))
 }
@@ -1800,6 +1922,9 @@ mod tests {
                 }
             }
         }
+        for variable in answer["environment"].as_array_mut().into_iter().flatten() {
+            variable.as_object_mut().expect("variable").remove("value");
+        }
         answer
     }
 
@@ -2030,7 +2155,7 @@ enabled = false
         // Both files hold hooks: new ones go to hooks.json.
         assert_eq!(
             answer["targets"],
-            json!({ "mcpServers": CONFIG, "hooks": HOOKS })
+            json!({ "mcpServers": CONFIG, "environment": CONFIG, "hooks": HOOKS })
         );
         assert_eq!(snapshot.skipped, 1);
         assert_eq!(snapshot.unreadable, 0);
@@ -2502,6 +2627,95 @@ enabled = false
     /// only how many items each category holds.
     ///
     /// `cargo test real_configuration -- --ignored --nocapture`
+    #[test]
+    fn environment_variables_are_put_into_and_removed_from_the_shell_policy() {
+        let scratch = Scratch::new();
+        scratch.write("codex/config.toml", "model = \"gpt-5.5\"\n");
+        let put = |name: &str, value: &str| json!({ "category": "environment", "op": "put", "variable": { "name": name, "value": value } });
+        assert_eq!(scratch.edit(CONFIG, put("API_TOKEN", "one")), Ok(true));
+        assert_eq!(scratch.edit(CONFIG, put("API_TOKEN", "one")), Ok(false));
+        assert_eq!(scratch.edit(CONFIG, put("API_TOKEN", "two")), Ok(true));
+        assert_eq!(
+            scratch.edit(CONFIG, put("PROXY_URL", "http://proxy")),
+            Ok(true)
+        );
+        assert_eq!(
+            scratch.text("codex/config.toml"),
+            "model = \"gpt-5.5\"\n\n[shell_environment_policy.set]\nAPI_TOKEN = \"two\"\nPROXY_URL = \"http://proxy\"\n"
+        );
+        let snapshot = scratch.read();
+        assert_eq!(snapshot.answer["targets"]["environment"], CONFIG);
+        assert_eq!(
+            snapshot.answer["environment"],
+            json!([
+                { "name": "API_TOKEN", "value": "two", "origin": "user" },
+                { "name": "PROXY_URL", "value": "http://proxy", "origin": "user" },
+            ])
+        );
+        let remove =
+            |name: &str| json!({ "category": "environment", "op": "remove", "name": name });
+        assert_eq!(scratch.edit(CONFIG, remove("API_TOKEN")), Ok(true));
+        assert_eq!(
+            scratch.edit(CONFIG, remove("API_TOKEN")),
+            Err("codex.configuration.notFound".into())
+        );
+
+        // An inline policy keeps its variables inline, beside its other keys.
+        scratch.write(
+            "codex/config.toml",
+            "shell_environment_policy = { inherit = \"core\" } # mine\n",
+        );
+        assert_eq!(scratch.edit(CONFIG, put("API_TOKEN", "x")), Ok(true));
+        assert_eq!(
+            scratch.text("codex/config.toml"),
+            "shell_environment_policy = { inherit = \"core\" , set = { API_TOKEN = \"x\" } } # mine\n"
+        );
+        assert_eq!(
+            scratch.edit(HOOKS, put("API_TOKEN", "x")),
+            Err("codex.configuration.wrongFile".into())
+        );
+        for bad in [put("1BAD", "x"), put("MY-VAR", "x"), put("NUL", "a\0b")] {
+            assert_eq!(
+                scratch.edit(CONFIG, bad),
+                Err("codex.configuration.invalidParams".into())
+            );
+        }
+    }
+
+    #[test]
+    fn subagents_are_read_from_the_files_core_lists_and_written_whole() {
+        let scratch = Scratch::new();
+        scratch.write(
+            "codex/agents/reviewer.toml",
+            "name = \"reviewer\"\ndescription = \"Reviews code\"\nmodel = \"gpt-5.5\"\ndeveloper_instructions = \"Review it.\"\n",
+        );
+        scratch.write("codex/agents/broken.toml", "name = ");
+        let listed = |file: &str| json!({ "category": "subagents", "file": file, "path": scratch.path(&format!("codex/agents/{file}")) });
+        let snapshot = read(
+            &json!({ "agentID": AGENT, "files": scratch.files(),
+                     "documents": [listed("reviewer.toml"), listed("broken.toml")] }),
+            &scratch.places(),
+        )
+        .unwrap_or_else(|error| panic!("{}", code(&error)));
+        assert_eq!(
+            snapshot.answer["subagents"],
+            json!([{ "file": "reviewer.toml", "name": "reviewer", "description": "Reviews code", "origin": "user" }])
+        );
+        assert_eq!(snapshot.skipped, 1);
+        let answer = edit(&json!({ "agentID": AGENT,
+            "document": { "category": "subagents", "file": "reviewer.toml",
+                          "staging": scratch.path("codex/agents/reviewer.toml"), "exists": true },
+            "change": { "category": "subagents", "op": "put",
+                        "subagent": { "name": "reviewer", "description": "Reviews code", "body": "Review it.",
+                                      "fields": { "effort": "high" } } } }))
+        .unwrap_or_else(|error| panic!("{}", code(&error)));
+        assert_eq!(answer["changed"], true);
+        assert_eq!(
+            scratch.text("codex/agents/reviewer.toml"),
+            "name = \"reviewer\"\ndescription = \"Reviews code\"\ndeveloper_instructions = \"Review it.\"\nmodel_reasoning_effort = \"high\"\n"
+        );
+    }
+
     #[test]
     #[ignore = "reads the Codex configuration of this computer"]
     fn real_configuration_leaks_no_value() {

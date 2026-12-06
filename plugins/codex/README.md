@@ -34,6 +34,7 @@
 > [#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)（`providers.read` 列出模型、推理强度和速度，修改 `setEffort`、`setSpeed`，`setModel` 带上推理强度和速度）。
 > [#268](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/268)（清单的 `latestVersion.function` 回答 CLI 的最新版本，`install.url` 给出安装说明页；插件按 CLI 自己的更新来源去问，走用户的代理设置）。
 > [#272](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/272)（清单的 `configuration.hooks` 声明资源库的通用 Hook 事件在 Codex 里的事件名和匹配条件）。
+> [#273](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/273)（清单的 `configuration.subagents` 声明子代理目录，`read` 报告子代理和 `environment`，`targets.environment` 指出变量写在哪个文件）。
 > [#266](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/266)（`providers.read` 的协议预设 `presets` 和带 `valueSet`、`variable` 的 `headers`，清单的 `editsHeaders` 让加、改供应商时带上请求头，`probe` 函数替用户列出供应商的模型和试连接）。
 > #262、#263、#268 和 #272 还没有发布的桌面端版本包含（0.8.26 固定的 Core 是 `362cb813`），要用这个 Core 提交或更新的 Core 构建的桌面端。
 > 按 Codex CLI 0.172.0 的真实输出和源码核对过，模型与供应商按 0.173 的源码核对，密钥字段按 openai/codex main `350d8a47` 核对；
@@ -49,10 +50,11 @@
 | 权限档案和审批人 | 权限档案就是 Codex 用 `permissionProfile/list` 列出的那些：内置的只读、默认（工作区）和用户在配置里定义的，插件不另维护一份名单；内置档案的名称和说明用 Codex 自己 `/permissions` 菜单的叫法（Read Only、Default、Full Access），用户定义的档案显示它的 ID 和说明。当前档案来自线程的 `activePermissionProfile`，没有档案对应时显示“Custom permissions”。审批人是 `approvalsReviewer` 的取值：你自己，或 Codex 的自动审核（Auto-review）。选好的档案和审批人随下一次 `turn/start` 的 `permissions`、`approvalsReviewer` 发出。完全访问（Full Access）和用户要求不允许的档案不提供，正在使用时照样显示，方便切走。按档案选权限属于 Codex 的实验接口，`initialize` 声明了 `experimentalApi`；Codex 列不出档案时不显示这一项 |
 | 权限 | Codex 要运行命令、改文件或要更多权限时在 Lithe 里询问：允许、本会话内都允许、拒绝。没有进行中的一轮或已有 16 个请求在等时，按拒绝回答，不让 CLI 一直等 |
 | 额度 | Codex 上报的账号额度窗口（主窗口和次窗口）的已用比例、窗口长度和重置时间，以及套餐类型，交给 Lithe 显示 |
+| 用量功能 | 清单在 Agent 上声明 `usage`：`rateLimitAlerts` 让用户在 Lithe 的用量页给 Codex 的额度窗口设提醒（最多 4 个百分比），`customPrices` 让用户给 Codex 的模型设自己的价格；两者由 Core 保存在 Lithe 的数据目录，插件不参与。插件没有实现当场读取额度（`rateLimits`）和汇率（`exchangeRates`）的后端函数，Lithe 点这两项时提示插件不支持 |
 | 终端 | 在 Lithe 的终端里直接运行 `codex`；“更新”运行 `codex update`；在终端里继续一个已记录的会话时运行 `codex resume <会话 ID>`（清单的 `terminal.resumeArguments`） |
 | 安装 CLI | 找不到 `codex` 时，Lithe 提示并打开插件管理，在 Codex 的 Agent 卡片上用 npm 安装 `@openai/codex`：装进 Lithe 为插件管理的目录，或装到 npm 的全局目录；运行前显示完整命令行、会联网和安装位置，用户确认后才运行 |
-| 会话记录 | 读 `~/.codex/sessions` 和 `~/.codex/archived_sessions` 下的 `**/*.jsonl`（设置了 `CODEX_HOME` 时读它下面的同名目录），给 Lithe 的用量统计、历史列表和全文搜索：每次模型调用的模型、输入、输出和缓存读取；会话标题（第一句提示词）、工作目录、CLI 版本、从哪个会话分叉；子代理线程的调用归到启动它的会话，Lithe 要线程时（`threads`）另报每个子代理线程：线程 ID、类别（`source.subagent` 的 `review`、`compact` 等取值，`{"other": 名字}` 的名字，或别的线程启动的子代理的 `agent_role`）、启动它的线程（只在不是会话主线程时给出）、开始和最后改动的时间；子代理收到的任务在开发者消息或固定的审查模板里，所以线程不给标题；分叉出来的子代理文件开头抄着上级线程的历史，这部分不再收录，避免同一段对话在搜索里出现两次；只调用一次模型的轮次带上首个令牌时间和时长，给 Lithe 的输出速度排行；Lithe 要提示范围时（`promptRanges`）每次调用另报这一轮用户提示所在的行：用户自己输入的最后一句，Codex 作为用户消息加进去的环境和指令不算，轮次结束或中止后清掉，没有提示的轮次（如子代理继承来的）不报；Lithe 用它显示请求的提示开头、在会话里定位请求 |
-| 资源库 | Lithe 的 Agent 资源库（指令、技能、MCP 服务器、Hooks）读到 Codex 现在的配置：`config.toml` 的 MCP 服务器（`enabled = false` 的标为已关闭），`hooks.json` 和 `config.toml` 的 `[hooks]` 里的 Hook，Codex 自带的技能和旧技能目录里的技能（按 `skills.config` 去掉停用的），以及启用的 Codex 插件带来的 MCP 服务器、Hook 和技能（标出来自哪个插件，只显示，不修改）。用户在资源库里给 Codex 打开或关掉一个 MCP 服务器或 Hook 时，插件改 Codex 自己的配置文件，其余内容、注释和格式原样保留。资源库里用通用事件写的 Hook（答完一轮、工具调用前后、发出提示时、会话开始时）按清单的 `configuration.hooks` 写成 Codex 的 `Stop`、`PostToolUse`、`PreToolUse`、`UserPromptSubmit`、`SessionStart`，“运行命令”匹配 `Bash`，“修改文件”匹配 `apply_patch`，会话开始的五种方式（`startup`、`resume`、`clear`、`compact`、`fork`）同名；翻译由 Core 按声明完成，后端收到的就是 Codex 的写法。指令写进 `AGENTS.md`、技能链接进 `~/.agents/skills` 由 Core 完成，不经后端 |
+| 会话记录 | 读 `~/.codex/sessions` 和 `~/.codex/archived_sessions` 下的 `**/*.jsonl`（设置了 `CODEX_HOME` 时读它下面的同名目录），给 Lithe 的用量统计、历史列表和全文搜索：每次模型调用的模型、输入、输出和缓存读取；会话标题（第一句提示词）、工作目录、CLI 版本、从哪个会话分叉；子代理线程的调用归到启动它的会话，Lithe 要线程时（`threads`）另报每个子代理线程：线程 ID、类别（`source.subagent` 的 `review`、`compact` 等取值，`{"other": 名字}` 的名字，或别的线程启动的子代理的 `agent_role`）、启动它的线程（只在不是会话主线程时给出）、开始和最后改动的时间；子代理收到的任务在开发者消息或固定的审查模板里，所以线程不给标题；分叉出来的子代理文件开头抄着上级线程的历史，这部分不再收录，避免同一段对话在搜索里出现两次；只调用一次模型的轮次带上首个令牌时间和时长，给 Lithe 的输出速度排行；Lithe 要提示范围时（`promptRanges`）每次调用另报这一轮用户提示所在的行：用户自己输入的最后一句，Codex 作为用户消息加进去的环境和指令不算，轮次结束或中止后清掉，没有提示的轮次（如子代理继承来的）不报；Lithe 用它显示请求的提示开头、在会话里定位请求；每次调用还报回复要求的工具调用次数（`toolUses`）：Codex 先写一次回复的各项再写结束它的用量记录，用量记录之前的 `function_call`、`custom_tool_call`、`local_shell_call`、`web_search_call`、`tool_search_call` 算这次调用的；被中止的轮次没有用量记录，Codex 不留下可以标为已取消的调用；每次调用报用途（`purpose`），Lithe 按它分组和筛选用量：主对话是 `main`，压缩上下文的那次调用是 `compact`，子线程按 Codex 记下的来源（`session_meta.source.subagent`）报 `guardian`（审核权限请求）、`review`、`compact`、`memory_consolidation` 这类 Codex 自己的叫法，另一个线程派出的代理报 `subagent` |
+| 资源库 | Lithe 的 Agent 资源库（指令、技能、MCP 服务器、Hooks）读到 Codex 现在的配置：`config.toml` 的 MCP 服务器（`enabled = false` 的标为已关闭），`hooks.json` 和 `config.toml` 的 `[hooks]` 里的 Hook，Codex 自带的技能和旧技能目录里的技能（按 `skills.config` 去掉停用的），以及启用的 Codex 插件带来的 MCP 服务器、Hook 和技能（标出来自哪个插件，只显示，不修改）。用户在资源库里给 Codex 打开或关掉一个 MCP 服务器或 Hook 时，插件改 Codex 自己的配置文件，其余内容、注释和格式原样保留。资源库里用通用事件写的 Hook（答完一轮、工具调用前后、发出提示时、会话开始时）按清单的 `configuration.hooks` 写成 Codex 的 `Stop`、`PostToolUse`、`PreToolUse`、`UserPromptSubmit`、`SessionStart`，“运行命令”匹配 `Bash`，“修改文件”匹配 `apply_patch`，会话开始的五种方式（`startup`、`resume`、`clear`、`compact`、`fork`）同名；翻译由 Core 按声明完成，后端收到的就是 Codex 的写法。指令写进 `AGENTS.md`、技能链接进 `~/.agents/skills` 由 Core 完成，不经后端。子代理是清单声明的 `agents` 目录（`$CODEX_HOME` 或 `~/.codex` 下）里的角色文件，每个一个 `.toml`：`name`、`description` 和作为正文的 `developer_instructions`，资源库另存 `model` 和 `model_reasoning_effort`（推理强度），写入时只改这几个键，角色覆盖的其余设置（如 `sandbox_mode`）和注释原样保留。环境变量是 `config.toml` 的 `[shell_environment_policy.set]`，Codex 把它们加进自己运行的命令的环境；资源库的变量连值写进去、从中删掉。Codex 的自定义提示已被技能取代，它的 rules 是命令策略，所以不声明斜杠命令和规则 |
 | 模型与供应商 | Lithe 的 AI 管理窗口读到 Codex `config.toml` 里的默认模型（`model`）、当前供应商（`model_provider`，没写时是内置的 `openai`）、Codex 内置的 6 个供应商和用户在 `[model_providers.<ID>]` 里定义的供应商（名称、地址、密钥变量、有没有写在配置里的密钥、协议，请求头和查询参数只给名字），以及 `$CODEX_HOME/<名字>.config.toml` 配置档里的模型和供应商（只显示）。用户在 Lithe 里加、改、删一个自定义供应商（可以填密钥，只写不读回），或换默认模型、推理强度、速度和当前供应商时，插件改 `config.toml`，其余内容、注释和格式原样保留。请求头可以在 Lithe 里连值加、改、删（值只写不读回）；加供应商时有一个协议预设 OpenAI Responses（Codex 只说这一种协议），地址由用户填。用户要求时，插件替他列出供应商提供的模型，或发一个最小的 Responses 请求试连接，只回答结果分类、状态码和服务器的错误代码 |
 | 模型清单、推理强度和速度 | 用 OpenAI 自己的接口（`model_provider` 是 `openai`，也没有用 `openai_base_url` 换地址）时，AI 管理窗口列出 Codex 选择器里的模型（名字、说明、上下文窗口、支持的推理强度和速度及默认值），当前推理强度（`model_reasoning_effort`）和速度（`service_tier`，标准速度是 `default`）没写时用所选模型的默认值；用别的供应商时不列模型，Lithe 就不限制设哪个模型。清单的来源见下面的“工作方式”。Codex 没有能配置的模型菜单，所以不声明 `setModelMenu` |
 
@@ -71,8 +73,12 @@
   `bearer_token_env_var`（以及 `bearer_token`）在文件里没有值，只给名字：前者是环境变量名，后两者是请求头名，令牌记作 `Authorization`。
   Hook 给出事件、匹配条件、命令和超时。技能给出名称和 `SKILL.md` 开头 frontmatter 里的 `description`，
   不含其余内容。`projects` 里的受信任目录不输出。命令和参数只在本机的资源库里显示，不写进日志。
+- **环境变量的值只交给 Core。** `[shell_environment_policy.set]` 的每个变量连值报告给 Core，Core 拿值判断 Codex 里的变量是不是资源库写进去的、
+  导入时连值导入；值存进只有本人能读的 `library.json`，它自己的读回答只说有没有值。后端不把值写进日志和错误；值不是 Core 能存的文本
+  （不是字符串、超过 32 KiB、带 NUL）时只给名字，名字不是字母、数字和 `_`（不以数字开头）的不列。
 - **只读声明的位置。** 资源库读取只打开 Core 传来的 `config.toml` 和 `hooks.json`（清单声明在 `$CODEX_HOME` 或 `~/.codex` 下），
   以及 Codex 目录下的 `skills/.system`、旧的用户技能目录 `skills` 和 `plugins/cache` 里启用的插件；插件里的相对路径不能指到插件目录外面。
+  子代理只读 Core 列出的角色文件，最多读 1 MiB。
   不读项目里的 `.codex/`，也不读管理员的 `/etc/codex`。
 - **模型与供应商也只给名字。** 供应商的地址只在不带用户名、密码、查询串和片段时给出；`http_headers`、`env_http_headers` 只给请求头名，`query_params` 只给参数名，`env_http_headers` 引用的环境变量只给名字；请求头、查询参数和环境变量的值都不输出。供应商表里的 `experimental_bearer_token` 只回答有没有（`keySet`），值不进回答、错误和日志。配置档只读 `$CODEX_HOME`（没设时 `~/.codex`）下的 `*.config.toml`，最多 64 个。模型清单另读 `$CODEX_HOME`（没设时 `~/.codex`）下的 `models_cache.json`，只取模型的 ID、名字、说明、推理强度、速度和上下文窗口。不运行 `codex`。读取不读进程环境、不联网；只有用户在 Lithe 里点了“获取模型”或“测试连接”时，`codex.providers.probe` 才从进程环境取这个供应商的密钥变量、`env_http_headers` 指向的变量和代理、证书设置，向供应商的地址发一个请求（不跟随重定向）；密钥、请求头的值和服务器的消息不进回答、错误和日志。
 - **只写 Core 给的副本。** 修改时后端只改 Core 放在暂存目录里的副本，不知道真实文件的路径；Core 重新读一遍副本、确认改动生效，
@@ -130,6 +136,12 @@
   再加 `disabled_tools`、`startup_timeout_sec` 和 `tool_timeout_sec`；服务器原有的其他键随之去掉。文件里的写法不同（例如用子表写 `env`）
   但内容一样时不算改动。Core 不会发的服务器（缺值、名字不合规、请求头重名、超时不在 1–86400 等）整条拒绝，错误里不带值。新的 Hook 放进用户已经放 Hook 的文件：只有 `config.toml` 里有 Hook 时写进
   `[hooks]`，否则写进 `hooks.json`；`config.toml` 里 `[features] hooks = false` 时 Hook 只显示，不修改。
+  环境变量只写进 `config.toml` 的 `[shell_environment_policy.set]`：同名的就地换值，新的加在末尾；没有这一节时新建
+  `[shell_environment_policy.set]` 表，`shell_environment_policy` 写成行内表时 `set` 也写成行内表；删除时只去掉这个键。
+- 子代理（Codex 0.173 的角色文件）：没有 `name`、`description` 或 `developer_instructions`，或不是合法 TOML 的文件 Codex 不加载，也不列；
+  名字只列资源库能用的（小写字母、数字、`-`、`_`，最长 64 字节）。写入时 Core 给出整份子代理：`name`、`description` 和 `developer_instructions`
+  就地改值（多行的正文能写成 `'''` 字面量时就这样写），`model` 和 `model_reasoning_effort` 没给就删掉，其余键、注释和顺序不变。
+  Core 删除角色文件时不经后端。
 - Codex 按文件路径、事件、组序号和处理器序号记 Hook 的信任和开关（`config.toml` 的 `[hooks.state]`）。后端从不写这一节，
   所以从 Lithe 加的 Hook 要在 Codex 的 `/hooks` 里信任后才运行；为了不让别的 Hook 的信任失效，新的 Hook 总是作为新的一组加在末尾，
   删掉一个 Hook 后留下的空组只在它后面没有别的组时才去掉。在 Codex 里关掉的 Hook 资源库照样列出：`[hooks.state]` 的键带着真实路径，
