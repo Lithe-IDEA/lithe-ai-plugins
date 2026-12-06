@@ -20,6 +20,7 @@ mod latest_version;
 mod launch;
 mod models;
 mod network;
+mod probe;
 mod providers;
 mod records;
 mod session;
@@ -73,6 +74,12 @@ fn backend() -> Result<Backend, SdkError> {
             providers::read(&params, &configuration::Places::of_this_user())
         })?
         .function(providers::EDIT, |params, _| providers::edit(&params))?
+        // Core calls it only when the user asks to list models or test a
+        // provider; nothing of the request or the answer is logged.
+        .function(probe::FUNCTION, |params, context| {
+            context.check_cancelled()?;
+            probe::probe(&params, &|name| std::env::var(name).ok())
+        })?
         // Core asks at most every six hours, or when the user checks.
         .function(latest_version::FUNCTION, |params, context| {
             context.check_cancelled()?;
@@ -167,6 +174,9 @@ mod tests {
             providers["operations"],
             serde_json::json!(providers::OPERATIONS)
         );
+        assert_eq!(providers["editsHeaders"], true);
+        assert_eq!(providers["probe"], probe::FUNCTION);
+        assert_eq!(providers["probes"], serde_json::json!(probe::PROBES));
         // 资源库的通用 Hook 事件都写成 Codex 运行的事件（read 的 hookEvents），
         // 不然 Core 写入时以 unsupportedEvent 拒绝；Core 不认识的通用事件过不了校验。
         let events = library["hooks"]["events"].as_object().expect("hook events");

@@ -178,7 +178,10 @@
             "setEffort",
             "setSpeed",
             "setProvider"
-          ]
+          ],
+          "editsHeaders": true,
+          "probe": "codex.providers.probe",
+          "probes": ["fetchModels", "testConnection"]
         }
       }
     }
