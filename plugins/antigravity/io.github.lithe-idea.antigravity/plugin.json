@@ -34,8 +34,7 @@
       "id": "antigravity",
       "displayName": "Antigravity",
       "icon": {
-        "path": "icons/antigravity.svg",
-        "darkPath": "icons/antigravity-dark.svg",
+        "path": "icons/antigravity.png",
         "mode": "original"
       },
       "tool": "io.github.lithe-idea.antigravity:agy",

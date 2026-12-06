@@ -1,28 +1,11 @@
-antigravity.svg and antigravity-dark.svg are the Antigravity mark from
-lobe-icons (@lobehub/icons-static-svg, icons/antigravity.svg,
-https://github.com/lobehub/lobe-icons), filled with solid colors (#3186FF for
-light and #60A5FA for dark, because the host draws solid fills only).
+antigravity.png is the official Google Antigravity mark from
+https://antigravity.google/assets/image/antigravity-logo.png (resized to
+128×128 RGBA PNG).
+
+Per Lithe's plugin icon guidelines, plugins must prefer SVG whenever possible;
+PNG is used here only because the official multi-color soft-blur artwork uses
+SVG <mask> and <filter>/<feGaussianBlur> effects that vector-only SVG icon
+compilers cannot express.
+
 Google Antigravity is a trademark of Google LLC; the mark only names the CLI
 this plugin runs.
-
-MIT License
-
-Copyright (c) 2023 LobeHub
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.

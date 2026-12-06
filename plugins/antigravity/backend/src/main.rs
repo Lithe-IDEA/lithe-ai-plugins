@@ -131,8 +131,9 @@ mod tests {
             "/../io.github.lithe-idea.antigravity"
         );
         for key in ["path", "darkPath"] {
-            let file = agent["icon"][key].as_str().expect("icon");
-            assert!(std::path::Path::new(pkg).join(file).is_file(), "{file}");
+            if let Some(file) = agent["icon"][key].as_str() {
+                assert!(std::path::Path::new(pkg).join(file).is_file(), "{file}");
+            }
         }
     }
 }
