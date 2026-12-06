@@ -58,6 +58,12 @@ const MAX_STATE_ID: usize = 64;
 /// subagent type of the agent it names. With the four lists above, a full
 /// list of the longest IDs and types stays under Core's 64 KiB of state.
 const MAX_PENDING_KINDS: usize = 64;
+
+/// Most tool calls Core takes for one model call.
+const MAX_TOOL_USES: u64 = 1_000_000;
+
+/// The line Claude Code writes when the user stops a reply.
+const INTERRUPTED: &str = "[Request interrupted by user]";
 /// The tools that start a subagent: `Agent`, called `Task` before.
 const AGENT_TOOLS: &[&str] = &["Agent", "Task"];
 /// Searchable text of one span.
@@ -75,9 +81,15 @@ const MAX_MESSAGE: usize = 256 * 1024;
 /// out; a host that pages a record in ranges well below it never meets it.
 const MAX_MESSAGES_BYTES: usize = 896 * 1024;
 
-/// User text the CLI writes for itself: command echoes, their output and
-/// reminders, which are neither titles nor the user's words.
-const GENERATED: &[&str] = &["<command-", "<local-command-", "<system-reminder>"];
+/// User text the CLI writes for itself: command echoes, their output,
+/// reminders and the note that the user stopped a reply, which are neither
+/// titles nor the user's words.
+const GENERATED: &[&str] = &[
+    "<command-",
+    "<local-command-",
+    "<system-reminder>",
+    "[Request interrupted by user",
+];
 
 fn check_source(params: &Value) -> Result<(), FunctionError> {
     if params["agentID"] == AGENT && params["sourceID"] == SOURCE {
@@ -149,6 +161,16 @@ fn user_text(line: &Value) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
+/// The tool calls an assistant line asks for.
+fn tool_uses(line: &Value) -> u64 {
+    line["message"]["content"].as_array().map_or(0, |blocks| {
+        blocks
+            .iter()
+            .filter(|block| block["type"] == "tool_use")
+            .count() as u64
+    })
+}
+
 /// The text blocks of an assistant line, joined.
 fn assistant_text(line: &Value) -> String {
     line["message"]["content"]
@@ -170,8 +192,11 @@ fn assistant_text(line: &Value) -> String {
 /// In a subagent's file, `started` and `titled` hold the file's thread: its
 /// start was reported, and its title was reported or can no longer come.
 /// `kinds` holds the `Agent` calls of either kind of file whose result has
-/// not come yet, with the subagent type each asked for, and `prompt` the
-/// session and line of the file's latest prompt.
+/// not come yet, with the subagent type each asked for, `prompt` the
+/// session and line of the file's latest prompt, and `tools` the file's
+/// latest message with the tool calls its lines asked for so far: Claude
+/// Code writes each block of a message on a line of its own, and the lines
+/// of a message still being written can fall in the next chunk.
 #[derive(Default)]
 struct State {
     started: BTreeSet<String>,
@@ -180,6 +205,7 @@ struct State {
     homed: BTreeSet<String>,
     kinds: Vec<(String, String)>,
     prompt: Option<(String, Range)>,
+    tools: Option<(String, u64)>,
 }
 
 impl State {
@@ -219,6 +245,15 @@ impl State {
             .filter(|session| Self::fits(session))
             .zip(Range::load(prompt))
             .map(|(session, range)| (session.to_string(), range));
+        let tools = &value["tools"];
+        let tools = string(tools, "call")
+            .filter(|call| Self::fits(call))
+            .zip(
+                tools["count"]
+                    .as_u64()
+                    .filter(|count| *count <= MAX_TOOL_USES),
+            )
+            .map(|(call, count)| (call.to_string(), count));
         Self {
             started: list("started"),
             titled: list("titled"),
@@ -226,6 +261,7 @@ impl State {
             homed: list("homed"),
             kinds,
             prompt,
+            tools,
         }
     }
 
@@ -238,7 +274,23 @@ impl State {
         if let Some((session, range)) = &self.prompt {
             state["prompt"] = json!({ "session": session, "start": range.start, "end": range.end });
         }
+        if let Some((call, count)) = &self.tools {
+            state["tools"] = json!({ "call": call, "count": count });
+        }
         state
+    }
+
+    /// The tool calls message `call` asked for up to and with a line that
+    /// asks for `more`: the lines before it were counted when they came,
+    /// in this chunk or an earlier one.
+    fn count_tools(&mut self, call: &str, more: u64) -> u64 {
+        let before = match &self.tools {
+            Some((latest, count)) if latest == call => *count,
+            _ => 0,
+        };
+        let count = before.saturating_add(more).min(MAX_TOOL_USES);
+        self.tools = Self::fits(call).then(|| (call.to_string(), count));
+        count
     }
 
     /// The latest prompt of `session` before `range`, the line of a call.
@@ -326,6 +378,9 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
     let mut sessions: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     let mut threads: BTreeMap<(String, String), Map<String, Value>> = BTreeMap::new();
     let mut calls: BTreeMap<String, Value> = BTreeMap::new();
+    // The message of each session still being written when its last line
+    // came: the user stopping the reply next makes it a cancelled call.
+    let mut open: BTreeMap<String, String> = BTreeMap::new();
     let mut spans = Vec::new();
     let lines = params["lines"]
         .as_array()
@@ -368,6 +423,15 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
                     if let Some(prompt) = state.prompt_of(session, range).filter(|_| prompts) {
                         call["promptRange"] = prompt.json();
                     }
+                    if call.get("errorCategory").is_none() {
+                        let asked = tool_uses(&line);
+                        call["toolUses"] = state.count_tools(&key, asked).into();
+                        if line["message"]["stop_reason"].is_null() {
+                            open.insert(session.to_string(), key.clone());
+                        } else {
+                            open.remove(session);
+                        }
+                    }
                     // Later lines of a message carry its usage so far.
                     calls.insert(key, call);
                 }
@@ -377,6 +441,14 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
                 }
             }
             "user" => {
+                let stopped = open.remove(session);
+                if user_text(&line).as_deref() == Some(INTERRUPTED) {
+                    // A reply cut off while it was written; a stop while the
+                    // request waited, or while a tool ran, left no call open.
+                    if let Some(call) = stopped.and_then(|key| calls.get_mut(&key)) {
+                        call["cancelled"] = true.into();
+                    }
+                }
                 if let Some(text) = prompt_text(&line) {
                     spans.push(span(session, at, range, &text));
                     if State::fits(session) {
@@ -616,7 +688,12 @@ fn call(line: &Value, session: &str, at: Option<i64>, range: Range) -> Option<(S
     call.insert("startedAtMs".into(), at.into());
     call.insert("compaction".into(), false.into());
     call.insert("range".into(), range.json());
-    if let Some(thread) = token_of(line, "agentId") {
+    // The purpose Core groups usage by: the conversation, or a subagent's
+    // thread. The session file names no other kind of call.
+    let thread = token_of(line, "agentId");
+    let purpose = if thread.is_some() { "subagent" } else { "main" };
+    call.insert("purpose".into(), purpose.into());
+    if let Some(thread) = thread {
         call.insert("threadID".into(), thread.into());
     }
     Some((key.to_string(), Value::Object(call)))
@@ -1070,6 +1147,120 @@ mod tests {
         assert!(next["state"].get("prompt").is_none());
     }
 
+    /// An assistant line of message `id` with one block of `kind`, and the
+    /// stop reason its lines carry once the reply is done.
+    fn reply_line(id: &str, kind: &str, stop: Option<&str>) -> Value {
+        let block = match kind {
+            "tool_use" => {
+                json!({ "type": "tool_use", "id": format!("tu-{id}"), "name": "Read", "input": {} })
+            }
+            _ => json!({ "type": kind, "text": "Working" }),
+        };
+        json!({ "type": "assistant", "sessionId": S, "timestamp": "2026-11-28T00:00:02.000Z",
+            "message": { "id": id, "model": "claude-opus-5-5", "stop_reason": stop,
+                "content": [block], "usage": { "input_tokens": 3, "output_tokens": 40 } } })
+    }
+
+    fn user_line(text: &str) -> Value {
+        json!({ "type": "user", "sessionId": S, "timestamp": "2026-11-28T00:00:03.000Z",
+            "message": { "role": "user", "content": [{ "type": "text", "text": text }] } })
+    }
+
+    fn tool_result() -> Value {
+        json!({ "type": "user", "sessionId": S, "timestamp": "2026-11-28T00:00:03.000Z",
+            "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t", "content": "ok" }] } })
+    }
+
+    fn calls_of(answer: &Value) -> BTreeMap<String, Value> {
+        answer["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| (call["key"].as_str().unwrap().to_string(), call.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn counts_the_tool_calls_each_reply_asks_for_across_its_lines_and_chunks() {
+        let path = "/h/.claude/projects/-w-app/s.jsonl";
+        let first = chunk(
+            0,
+            &[
+                reply_line("msg_a", "thinking", Some("tool_use")),
+                reply_line("msg_a", "tool_use", Some("tool_use")),
+                reply_line("msg_a", "tool_use", Some("tool_use")),
+                tool_result(),
+                reply_line("msg_b", "text", Some("end_turn")),
+                reply_line("msg_c", "tool_use", None),
+            ],
+        );
+        let end = first
+            .last()
+            .map(|line| line["offset"].as_u64().unwrap() + line["length"].as_u64().unwrap())
+            .unwrap();
+        let answer = scan(&params(path, first, None)).expect("scan");
+        let calls = calls_of(&answer);
+        assert_eq!(calls["msg_a"]["toolUses"], 2);
+        // The main conversation's calls are its own purpose.
+        assert!(calls.values().all(|call| call["purpose"] == "main"));
+        assert_eq!(calls["msg_b"]["toolUses"], 0);
+        assert_eq!(calls["msg_c"]["toolUses"], 1);
+        assert!(calls.values().all(|call| call.get("cancelled").is_none()));
+
+        // The rest of a message still being written comes in the next chunk:
+        // its tool calls add to those counted before.
+        let second = chunk(end, &[reply_line("msg_c", "tool_use", Some("tool_use"))]);
+        let answer = scan(&params(path, second, Some(answer["state"].clone()))).expect("scan");
+        assert_eq!(calls_of(&answer)["msg_c"]["toolUses"], 2);
+
+        // Without the state, as on a scan from the start of the file, only
+        // the chunk's own lines count.
+        let again = chunk(end, &[reply_line("msg_c", "tool_use", Some("tool_use"))]);
+        let answer = scan(&params(path, again, None)).expect("scan");
+        assert_eq!(calls_of(&answer)["msg_c"]["toolUses"], 1);
+    }
+
+    #[test]
+    fn a_reply_the_user_stopped_while_it_was_written_is_cancelled() {
+        let path = "/h/.claude/projects/-w-app/s.jsonl";
+        let answer = scan(&params(
+            path,
+            chunk(
+                0,
+                &[
+                    user_line("Refactor the parser"),
+                    // A reply cut off: its lines never got a stop reason.
+                    reply_line("msg_cut", "thinking", None),
+                    reply_line("msg_cut", "text", None),
+                    user_line(INTERRUPTED),
+                    // A stop while a tool ran, after a finished reply.
+                    reply_line("msg_done", "tool_use", Some("tool_use")),
+                    user_line("[Request interrupted by user for tool use]"),
+                    // A stop while the next request waited: the last reply was done.
+                    reply_line("msg_waited", "tool_use", Some("tool_use")),
+                    tool_result(),
+                    user_line(INTERRUPTED),
+                    // A reply still being written when the user wrote something else.
+                    reply_line("msg_open", "text", None),
+                    user_line("Keep going"),
+                ],
+            ),
+            None,
+        ))
+        .expect("scan");
+        let calls = calls_of(&answer);
+        assert_eq!(calls["msg_cut"]["cancelled"], true);
+        assert!(calls["msg_cut"].get("errorCategory").is_none());
+        for key in ["msg_done", "msg_waited", "msg_open"] {
+            assert!(
+                calls[key].get("cancelled").is_none(),
+                "{key} is not cancelled"
+            );
+        }
+        // The CLI's interruption line is not a prompt: no span holds it.
+        assert!(!answer["spans"].to_string().contains("interrupted"));
+    }
+
     #[test]
     fn scans_sessions_calls_and_spans() {
         let answer = scan(&params(
@@ -1159,6 +1350,7 @@ mod tests {
         assert_eq!(answer["sessions"], json!([]));
         assert_eq!(answer["calls"][0]["threadID"], "a1b2");
         assert_eq!(answer["calls"][0]["sessionID"], S);
+        assert_eq!(answer["calls"][0]["purpose"], "subagent");
         // Core did not ask for threads: an older Core refuses the field.
         assert!(answer.get("threads").is_none());
     }

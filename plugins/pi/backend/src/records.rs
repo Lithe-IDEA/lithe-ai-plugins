@@ -345,6 +345,20 @@ fn assistant_model(message: &Value) -> Option<String> {
     string(message, "responseModel").or_else(|| string(message, "model"))
 }
 
+/// Most tool calls Core takes for one model call.
+const MAX_TOOL_USES: usize = 1_000_000;
+
+/// The purpose a call reports, which Core groups and filters usage by: `main`
+/// for the conversation, `compact` for a summary Pi made of it (a compaction
+/// or the summary of a branch the user left). Pi has no subagents.
+fn purpose(compaction: bool) -> &'static str {
+    if compaction {
+        "compact"
+    } else {
+        "main"
+    }
+}
+
 fn call_of(
     state: &State,
     value: &Value,
@@ -369,6 +383,7 @@ fn call_of(
         "key": call_key(value, range),
         "tokens": Value::Object(counts.tokens()),
         "compaction": compaction,
+        "purpose": purpose(compaction),
         "range": range.json(),
     });
     if let Some(model) = assistant_model(message) {
@@ -394,8 +409,18 @@ fn call_of(
     if let Some(request) = string(message, "responseId") {
         call["requestID"] = json!(request);
     }
-    if message["stopReason"] == "error" {
-        call["errorCategory"] = json!("provider");
+    match message["stopReason"].as_str() {
+        Some("error") => call["errorCategory"] = json!("provider"),
+        // The user stopped the reply before it finished.
+        Some("aborted") => call["cancelled"] = json!(true),
+        _ => {}
+    }
+    if let Some(blocks) = message["content"].as_array() {
+        let asked = blocks
+            .iter()
+            .filter(|block| block["type"] == "toolCall")
+            .count();
+        call["toolUses"] = json!(asked.min(MAX_TOOL_USES));
     }
     if !compaction {
         state.name_prompt(&mut call, range);
@@ -420,6 +445,7 @@ fn usage_call(
         "key": call_key(value, range),
         "tokens": Value::Object(counts.tokens()),
         "compaction": compaction,
+        "purpose": purpose(compaction),
         "range": range.json(),
     });
     if let Some(model) = string(value, "model") {
@@ -750,6 +776,9 @@ mod tests {
         };
         assert_eq!(call("a2")["promptRange"], prompt);
         assert!(call("c1").get("promptRange").is_none());
+        // The conversation and the summary Pi made of it are told apart.
+        assert_eq!(call("a2")["purpose"], "main");
+        assert_eq!(call("c1")["purpose"], "compact");
     }
 
     #[test]
@@ -771,6 +800,54 @@ mod tests {
         assert_eq!(call["durationMs"], 1000);
         assert_eq!(answer["spans"].as_array().unwrap().len(), 2);
         assert_eq!(answer["state"]["session"], S);
+    }
+
+    #[test]
+    fn scan_counts_tool_calls_and_marks_a_stopped_reply_cancelled() {
+        let reply = |at: u64, id: &str, stop: &str, content: Value| {
+            line(
+                at,
+                json!({ "type": "message", "id": id, "timestamp": "2026-11-28T00:00:02.000Z",
+                "message": { "role": "assistant", "content": content,
+                    "usage": { "input": 4, "output": 1 }, "stopReason": stop } }),
+            )
+        };
+        let tool = json!({ "type": "toolCall", "id": "t", "name": "read", "arguments": {} });
+        let mut lines = session();
+        lines.extend([
+            reply(
+                1000,
+                "a2",
+                "toolUse",
+                json!([{ "type": "text", "text": "Reading" }, tool, tool]),
+            ),
+            reply(
+                1200,
+                "a3",
+                "aborted",
+                json!([{ "type": "text", "text": "Half" }]),
+            ),
+            reply(1400, "a4", "error", json!([])),
+        ]);
+        let answer = scan(&params(lines, None)).expect("scan");
+        let call = |key: &str| {
+            answer["calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|call| call["key"] == key)
+                .cloned()
+                .expect("call")
+        };
+        assert_eq!(call("a1")["toolUses"], 0);
+        assert_eq!(call("a2")["toolUses"], 2);
+        assert_eq!(call("a3")["cancelled"], true);
+        assert!(call("a3").get("errorCategory").is_none());
+        assert_eq!(call("a4")["errorCategory"], "provider");
+        assert!(call("a4").get("cancelled").is_none());
+        for key in ["a1", "a2"] {
+            assert!(call(key).get("cancelled").is_none());
+        }
     }
 
     #[test]
