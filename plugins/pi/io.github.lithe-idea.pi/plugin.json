@@ -126,6 +126,11 @@
           "transports": ["stdio", "http"],
           "fields": ["environment", "headers"]
         },
+        "commands": {
+          "roots": ["${env:PI_CODING_AGENT_DIR}/prompts", "${userHome}/.pi/agent/prompts"],
+          "extension": "md",
+          "fields": ["argumentHint"]
+        },
         "providers": {
           "read": "pi.providers.read",
           "edit": "pi.providers.edit",

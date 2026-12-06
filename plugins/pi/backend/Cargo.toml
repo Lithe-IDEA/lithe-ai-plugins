@@ -43,6 +43,8 @@ webpki-root-certs = "1"
 # number as it was: without float_roundtrip a number of 17 digits can come
 # back one digit shorter.
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+# Prompt templates are Markdown with YAML front matter, read as Pi reads it.
+serde_yaml_ng = "0.10"
 
 [dev-dependencies]
 # Core's own check of the manifest, the one every host runs before installing

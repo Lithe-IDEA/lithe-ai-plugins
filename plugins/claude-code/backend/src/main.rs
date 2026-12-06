@@ -16,6 +16,7 @@
 mod configuration;
 #[cfg(test)]
 mod core_cache;
+mod documents;
 mod images;
 mod latest_version;
 mod launch;
@@ -214,6 +215,31 @@ mod tests {
             .as_array_mut()
             .expect("server fields")
             .push("secrets".into());
+        assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
+        // 资源库的子代理、命令和规则：目录在 Claude Code 的配置目录下，每个文档一个 .md，
+        // 声明的字段就是 documents.rs 读写的 front matter 字段；规则不能带 Core 不认识的字段。
+        for (category, dir, fields) in [
+            (
+                "subagents",
+                "agents",
+                json!(["model", "effort", "tools", "skills", "mcpServers"]),
+            ),
+            ("commands", "commands", json!(["argumentHint", "model"])),
+            ("rules", "rules", json!(["paths"])),
+        ] {
+            assert_eq!(
+                library[category],
+                json!({
+                    "roots": [format!("${{env:CLAUDE_CONFIG_DIR}}/{dir}"), format!("${{userHome}}/.claude/{dir}")],
+                    "extension": "md",
+                    "fields": fields,
+                }),
+                "{category}"
+            );
+            assert!(documents::Kind::of(category).is_some());
+        }
+        let mut unknown = manifest.clone();
+        unknown["agents"][0]["configuration"]["rules"]["fields"] = json!(["tools"]);
         assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
         let icon = manifest["agents"][0]["icon"]["path"]
             .as_str()

@@ -15,6 +15,7 @@
 mod configuration;
 #[cfg(test)]
 mod core_cache;
+mod documents;
 mod latest_version;
 mod launch;
 mod models;
@@ -195,6 +196,14 @@ mod tests {
             .expect("server transports")
             .push("ws".into());
         assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
+        // 资源库的子代理是 Codex 的 agents/*.toml 角色文件，只保存模型和推理强度；
+        // Codex 没有用户自己的斜杠命令，它的 rules 是命令策略，所以不声明这两类。
+        assert_eq!(
+            library["subagents"],
+            json!({"roots": ["${env:CODEX_HOME}/agents", "${userHome}/.codex/agents"],
+                   "extension": "toml", "fields": ["model", "effort"]})
+        );
+        assert!(library.get("commands").is_none() && library.get("rules").is_none());
         // The newest version is looked up by the function the backend
         // serves, and the install page is one Core takes.
         assert_eq!(agent["latestVersion"]["function"], latest_version::FUNCTION);

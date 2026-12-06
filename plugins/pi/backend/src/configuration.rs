@@ -7,7 +7,9 @@
 //! environment variables and headers with their values, which go to Core and
 //! nowhere else (never into a log or an error); `edit` changes a staged copy
 //! and keeps every key of a server the library does not know. Like Pi, the
-//! file is read as strict JSON after a byte order mark (`jsonc.rs`).
+//! file is read as strict JSON after a byte order mark (`jsonc.rs`). The
+//! slash commands of the declared `prompts` directory are read in
+//! [`crate::documents`].
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +17,7 @@ use std::path::{Path, PathBuf};
 use lithe_plugin_sdk::{FunctionError, PluginError};
 use serde_json::{json, Map, Value};
 
+use crate::documents;
 use crate::jsonc::{self, json_text, Syntax};
 use crate::launch::AGENT;
 
@@ -322,6 +325,7 @@ pub fn read(params: &Value) -> Result<Snapshot, FunctionError> {
         Some(_) => return Err(invalid_file()),
         None => {}
     }
+    let documents = documents::read(params)?;
     Ok(Snapshot {
         answer: json!({
             "format": "litheAgentConfiguration",
@@ -330,10 +334,11 @@ pub fn read(params: &Value) -> Result<Snapshot, FunctionError> {
             "hooks": [],
             "hookEvents": [],
             "skills": [],
+            "commands": documents.commands,
             "targets": { "mcpServers": MCP },
         }),
-        unreadable: 0,
-        skipped,
+        unreadable: documents.unreadable,
+        skipped: skipped + documents.skipped,
     })
 }
 
@@ -463,6 +468,9 @@ impl Change {
 /// Answers a change to the staged `mcp.json`.
 pub fn edit(params: &Value) -> Result<Value, FunctionError> {
     check_agent(params)?;
+    if !params["document"].is_null() {
+        return documents::edit(params);
+    }
     let file = &params["file"];
     let (Some(id), Some(staging), Some(exists)) = (
         file["id"].as_str(),
