@@ -30,6 +30,7 @@
 | `codex-session-records` | 会话文件交给 Lithe 统计用量、输出速度、列出历史、全文搜索，Lithe 要线程时报出子代理线程，要提示范围时报出每次调用这一轮提示所在的行 | implemented / pending | implemented / pending | 2026-12-04 macOS 用本机 182 个真实会话文件经 Core `485e3fba`（含 #276）的会话缓存读取并要提示范围，0 个失败，8579 次调用里 8328 次带提示范围（未发布工作区）；2026-12-04 macOS 用本机 181 个真实会话文件经 Core `53649830` 的会话缓存读取，0 个失败，记下 113 个子代理线程；4 个分叉出来的子代理文件里从上级抄来的 57 条记录不再收录，搜索片段从 4399 降到 4396（未发布工作区）；2026-11-28 macOS 用本机 129 个真实会话文件经 Core 会话缓存读取，0 个失败，418 次调用带计时（插件 0.3.0）；当时 Agent Hub（已退役）的宿主端到端测试装上插件 0.3.0 的包，用量、输出速度和额度和会话一致；原生窗口和 Windows 未验收 |
 | `codex-agent-library` | Lithe 的 Agent 资源库读到 Codex 的 MCP 服务器、Hooks、子代理、环境变量和 Codex 自己装的技能，用户要求时把资源库的 MCP 服务器、Hook、子代理和环境变量写进 Codex 的配置 | implemented / pending | implemented / pending | 2026-12-04 清单的 `configuration.subagents` 通过 Core `b6957ad6`（含 #273）的清单校验，后端测试核对角色文件的读取、整份写入和保留其余键，`[shell_environment_policy.set]` 连值读写（未发布工作区）；2026-12-04 清单的 `configuration.mcpServers`（stdio、http；变量、请求头、开关、禁用工具和两种超时）通过 Core `485e3fba` 的清单校验，服务器全部字段连值读写，本机真实配置核对值只作为 `value` 出现（未发布工作区）；2026-12-04 清单的 `configuration.hooks` 通过 Core `485e3fba`（含 #272 和 #279）的清单校验，声明的事件都在 `hookEvents` 里（未发布工作区）；2026-11-29 macOS 本地后端测试通过，并用本机真实配置核对没有输出任何值（插件 0.7.0）；宿主的资源库界面还没合入，没有在 Lithe 里运行过 |
 | `codex-providers` | Lithe 的 AI 管理窗口读到 Codex 的默认模型、推理强度、速度、当前供应商、内置和自定义供应商、配置档，用 OpenAI 自己的接口时列出 Codex 的模型清单，用户要求时加、改、删自定义供应商（可带密钥，写进 `experimental_bearer_token`，只写不读回，只回答 `keySet`），换默认模型、推理强度、速度和当前供应商 | implemented / pending | implemented / pending | 2026-12-04 macOS 本地后端测试通过（未发布工作区，固定 Core `53649830`）；列出模型和换推理强度、速度的桌面端还没发布，没有在 Lithe 里运行过 |
+| `codex-usage-features` | 清单声明的用量功能：用户可以在 Lithe 的用量页给 Codex 的模型设自己的价格（`customPrices`），给它的额度窗口设提醒（`rateLimitAlerts`）；不提供当场读取额度和汇率的后端函数 | implemented / pending | implemented / pending | 2026-12-05 清单的 `usage` 通过 Core `b6957ad6`（含 #267）的清单校验，空的 `usage` 被拒（未发布工作区）；桌面端的价格和提醒界面还没合入，没有在 Lithe 里运行过 |
 
 ## codex-native-session
 
@@ -348,3 +349,21 @@ Core 传 `toolCalls: true` 时（历史分页），工具消息带上实时 `too
 5. 用包含 #263 的桌面端：用 `openai` 时模型清单和 Codex 的 `/model` 一致，换推理强度、速度后 `config.toml` 的 `model_reasoning_effort`、
    `service_tier` 跟着变，`codex` 新会话用的是它们；换成自定义供应商后不再列模型。
 6. Lithe 的日志里没有地址、变量值、密钥或请求头值。安装目录的文件不变。
+
+## codex-usage-features
+
+**能力**：清单的 `agents[].usage` 声明 `{"customPrices": true, "rateLimitAlerts": true}`。Lithe 据此允许用户给 Codex 的模型设自己的价格（每百万 Token 的美元价），给 Codex 上报的额度窗口设提醒（每个窗口最多 4 个 1–100 的百分比）。价格和提醒由 Core 校验并保存在 Lithe 的数据目录
+（`usage-settings.json`），插件的后端不参与，也不读写这份文件。没有声明 `rateLimits` 和 `exchangeRates`：
+插件没有当场读取额度和汇率的后端函数，Lithe 点“刷新额度”或获取汇率时提示该插件不支持。
+
+**证据**：`plugin.json` 的 `agents[].usage`；`the_manifest_passes_cores_validation` 交给 Core `b6957ad6` 的清单校验，
+核对声明的取值，并确认空的 `usage` 被拒。
+
+**依赖的宿主能力**：Agent 的用量功能声明与 `agentUsage.*`（`agents` 0 内的补充，
+[Lithe-core-rust#267](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/267)，已合入 Core main，还没有发布的桌面端包含它）。
+
+**验证方法**：
+
+1. 装上插件，在 Lithe 的 AI 管理窗口打开用量页。设置提醒后，额度卡片的窗口下方显示“提醒 50% · 90%”；用量达到时显示“已到 N% 提醒”。
+2. 给 Codex 的一个模型设价格后，这个模型的请求费用按新价格重算；删掉价格后回到原来的费用。
+3. 点“刷新额度”提示该插件不支持，Core 没有调用插件。

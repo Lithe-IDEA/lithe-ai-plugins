@@ -241,6 +241,16 @@ mod tests {
             .expect("layouts")
             .iter()
             .any(|layout| layout["path"] == "lib/node_modules/@openai/codex/bin/codex.js"));
+        // The usage features Lithe offers for the agent: the user may price the agent's models and set alerts on the rate-limit windows
+        // its sessions report. This Core knows the
+        // declaration: one that names no feature is refused.
+        assert_eq!(
+            manifest["agents"][0]["usage"],
+            json!({ "customPrices": true, "rateLimitAlerts": true })
+        );
+        let mut empty = manifest.clone();
+        empty["agents"][0]["usage"] = json!({});
+        assert!(lithe_plugin_manifest::validate_manifest_value(empty).is_err());
         if let Err(rejection) = lithe_plugin_manifest::validate_manifest_value(manifest) {
             panic!("{rejection:?}");
         }

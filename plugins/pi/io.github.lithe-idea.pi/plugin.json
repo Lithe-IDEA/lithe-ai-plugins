@@ -84,6 +84,7 @@
           "read": "pi.sessions.read"
         }
       ],
+      "usage": { "customPrices": true },
       "configuration": {
         "instructions": {
           "roots": [
