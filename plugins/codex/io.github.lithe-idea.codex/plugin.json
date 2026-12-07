@@ -68,6 +68,7 @@
       "sessionSources": [
         {
           "id": "sessions",
+          "parserVersion": 1,
           "roots": [
             "${env:CODEX_HOME}/sessions",
             "${userHome}/.codex/sessions"

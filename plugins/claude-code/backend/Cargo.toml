@@ -15,13 +15,9 @@ path = "src/main.rs"
 [dependencies]
 # Session files time every line in RFC 3339.
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-# The SDK has no release tag yet. Pin Lithe-core-rust main b6957ad6 (#279),
-# which has the session threads and resume arguments of PR #262, the listed
-# models, efforts and speeds of PR #263, the presets and probes of providers
-# of PR #266, usage/scan fields of PR #267, latestVersion of PR #268, portable
-# hooks of PR #272, library documents and environment of PR #273 and prompt
-# ranges of PR #276. Included in Lithe desktop 0.8.27 and later.
-lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b6957ad613cb4afe49190cd6e033f01cce2b2558" }
+# Pin the SDK and Core test dependencies to the same revision. Core #291
+# validates sessionSources[].parserVersion and refreshes the session cache.
+lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "3b5f05bd8c3eba67fc941f85fd030f69a793f922" }
 # The images of a prompt go to the CLI in base64, scaled down when the
 # Messages API takes them smaller.
 base64 = "0.22"
@@ -46,13 +42,13 @@ serde_yaml_ng = "0.10"
 [dev-dependencies]
 # Core's own check of the manifest, the one every host runs before installing
 # the plugin; a test passes plugin.json through it. Same commit as the SDK.
-lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b6957ad613cb4afe49190cd6e033f01cce2b2558" }
+lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "3b5f05bd8c3eba67fc941f85fd030f69a793f922" }
 # Core's session cache, which checks and stores what the scan function
 # answers; a test reads session files through it the way Lithe does.
-lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b6957ad613cb4afe49190cd6e033f01cce2b2558" }
+lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "3b5f05bd8c3eba67fc941f85fd030f69a793f922" }
 # Core's rule for a page URL, which releaseNotesUrl and install.url follow.
-lithe-plugin-agents = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b6957ad613cb4afe49190cd6e033f01cce2b2558" }
-lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b6957ad613cb4afe49190cd6e033f01cce2b2558" }
+lithe-plugin-agents = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "3b5f05bd8c3eba67fc941f85fd030f69a793f922" }
+lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "3b5f05bd8c3eba67fc941f85fd030f69a793f922" }
 
 [profile.release]
 strip = true

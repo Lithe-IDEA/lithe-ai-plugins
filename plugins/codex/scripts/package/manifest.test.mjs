@@ -11,6 +11,11 @@ const claudeManifest = JSON.parse(
   readFileSync(resolve("../claude-code/io.github.lithe-idea.claude-code/plugin.json"), "utf8"),
 );
 
+test("the session source declares a positive parser version", () => {
+  const source = codexManifest.agents.flatMap((agent) => agent.sessionSources ?? []).find((entry) => entry.id === "sessions");
+  assert.ok(Number.isInteger(source?.parserVersion) && source.parserVersion > 0);
+});
+
 test("codex declares Windows layouts and shared npm definition identical to claude-code", () => {
   assert.ok(codexManifest.requiresTools.includes("npm"));
   const codexTool = codexManifest.toolDefinitions.find((t) => t.id === "io.github.lithe-idea.codex:codex");

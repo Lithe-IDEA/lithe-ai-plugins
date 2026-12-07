@@ -192,6 +192,7 @@ Core 传 `toolCalls: true` 时（历史分页），工具消息带上实时 `too
 **证据**：
 
 - `plugin.json` 的 `sessionSources`，权限 `agents.sessions.read`。
+- 会话来源声明 `parserVersion: 1`。支持此字段的宿主会在版本变化时重扫历史文件。旧宿主会拒绝含该字段的清单，插件须在支持它的宿主发布后再发布。
 - `backend/src/records.rs`：`scans_sessions_calls_spans_and_limits`、`a_subagent_file_adds_calls_to_its_session_as_a_thread`、
   `a_fork_names_the_session_it_came_from`、`older_files_record_the_conversation_as_events`、`refuses_other_sources_and_skips_bad_lines`、
   `reads_titles_and_messages`、`a_turn_of_one_call_times_the_call`、`a_turn_completed_in_a_later_chunk_reports_its_call_again`、

@@ -180,6 +180,7 @@ Core 传 `toolCalls: true` 时（历史分页），`tool_use` 和 `tool_result` 
 **证据**：
 
 - `plugin.json` 的 `sessionSources`，权限 `agents.sessions.read`。
+- 会话来源声明 `parserVersion: 1`。支持此字段的宿主会在版本变化时重扫历史文件。旧宿主会拒绝含该字段的清单，插件须在支持它的宿主发布后再发布。
 - `backend/src/records.rs`：`scans_sessions_calls_and_spans`、`a_subagent_file_adds_calls_to_its_session_as_a_thread`、`reads_titles_and_messages`、`tool_calls_carry_the_live_details_when_asked`、
   `the_users_name_outranks_the_generated_title_across_chunks`、`the_working_directory_is_the_files_project`、
   `the_state_stays_within_cores_limit`、`refuses_other_sources_and_skips_bad_lines`、`the_session_file_names_the_kind_of_each_subagent`、
