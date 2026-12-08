@@ -2,7 +2,7 @@
 name = "antigravity-backend"
 description = "The Antigravity plugin's backend: translates agy ACP sessions for Lithe, parses its local transcripts with read-only summary metadata, and reads and edits its MCP, hooks, and Gemini custom provider settings."
 # Kept equal to the plugin's version; scripts/package.mjs refuses a mismatch.
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 license = "MIT"
 rust-version = "1.88"
