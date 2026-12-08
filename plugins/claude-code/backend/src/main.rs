@@ -13,6 +13,7 @@
 // and `SdkError` by value; their size is the SDK's to choose.
 #![allow(clippy::result_large_err)]
 
+mod composer;
 mod configuration;
 #[cfg(test)]
 mod core_cache;
@@ -488,6 +489,44 @@ mod tests {
     /// CLI's control channel, a prompt becomes a user line, the CLI's
     /// answer becomes events, a permission round-trips, and the effort the
     /// user picks is sent and read back.
+    #[test]
+    fn native_composer_selection_reaches_claude_with_file_attachments() {
+        let mut core = Core::start();
+        core.notify(
+            "lithe/host/agents/didStart",
+            json!({ "session": "agent-1", "agentID": "claude",
+            "cwd": "/w", "composerItems": true }),
+        );
+        core.until(|_, core| !core.written.is_empty());
+        core.notify(
+            "lithe/host/agents/didOutput",
+            json!({ "session": "agent-1", "lines": [
+            json!({ "type": "system", "subtype": "init", "session_id": "s1",
+                "slash_commands": ["review"], "skills": ["review"], "mcp_servers": [
+                    { "name": "docs", "status": "connected" }
+                ] }).to_string()
+        ] }),
+        );
+        core.until(|_, core| core.event("composerItems").is_some());
+        core.notify("lithe/host/agents/didPrompt", json!({ "session": "agent-1", "turn": 1,
+            "text": "$review inspect $docs", "references": [
+                { "kind": "skill", "id": "review", "name": "review" },
+                { "kind": "mcp", "id": "docs", "name": "docs" }
+            ], "attachments": [
+                { "type": "file", "path": "/w/notes.md", "name": "notes.md", "uri": "file:///w/notes.md" }
+            ] }));
+        core.until(|_, core| core.written.len() >= 2);
+        let prompt: Value = serde_json::from_str(&core.written[1]).unwrap();
+        assert_eq!(
+            prompt["message"]["content"][0]["text"],
+            "/review inspect [MCP server: docs]\n\n[@notes.md](file:///w/notes.md)"
+        );
+        core.notify(
+            "lithe/host/agents/didExit",
+            json!({ "session": "agent-1", "exitCode": 0 }),
+        );
+    }
+
     #[test]
     fn a_native_session_translates_both_ways() {
         let mut core = Core::start();

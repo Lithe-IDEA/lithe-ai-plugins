@@ -10,8 +10,8 @@ use std::collections::HashSet;
 use std::fs;
 
 use lithe_plugin_sdk::{
-    text_with_links, AgentAttachment, AgentSession, AgentSessionHandle, AgentSessionStart,
-    Diagnostics, FunctionError, PluginError,
+    text_with_links, AgentAttachment, AgentReference, AgentSession, AgentSessionHandle,
+    AgentSessionStart, Diagnostics, FunctionError, PluginError,
 };
 
 use crate::images::{self, Limits, Unusable};
@@ -52,7 +52,8 @@ impl ClaudeSession {
         let mut session = Self {
             handle,
             diagnostics,
-            translator: Translator::new(start.tool_commands),
+            translator: Translator::new(start.tool_commands)
+                .with_composer_items(start.composer_items),
             noted: HashSet::new(),
         };
         let initialize = session.translator.initialize();
@@ -131,6 +132,31 @@ impl ClaudeSession {
 }
 
 impl AgentSession for ClaudeSession {
+    fn prompt_references(
+        &mut self,
+        turn: u64,
+        text: String,
+        attachments: Vec<AgentAttachment>,
+        references: Vec<AgentReference>,
+    ) -> Result<(), FunctionError> {
+        let text = crate::composer::prompt_text(&text, &references);
+        self.prompt_attachments(turn, text, attachments)
+    }
+
+    fn steer_references(
+        &mut self,
+        turn: u64,
+        input: String,
+        text: String,
+        attachments: Vec<AgentAttachment>,
+        references: Vec<AgentReference>,
+    ) -> Result<(), FunctionError> {
+        let text = crate::composer::prompt_text(&text, &references);
+        // Claude's stream-json session advertises steering: false. Preserve
+        // the SDK's refusal/recovery path instead of starting another turn.
+        self.steer(turn, input, text, attachments)
+    }
+
     fn output(&mut self, lines: Vec<String>) -> Result<(), FunctionError> {
         let effects = self.translator.output(&lines);
         self.apply(effects)

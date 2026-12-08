@@ -27,7 +27,7 @@
 > 0.0.2 需要 Lithe 桌面端 0.8.23 或更新版本：对话中排进下一轮、立即补充、回答提问和按实时样式回显历史里的工具调用，用到 0.8.23 在 `agents` 0 内新增的请求和事件；
 > 清单的 `toolDefinitions` 1（`npm` 归到“包管理器”一组）需要 0.8.22。
 > 0.0.3 在 Lithe 桌面端 0.8.24 或更新版本上把命令类工具调用的命令行单独发给 Lithe（`agents` 0 内的 `toolCommands`）；更早的桌面端不声明它，工具调用照旧只有标题。
-> 0.0.4 需要 Lithe 桌面端 `desktop-v0.8.27` 或更新版本（后端固定 Core main `b6957ad613cb4afe49190cd6e033f01cce2b2558`，`0.8.27` 固定的 Core `ea8bf0d7` 已包含以下全部 `agents` 0 内的补充）：
+> 0.0.4 需要 Lithe 桌面端 `desktop-v0.8.27` 或更新版本（后端固定 Core `dc7a10efcafeed335896ca6b760326fbfca6bf6a`，`0.8.27` 固定的 Core `ea8bf0d7` 已包含以下既有 `agents` 0 内的补充）：
 > [Lithe-core-rust#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248) 和 [#249](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/249)
 > （给 AI 管理窗口回答模型与供应商，`configuration.providers`，密钥只写不读；Lithe 桌面端 0.8.25 起包含）、
 > [#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)（清单的 `terminal.resumeArguments`，`scan` 回答子代理线程 `threads`）、
@@ -40,6 +40,18 @@
 > 按 Codex CLI 0.172.0 的真实输出和源码核对过，模型与供应商按 0.173 的源码核对，密钥字段按 openai/codex main `350d8a47` 核对；
 > 子代理线程、继续会话的参数、模型清单、推理强度和速度按本机 Codex CLI 0.173.0 的会话文件、`codex resume --help`、
 > `codex debug models --bundled` 和 `codex app-server generate-json-schema` 核对。
+
+输入框候选和引用使用 [Lithe-IDEA/Lithe-core-rust#300](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/300)
+的 API-45 扩展，清单版本和发布版本不变。只在 `didStart.composerItems: true` 时报告候选：
+线程打开后读取 `skills/list` 的启用技能（名称、路径、描述和 scope）以及分页的 `mcpServerStatus/list`，
+收到 `skills/changed` / `mcpServer/startupStatus/updated` 刷新；请求失败不终止会话或伪造目录。
+按本机 Codex CLI 0.174.0 的 `codex app-server generate-json-schema --experimental` 中
+`SkillsListParams/Response`、`ListMcpServerStatusParams/Response`、`SkillsChangedNotification`、
+`McpServerStatusUpdatedNotification` 和 `UserInput` 核对。
+app-server 不列出 TUI 斜杠命令，所以不报告静态命令。
+`turn/start` 和 `turn/steer` 都保留原文 token；已选且仍存在的技能增加原生 `skill` 输入项，
+路径只从实时目录取，过期/资源库引用只保留 Codex 的 `$name` 语义，MCP 引用也保留 `$name`，不重复添加文字。
+省略/关闭宿主能力时没有新增报告或发现 RPC，首个支持 #300 的桌面版本尚未指定。
 
 ## 功能
 

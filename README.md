@@ -36,8 +36,10 @@ Lithe 的 AI 管理界面（用量、请求、会话、资源库、模型与供�
 
 ## 兼容性
 
-Codex、Claude Code 和 Pi 都按插件契约 v0 编写，后端固定 Core main 的提交 `b6957ad613cb4afe49190cd6e033f01cce2b2558`。
-这三个插件用到其中的：
+Codex、Claude Code、Pi 和 Antigravity 都按插件契约 v0 编写，后端统一固定 Core 的提交
+`dc7a10efcafeed335896ca6b760326fbfca6bf6a`（[Lithe-IDEA/Lithe-core-rust#300](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/300)）。
+`pluginAPIVersion: 0`、`schemaVersion: 0`、`requires.agents: 0` 和插件发布版本保持不变。
+其中 Codex、Claude Code 和 Pi 用到的既有能力包括：
 
 - Agent 配置声明（`agents[].configuration`，[Lithe-core-rust#223](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/223)）
   和模型与供应商（`configuration.providers`，[#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248)；密钥只写不读和 `listKeptBy`，
@@ -51,6 +53,26 @@ Codex、Claude Code 和 Pi 都按插件契约 v0 编写，后端固定 Core main
 - 资源库子代理、斜杠命令、规则与环境变量（[#273](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/273)），供应商协议预设、请求头与探测（[#266](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/266)），以及会话提示范围、工具调用次数、已取消调用、调用用途和用量功能声明（[#267](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/267)、[#276](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/276)）。
 
 以上能力均已包含在 Lithe 桌面端 `desktop-v0.8.27` 及更新版本中（`0.8.27` 固定的 Core 为 `ea8bf0d7`）；较早的桌面端会拒绝当前版本的清单。各插件需要的其余说明写在各自 README 的“兼容性”里。
+
+四个插件还支持 #300 在 API-45、`agents` 0 内追加的输入框候选和提示引用。只有宿主在
+`didStart` 里明确发送 `composerItems: true` 时，插件才报告 `composerItems`；省略或为 `false`
+时不报告，也不发起新增的候选发现请求。支持此扩展的首个桌面版本尚未指定，以上既有宿主兼容性不变。
+
+所有实时候选都来自 CLI 实际返回的协议数据；插件没有内置命令、技能或 MCP 名单。
+首次实时报告前，Core 仍可使用资源库的配置候选；实时报告会替换整个候选列表，空列表也会生效。
+
+| 插件 | 动态协议来源 | 提示引用 |
+| --- | --- | --- |
+| Codex | 打开线程后调用 `skills/list`（`data[].skills`，仅启用项）和分页的 `mcpServerStatus/list`（`data[]`）；`skills/changed` 和 `mcpServer/startupStatus/updated` 触发刷新 | 保留文本里的 `/<name>`、`$<name>`；选中的已发现技能另附原生 `{type: "skill", name, path}`，路径只取自 CLI，适用于 `turn/start` 和 `turn/steer` |
+| Claude Code | `initialize` 控制响应的 `commands`；每轮 `system/init` 的 `slash_commands`、`skills`、`mcp_servers`；`system/commands_changed.commands` 更新命令 | 保留 `/<name>`；选中的 `$<skill>` 转为 `/<skill>`，`$<mcp>` 转为 `[MCP server: <name>]` 文本 |
+| Pi | 启动及 `agent_settled` 后调用 `get_commands`；`data.commands[].source` 区分 `extension`、`prompt` 和 `skill` | 保留命令；选中的 `$<skill>` 转为 `/skill:<name>`；MCP 资源库引用转为文本，`prompt` 和 `steer` 使用同样转换 |
+| Antigravity | `session/update` 的 `available_commands_update.availableCommands`，包括 `session/new` / `session/load` 回答之前的通知 | 保留命令；资源库的技能/MCP 引用转为 `[Skill: <name>]` / `[MCP server: <name>]` 文本，写入 ACP `session/prompt` 的文本块 |
+
+Codex app-server 不提供 TUI 斜杠命令目录；Pi 的 RPC 不提供 MCP 服务器目录，也不列只能在 TUI
+执行的内置命令；ACP v1 不公告单独的技能/MCP 目录。这些类别不虚构候选。
+Claude Code 和 ACP 不支持运行中插入提示，仍走 SDK 的拒绝和输入恢复流程。
+引用转换只匹配仍在正文中的完整空白分隔 token，不改相邻文字、不重复插入 token，不把引用 ID 当路径或授权；
+图片和文件附件仍按各 CLI 原有方式传递。诊断不记录正文、草稿、候选名称或引用 ID。
 
 ## 构建和测试
 

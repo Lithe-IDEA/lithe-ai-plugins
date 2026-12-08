@@ -10,8 +10,8 @@
 use std::collections::HashSet;
 
 use lithe_plugin_sdk::{
-    text_with_links, AgentAttachment, AgentQuestionAnswer, AgentSession, AgentSessionHandle,
-    AgentSessionStart, Diagnostics, FunctionError, PluginError,
+    text_with_links, AgentAttachment, AgentQuestionAnswer, AgentReference, AgentSession,
+    AgentSessionHandle, AgentSessionStart, Diagnostics, FunctionError, PluginError,
 };
 use serde_json::json;
 
@@ -61,7 +61,9 @@ impl PiSession {
         let mut session = Self {
             handle,
             diagnostics,
-            translator: Translator::new(&start.cwd).with_tool_commands(start.tool_commands),
+            translator: Translator::new(&start.cwd)
+                .with_tool_commands(start.tool_commands)
+                .with_composer_items(start.composer_items),
             noted: HashSet::new(),
         };
         let start = session.translator.start();
@@ -155,6 +157,29 @@ impl PiSession {
 }
 
 impl AgentSession for PiSession {
+    fn prompt_references(
+        &mut self,
+        turn: u64,
+        text: String,
+        attachments: Vec<AgentAttachment>,
+        references: Vec<AgentReference>,
+    ) -> Result<(), FunctionError> {
+        let text = crate::composer::prompt_text(&text, &references);
+        self.prompt_attachments(turn, text, attachments)
+    }
+
+    fn steer_references(
+        &mut self,
+        turn: u64,
+        input: String,
+        text: String,
+        attachments: Vec<AgentAttachment>,
+        references: Vec<AgentReference>,
+    ) -> Result<(), FunctionError> {
+        let text = crate::composer::prompt_text(&text, &references);
+        self.steer(turn, input, text, attachments)
+    }
+
     fn output(&mut self, lines: Vec<String>) -> Result<(), FunctionError> {
         let effects = self.translator.output(&lines);
         self.apply(effects)

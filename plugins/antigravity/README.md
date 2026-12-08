@@ -36,4 +36,16 @@
 
 ## 兼容性
 
-按插件契约 v0（`schemaVersion: 0`、`pluginAPIVersion: 0`）编写，后端固定 Core main `b6957ad613cb4afe49190cd6e033f01cce2b2558`，需要 Lithe 桌面端 `desktop-v0.8.27` 或更新版本。按本机 `agy 1.5.25` 核对。
+按插件契约 v0（`schemaVersion: 0`、`pluginAPIVersion: 0`、`requires.agents: 0`）编写，后端固定 Core
+`dc7a10efcafeed335896ca6b760326fbfca6bf6a`，需要 Lithe 桌面端 `desktop-v0.8.27` 或更新版本。按本机 `agy 1.5.25` 核对。
+
+[Lithe-IDEA/Lithe-core-rust#300](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/300) 的 API-45
+输入框候选/引用扩展不改清单或发布版本。只在 `didStart.composerItems: true` 时把本会话 ACP
+`session/update` 的 `available_commands_update.availableCommands` 转为命令候选（名称、描述、`input.hint`）；
+也接受会话打开回答前的命令通知，确认 session ID 后再报告。后续通知替换整个列表，空列表撤回候选。
+字段按 ACP v1 schema 的 `AvailableCommand` / `AvailableCommandsUpdate` 核对，不推测 `_meta` 含义。
+ACP 不公告单独的技能/MCP 目录，所以不报告这些类别。
+`session/prompt` 的文本块保留 `/command`，选中的资源库技能/MCP token 转为
+`[Skill: <name>]` / `[MCP server: <name>]` 文本；图片和文件附件照常发送。
+ACP v1 不提供运行中插入提示的方法，steer 继续通过 SDK 拒绝并恢复输入。
+较早宿主不收到 `composerItems`；首个支持 #300 的桌面版本尚未指定。

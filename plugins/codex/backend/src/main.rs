@@ -12,6 +12,7 @@
 // and `SdkError` by value; their size is the SDK's to choose.
 #![allow(clippy::result_large_err)]
 
+mod composer;
 mod configuration;
 #[cfg(test)]
 mod core_cache;
@@ -462,6 +463,56 @@ mod tests {
     /// permissions profiles, a prompt becomes a turn, an approval
     /// round-trips, the completed turn ends it, and the effort and profile
     /// the user picks go with the next turn.
+    #[test]
+    fn native_composer_selection_reaches_codex_prompt_and_steer() {
+        let mut core = Core::start();
+        core.notify(
+            "lithe/host/agents/didStart",
+            json!({ "session": "agent-1",
+            "agentID": "codex", "cwd": "/w", "composerItems": true }),
+        );
+        core.written_count(1);
+        let initialize = core.written[0]["id"].clone();
+        core.output(&[json!({ "id": initialize, "result": {} })]);
+        core.written_count(5);
+        let thread = core.written[2]["id"].clone();
+        core.output(&[json!({ "id": thread, "result": { "thread": { "id": THREAD } } })]);
+        core.written_count(7);
+        assert_eq!(core.written[5]["method"], "skills/list");
+        assert_eq!(core.written[6]["method"], "mcpServerStatus/list");
+        let skills = core.written[5]["id"].clone();
+        core.output(&[
+            json!({ "id": skills, "result": { "data": [{ "cwd": "/w", "skills": [
+            { "name": "review", "enabled": true, "path": "/skills/review/SKILL.md" }
+        ] }] } }),
+        ]);
+        core.until(|_, core| core.event("composerItems").is_some());
+        let reference =
+            json!({ "kind": "skill", "id": "/skills/review/SKILL.md", "name": "review" });
+        core.notify("lithe/host/agents/didPrompt", json!({ "session": "agent-1", "turn": 1,
+            "text": "$review inspect", "references": [reference.clone()], "attachments": [
+                { "type": "file", "path": "/w/notes.md", "name": "notes.md", "uri": "file:///w/notes.md" }
+            ] }));
+        core.written_count(8);
+        let input = &core.written[7]["params"]["input"];
+        assert_eq!(
+            input[0]["text"],
+            "$review inspect\n\n[@notes.md](file:///w/notes.md)"
+        );
+        assert_eq!(input[1]["type"], "skill");
+        let prompt = core.written[7]["id"].clone();
+        core.output(&[json!({ "id": prompt, "result": { "turn": { "id": "t1" } } })]);
+        core.notify("lithe/host/agents/didPrompt", json!({ "session": "agent-1", "turn": 1,
+            "mode": "steer", "input": "input-1", "text": "$review again", "references": [reference] }));
+        core.written_count(9);
+        assert_eq!(core.written[8]["method"], "turn/steer");
+        assert_eq!(core.written[8]["params"]["input"][1]["type"], "skill");
+        core.notify(
+            "lithe/host/agents/didExit",
+            json!({ "session": "agent-1", "exitCode": 0 }),
+        );
+    }
+
     #[test]
     fn a_native_session_translates_both_ways() {
         let mut core = Core::start();
