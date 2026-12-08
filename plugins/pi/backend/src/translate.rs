@@ -16,7 +16,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use lithe_plugin_sdk::AgentComposerKind;
 use serde_json::{json, Value};
+
+use crate::composer::{self, Catalog};
 
 use crate::settings::{self, Choice};
 use crate::text::{head, label, one_line, tail};
@@ -102,6 +105,7 @@ pub struct Translator {
     pending: HashMap<String, Pending>,
     noted: HashSet<&'static str>,
     tool_commands: bool,
+    catalog: Catalog,
     /// Steers sent to Pi and not yet answered, by the request ID they carry.
     steers: HashMap<String, (u64, String)>,
     steer_seq: u64,
@@ -132,6 +136,7 @@ impl Translator {
             pending: HashMap::new(),
             noted: HashSet::new(),
             tool_commands: false,
+            catalog: Catalog::default(),
             steers: HashMap::new(),
             steer_seq: 0,
             questions: HashSet::new(),
@@ -141,6 +146,11 @@ impl Translator {
     /// Sends the `command` of an execute call, when Core takes it.
     pub fn with_tool_commands(mut self, tool_commands: bool) -> Self {
         self.tool_commands = tool_commands;
+        self
+    }
+
+    pub fn with_composer_items(mut self, enabled: bool) -> Self {
+        self.catalog.enabled = enabled;
         self
     }
 
@@ -155,6 +165,9 @@ impl Translator {
         effects.write(json!({
             "id": "levels", "type": "get_available_thinking_levels"
         }));
+        if self.catalog.enabled {
+            effects.write(json!({ "id": "commands", "type": "get_commands" }));
+        }
         effects
     }
 
@@ -409,6 +422,36 @@ impl Translator {
         let success = record["success"] == true;
         let data = &record["data"];
         match command {
+            "get_commands" if success && self.catalog.enabled => {
+                if let Some(commands) = data["commands"].as_array() {
+                    let items = commands
+                        .iter()
+                        .filter_map(|command| {
+                            let native_name = command["name"].as_str()?;
+                            let (kind, name) = if command["source"] == "skill" {
+                                (
+                                    AgentComposerKind::Skill,
+                                    native_name.strip_prefix("skill:")?,
+                                )
+                            } else {
+                                (AgentComposerKind::Command, native_name)
+                            };
+                            composer::item(
+                                kind,
+                                native_name,
+                                name,
+                                command["description"].as_str(),
+                                None,
+                                command["source"].as_str(),
+                            )
+                        })
+                        .collect();
+                    self.catalog.replace("commands", items);
+                    if let Some(event) = self.catalog.event() {
+                        effects.event(event);
+                    }
+                }
+            }
             "get_state" if success => {
                 self.state = Some(data.clone());
                 if !self.session_reported {
@@ -572,6 +615,11 @@ impl Translator {
                 };
                 let message = self.error.clone().filter(|_| reason == "failed");
                 self.end(effects, reason, message);
+                // Extensions and skills can change during a turn. Pi has no
+                // catalog push; ask its real RPC again after it settles.
+                if self.catalog.enabled {
+                    effects.write(json!({ "id": "commands", "type": "get_commands" }));
+                }
             }
             "error" => {
                 let message = record["message"]
@@ -1256,6 +1304,54 @@ fn notice_key(code: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_get_commands_reports_only_rpc_commands_and_skills_and_refreshes() {
+        let mut translator = Translator::new("/w").with_composer_items(true);
+        let startup = translator.start();
+        let request: Value = serde_json::from_str(&startup.writes[3]).unwrap();
+        assert_eq!(request["type"], "get_commands");
+        let response = json!({ "type": "response", "command": "get_commands", "success": true,
+            "data": { "commands": [
+                { "name": "review", "source": "prompt", "description": "Review" },
+                { "name": "deploy", "source": "extension" },
+                { "name": "skill:docs", "source": "skill", "description": "Documentation" },
+                { "name": "bad name", "source": "prompt" }
+            ] } });
+        let effects = translator.output(&[response.to_string()]);
+        let items = effects.events[0]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().any(|item| item["kind"] == "skill"
+            && item["name"] == "docs"
+            && item["id"] == "skill:docs"));
+        assert!(items.iter().all(|item| item["kind"] != "mcp"));
+        assert!(translator.output(&[response.to_string()]).events.is_empty());
+        translator.prompt(1, "go");
+        let settled = translator.output(&[json!({ "type": "agent_settled" }).to_string()]);
+        let request: Value = serde_json::from_str(&settled.writes[0]).unwrap();
+        assert_eq!(request["type"], "get_commands");
+        let cleared = translator.output(&[json!({ "type": "response", "command": "get_commands",
+            "success": true, "data": { "commands": [] } })
+        .to_string()]);
+        assert_eq!(
+            cleared.events[0],
+            json!({ "kind": "composerItems", "items": [] })
+        );
+    }
+
+    #[test]
+    fn composer_false_or_omitted_sends_no_catalog_to_older_hosts() {
+        for mut translator in [
+            Translator::new("/w"),
+            Translator::new("/w").with_composer_items(false),
+        ] {
+            assert_eq!(translator.start().writes.len(), 3);
+            let effects = translator.output(&[json!({ "type": "response", "command": "get_commands",
+                "success": true, "data": { "commands": [{ "name": "review", "source": "prompt" }] } }).to_string()]);
+            assert!(effects.events.is_empty());
+            assert!(effects.writes.is_empty());
+        }
+    }
 
     fn state() -> Value {
         json!({ "sessionId": "01a22786-3119-737e-9fe8-5c7e35ab0732",

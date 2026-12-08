@@ -12,6 +12,7 @@
 // and `SdkError` by value; their size is the SDK's to choose.
 #![allow(clippy::result_large_err)]
 
+mod composer;
 mod configuration;
 #[cfg(test)]
 mod core_cache;
@@ -434,6 +435,46 @@ mod tests {
     /// the state, models and thinking levels, a prompt streams text and a
     /// tool call, a confirm dialog round-trips as a permission, the turn
     /// settles, and a model pick is sent back.
+    #[test]
+    fn native_composer_selection_reaches_pi_prompt_and_steer() {
+        let mut core = Core::start();
+        core.notify(
+            "lithe/host/agents/didStart",
+            json!({ "session": "agent-1", "agentID": "pi",
+            "cwd": "/w", "composerItems": true }),
+        );
+        core.written_count(4);
+        assert_eq!(core.written[3]["type"], "get_commands");
+        core.notify(
+            "lithe/host/agents/didOutput",
+            json!({ "session": "agent-1", "lines": [
+            json!({ "type": "response", "command": "get_commands", "success": true, "data": {
+                "commands": [{ "name": "skill:review", "source": "skill" }]
+            } }).to_string()
+        ] }),
+        );
+        core.until(|_, core| core.event("composerItems").is_some());
+        let reference = json!({ "kind": "skill", "id": "skill:review", "name": "review" });
+        core.notify("lithe/host/agents/didPrompt", json!({ "session": "agent-1", "turn": 1,
+            "text": "$review inspect", "references": [reference.clone()], "attachments": [
+                { "type": "file", "path": "/w/notes.md", "name": "notes.md", "uri": "file:///w/notes.md" }
+            ] }));
+        core.written_count(5);
+        assert_eq!(
+            core.written[4]["message"],
+            "/skill:review inspect\n\n[@notes.md](file:///w/notes.md)"
+        );
+        core.notify("lithe/host/agents/didPrompt", json!({ "session": "agent-1", "turn": 1,
+            "mode": "steer", "input": "input-1", "text": "$review again", "references": [reference] }));
+        core.written_count(6);
+        assert_eq!(core.written[5]["type"], "steer");
+        assert_eq!(core.written[5]["message"], "/skill:review again");
+        core.notify(
+            "lithe/host/agents/didExit",
+            json!({ "session": "agent-1", "exitCode": 0 }),
+        );
+    }
+
     #[test]
     fn a_native_session_translates_both_ways() {
         let mut core = Core::start();

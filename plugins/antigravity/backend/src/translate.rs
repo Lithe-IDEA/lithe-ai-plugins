@@ -16,7 +16,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use lithe_plugin_sdk::AgentComposerKind;
 use serde_json::{json, Value};
+
+use crate::composer::{self, Catalog};
 
 use crate::text::{head, label, one_line, tail};
 use crate::usage::Counts;
@@ -106,6 +109,8 @@ pub struct Translator {
     config_options: Vec<Value>,
     noted: HashSet<&'static str>,
     tool_commands: bool,
+    catalog: Catalog,
+    opening_commands: Option<(String, Value)>,
 }
 
 impl Translator {
@@ -130,11 +135,18 @@ impl Translator {
             config_options: Vec::new(),
             noted: HashSet::new(),
             tool_commands: false,
+            catalog: Catalog::default(),
+            opening_commands: None,
         }
     }
 
     pub fn with_tool_commands(mut self, tool_commands: bool) -> Self {
         self.tool_commands = tool_commands;
+        self
+    }
+
+    pub fn with_composer_items(mut self, enabled: bool) -> Self {
+        self.catalog.enabled = enabled;
         self
     }
 
@@ -430,6 +442,11 @@ impl Translator {
                     .or_else(|| self.resume.clone());
                 if let Some(sid) = session_id {
                     self.session_id = Some(sid.clone());
+                    if let Some((announced_session, commands)) = self.opening_commands.take() {
+                        if announced_session == sid {
+                            self.available_commands(&commands, effects);
+                        }
+                    }
                     self.update_config_options_from_value(result);
                     let mut session_event = json!({
                         "kind": "session",
@@ -486,7 +503,22 @@ impl Translator {
         let Some(kind) = update["sessionUpdate"].as_str() else {
             return;
         };
+        if message["params"]["sessionId"].as_str() != self.session_id.as_deref() {
+            if self.session_id.is_none()
+                && self.catalog.enabled
+                && kind == "available_commands_update"
+            {
+                if let Some(session) = message["params"]["sessionId"].as_str() {
+                    self.opening_commands =
+                        Some((session.into(), update["availableCommands"].clone()));
+                }
+            }
+            return;
+        }
         match kind {
+            "available_commands_update" if self.catalog.enabled => {
+                self.available_commands(&update["availableCommands"], effects);
+            }
             "agent_message_chunk" => {
                 if let Some(text) = extract_content_text(&update["content"]) {
                     self.emit_stream_delta(effects, false, text);
@@ -527,6 +559,31 @@ impl Translator {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn available_commands(&mut self, commands: &Value, effects: &mut Effects) {
+        let Some(commands) = commands.as_array() else {
+            return;
+        };
+        let items = commands
+            .iter()
+            .filter_map(|command| {
+                let name = command["name"].as_str()?;
+                composer::item(
+                    AgentComposerKind::Command,
+                    name,
+                    name,
+                    command["description"].as_str(),
+                    command["input"]["hint"].as_str(),
+                    None,
+                )
+            })
+            .take(512)
+            .collect();
+        self.catalog.replace("commands", items);
+        if let Some(event) = self.catalog.event() {
+            effects.event(event);
         }
     }
 
@@ -1030,6 +1087,61 @@ fn tool_event(turn: u64, id: &str, status: &str, call: &ToolCall) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_available_commands_handles_opening_updates_and_replacement() {
+        let mut translator = Translator::new("/w", None).with_composer_items(true);
+        translator.initialize();
+        translator.output(&[line(json!({ "id": 1, "result": { "protocolVersion": 1 } }))]);
+        let update = json!({ "method": "session/update", "params": { "sessionId": "s1", "update": {
+            "sessionUpdate": "available_commands_update", "availableCommands": [
+                { "name": "review", "description": "Review code", "input": { "hint": "<files>" } },
+                { "name": "bad name", "description": "Invalid" }
+            ]
+        } } });
+        assert!(translator.output(&[line(update.clone())]).events.is_empty());
+        let opened =
+            translator.output(&[line(json!({ "id": 2, "result": { "sessionId": "s1" } }))]);
+        let catalog = opened
+            .events
+            .iter()
+            .find(|event| event["kind"] == "composerItems")
+            .unwrap();
+        assert_eq!(catalog["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            catalog["items"][0],
+            json!({ "kind": "command", "id": "review", "name": "review",
+            "description": "Review code", "argumentHint": "<files>" })
+        );
+        assert!(translator.output(&[line(update)]).events.is_empty());
+        let foreign = translator.output(&[line(json!({ "method": "session/update", "params": {
+            "sessionId": "other", "update": { "sessionUpdate": "available_commands_update", "availableCommands": [] }
+        } }))]);
+        assert!(foreign.events.is_empty());
+        let cleared = translator.output(&[line(json!({ "method": "session/update", "params": {
+            "sessionId": "s1", "update": { "sessionUpdate": "available_commands_update", "availableCommands": [] }
+        } }))]);
+        assert_eq!(
+            cleared.events,
+            vec![json!({ "kind": "composerItems", "items": [] })]
+        );
+    }
+
+    #[test]
+    fn composer_false_or_omitted_never_reports_to_older_hosts() {
+        for mut translator in [
+            Translator::new("/w", None),
+            Translator::new("/w", None).with_composer_items(false),
+        ] {
+            translator.session_id = Some("s1".into());
+            let effects =
+                translator.output(&[line(json!({ "method": "session/update", "params": {
+                "sessionId": "s1", "update": { "sessionUpdate": "available_commands_update",
+                "availableCommands": [{ "name": "review", "description": "Review" }] }
+            } }))]);
+            assert!(effects.events.is_empty());
+        }
+    }
 
     fn line(v: Value) -> String {
         v.to_string()

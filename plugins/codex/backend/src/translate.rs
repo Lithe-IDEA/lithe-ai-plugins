@@ -24,8 +24,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use lithe_plugin_sdk::{AgentComposerKind, AgentReference};
 use serde_json::{json, Value};
 
+use crate::composer::{self, Catalog};
 use crate::settings::{self, Access, Model, Profile};
 use crate::text::{head, label, one_line, tail};
 use crate::usage::{self, Counts};
@@ -126,6 +128,8 @@ enum Call {
     /// A page of `permissionProfile/list`; the number of pages read before
     /// it.
     Profiles(usize),
+    Skills,
+    Mcp(usize),
 }
 
 /// How an approval is answered.
@@ -147,6 +151,13 @@ pub struct Translator {
     cwd: String,
     /// Core takes a shell call's command apart from its title.
     tool_commands: bool,
+    catalog: Catalog,
+    skill_inputs: BTreeMap<String, (String, String)>,
+    mcp_listing: Vec<lithe_plugin_sdk::AgentComposerItem>,
+    skills_pending: bool,
+    mcp_pending: bool,
+    skills_refresh: bool,
+    mcp_refresh: bool,
     resume: Option<String>,
     /// The session's thread, once Codex started or resumed it.
     thread: Option<String>,
@@ -154,7 +165,7 @@ pub struct Translator {
     broken: Option<String>,
     /// A prompt that came before the thread was ready, with the paths of its
     /// images.
-    queued: Option<(u64, String, Vec<String>)>,
+    queued: Option<(u64, String, Vec<String>, Vec<AgentReference>)>,
     /// The turn Codex is working on.
     turn: Option<u64>,
     /// Codex's ID of that turn, once it named it.
@@ -240,6 +251,13 @@ impl Translator {
         Self {
             cwd: cwd.to_string(),
             tool_commands: false,
+            catalog: Catalog::default(),
+            skill_inputs: BTreeMap::new(),
+            mcp_listing: Vec::new(),
+            skills_pending: false,
+            mcp_pending: false,
+            skills_refresh: false,
+            mcp_refresh: false,
             resume: resume.map(str::to_string),
             thread: None,
             broken: None,
@@ -286,6 +304,11 @@ impl Translator {
         self
     }
 
+    pub fn with_composer_items(mut self, enabled: bool) -> Self {
+        self.catalog.enabled = enabled;
+        self
+    }
+
     fn request(&mut self, call: Call, method: &str, params: Value) -> Value {
         self.requests += 1;
         let id = format!("lithe-{}", self.requests);
@@ -315,20 +338,37 @@ impl Translator {
     /// images only files whose first bytes are of a type the manifest's
     /// `imageTypes` lists.
     pub fn prompt_images(&mut self, turn: u64, text: &str, images: Vec<String>) -> Effects {
+        self.prompt_references(turn, text, images, Vec::new())
+    }
+
+    pub fn prompt_references(
+        &mut self,
+        turn: u64,
+        text: &str,
+        images: Vec<String>,
+        references: Vec<AgentReference>,
+    ) -> Effects {
         self.end_turn();
         self.turn = Some(turn);
         let mut effects = Effects::default();
         if let Some(message) = self.broken.clone() {
             self.fail(turn, Some(&message), &mut effects);
         } else if self.thread.is_some() {
-            self.start_turn(turn, text, &images, &mut effects);
+            self.start_turn(turn, text, &images, &references, &mut effects);
         } else {
-            self.queued = Some((turn, text.to_string(), images));
+            self.queued = Some((turn, text.to_string(), images, references));
         }
         effects
     }
 
-    fn start_turn(&mut self, turn: u64, text: &str, images: &[String], effects: &mut Effects) {
+    fn start_turn(
+        &mut self,
+        turn: u64,
+        text: &str,
+        images: &[String],
+        references: &[AgentReference],
+        effects: &mut Effects,
+    ) {
         let Some(thread) = self.thread.clone() else {
             return;
         };
@@ -342,6 +382,7 @@ impl Translator {
                 .iter()
                 .map(|path| json!({ "type": "localImage", "path": path })),
         );
+        self.add_references(text, references, &mut input);
         let mut params = json!({ "threadId": thread, "input": input });
         if let Some(model) = &self.chosen_model {
             params["model"] = model.as_str().into();
@@ -361,6 +402,17 @@ impl Translator {
 
     /// Supplements exactly the CLI turn the user saw, without resetting its state.
     pub fn steer(&mut self, turn: u64, input_id: &str, text: &str, images: Vec<String>) -> Effects {
+        self.steer_references(turn, input_id, text, images, &[])
+    }
+
+    pub fn steer_references(
+        &mut self,
+        turn: u64,
+        input_id: &str,
+        text: &str,
+        images: Vec<String>,
+        references: &[AgentReference],
+    ) -> Effects {
         let mut effects = Effects::default();
         let (Some(thread), Some(expected)) = (self.thread.clone(), self.codex_turn.clone()) else {
             effects.event(
@@ -383,6 +435,7 @@ impl Translator {
                 .iter()
                 .map(|path| json!({"type":"localImage","path":path})),
         );
+        self.add_references(text, references, &mut input);
         let call = self.request(
             Call::Steer(turn, input_id.into()),
             "turn/steer",
@@ -390,6 +443,24 @@ impl Translator {
         );
         effects.write(call);
         effects
+    }
+
+    /// Resolve opaque selections only against this CLI's live catalog. Plain
+    /// command and MCP tokens retain Codex's native text semantics. No token is
+    /// appended a second time, and a stale reference is never used as a path.
+    fn add_references(&self, text: &str, references: &[AgentReference], input: &mut Vec<Value>) {
+        let mut seen = HashSet::new();
+        for reference in references {
+            if reference.kind != AgentComposerKind::Skill || !seen.insert(&reference.id) {
+                continue;
+            }
+            let Some((name, path)) = self.skill_inputs.get(&reference.id) else {
+                continue;
+            };
+            if name == &reference.name && text.split_whitespace().any(|s| s == format!("${name}")) {
+                input.push(json!({ "type": "skill", "name": name, "path": path }));
+            }
+        }
     }
 
     /// Answers request_user_input using its own question IDs and option labels.
@@ -722,7 +793,7 @@ impl Translator {
                 let message = error.unwrap_or(UNSUPPORTED).to_string();
                 effects.notice("error", &message, "codex.sessionFailed");
                 self.broken = Some(message.clone());
-                if let Some((turn, _, _)) = self.queued.take() {
+                if let Some((turn, _, _, _)) = self.queued.take() {
                     self.fail(turn, Some(&message), effects);
                 }
             }
@@ -760,6 +831,23 @@ impl Translator {
                 self.profiles_pending = false;
                 self.report_settings(effects);
             }
+            (Call::Skills, result) => {
+                self.skills_pending = false;
+                if let Some(result) = result {
+                    self.skills_listed(result, effects);
+                }
+                if std::mem::take(&mut self.skills_refresh) {
+                    self.list_skills(effects);
+                }
+            }
+            (Call::Mcp(pages), Some(result)) => self.mcp_listed(pages, result, effects),
+            (Call::Mcp(_), None) => {
+                self.mcp_pending = false;
+                self.mcp_listing.clear();
+                if std::mem::take(&mut self.mcp_refresh) {
+                    self.list_mcp(effects);
+                }
+            }
         }
     }
 
@@ -780,10 +868,141 @@ impl Translator {
         effects.event(json!({"kind":"interactionCapabilities","steering":true,"questions":true}));
         self.report_session(effects);
         self.report_settings(effects);
-        if let Some((turn, text, images)) = self.queued.take() {
+        self.list_skills(effects);
+        self.list_mcp(effects);
+        if let Some((turn, text, images, references)) = self.queued.take() {
             if self.turn == Some(turn) {
-                self.start_turn(turn, &text, &images, effects);
+                self.start_turn(turn, &text, &images, &references, effects);
             }
+        }
+    }
+
+    fn list_skills(&mut self, effects: &mut Effects) {
+        if !self.catalog.enabled {
+            return;
+        }
+        if self.skills_pending {
+            self.skills_refresh = true;
+        } else {
+            self.skills_pending = true;
+            let request = self.request(Call::Skills, "skills/list", json!({ "cwds": [self.cwd] }));
+            effects.write(request);
+        }
+    }
+
+    fn list_mcp(&mut self, effects: &mut Effects) {
+        if !self.catalog.enabled || self.thread.is_none() {
+            return;
+        }
+        if self.mcp_pending {
+            self.mcp_refresh = true;
+        } else {
+            self.mcp_pending = true;
+            self.mcp_listing.clear();
+            let request = self.request(
+                Call::Mcp(0),
+                "mcpServerStatus/list",
+                json!({
+                    "threadId": self.thread, "limit": 100,
+                }),
+            );
+            effects.write(request);
+        }
+    }
+
+    fn report_catalog(&mut self, effects: &mut Effects) {
+        if let Some(event) = self.catalog.event() {
+            effects.event(event);
+        }
+    }
+
+    fn skills_listed(&mut self, result: &Value, effects: &mut Effects) {
+        let Some(data) = result["data"].as_array() else {
+            return;
+        };
+        let mut items = Vec::new();
+        self.skill_inputs.clear();
+        for entry in data.iter().filter(|entry| entry["cwd"] == self.cwd) {
+            for skill in entry["skills"].as_array().into_iter().flatten() {
+                if skill["enabled"] != true {
+                    continue;
+                }
+                let (Some(name), Some(path)) = (string(skill, "name"), string(skill, "path"))
+                else {
+                    continue;
+                };
+                let Some(item) = composer::item(
+                    AgentComposerKind::Skill,
+                    path,
+                    name,
+                    string(&skill["interface"], "shortDescription")
+                        .or_else(|| string(skill, "shortDescription"))
+                        .or_else(|| string(skill, "description")),
+                    None,
+                    string(skill, "scope"),
+                ) else {
+                    continue;
+                };
+                self.skill_inputs
+                    .insert(item.id.clone(), (name.into(), path.into()));
+                items.push(item);
+                if items.len() == 512 {
+                    break;
+                }
+            }
+        }
+        self.catalog.replace("skills", items);
+        self.report_catalog(effects);
+    }
+
+    fn mcp_listed(&mut self, pages: usize, result: &Value, effects: &mut Effects) {
+        let Some(data) = result["data"].as_array() else {
+            self.mcp_pending = false;
+            self.mcp_listing.clear();
+            if std::mem::take(&mut self.mcp_refresh) {
+                self.list_mcp(effects);
+            }
+            return;
+        };
+        for server in data {
+            if server["runtimeStatus"] == "disabled" {
+                continue;
+            }
+            let Some(name) = string(server, "name") else {
+                continue;
+            };
+            if let Some(item) = composer::item(
+                AgentComposerKind::Mcp,
+                name,
+                name,
+                string(&server["serverInfo"], "description"),
+                None,
+                None,
+            ) {
+                if self.mcp_listing.len() < 512 {
+                    self.mcp_listing.push(item);
+                }
+            }
+        }
+        if let Some(cursor) = string(result, "nextCursor").filter(|c| !c.is_empty()) {
+            if pages < 31 && self.mcp_listing.len() < 512 {
+                let request = self.request(
+                    Call::Mcp(pages + 1),
+                    "mcpServerStatus/list",
+                    json!({
+                        "threadId": self.thread, "limit": 100, "cursor": cursor,
+                    }),
+                );
+                effects.write(request);
+                return;
+            }
+        }
+        self.mcp_pending = false;
+        self.catalog
+            .replace("mcp", std::mem::take(&mut self.mcp_listing));
+        self.report_catalog(effects);
+        if std::mem::take(&mut self.mcp_refresh) {
+            self.list_mcp(effects);
         }
     }
 
@@ -833,6 +1052,12 @@ impl Translator {
     fn notification(&mut self, method: &str, params: &Value, effects: &mut Effects) {
         let turn_id = string(params, "turnId");
         match method {
+            "skills/changed" if self.catalog.enabled => self.list_skills(effects),
+            "mcpServer/startupStatus/updated" if self.catalog.enabled => {
+                if string(params, "threadId").is_none() || self.ours(params) {
+                    self.list_mcp(effects);
+                }
+            }
             "turn/started" => {
                 if self.turn.is_some() && self.ours(params) && self.codex_turn.is_none() {
                     self.adopt(string(&params["turn"], "id"), effects);
@@ -1515,6 +1740,216 @@ mod tests {
     use super::*;
 
     const THREAD: &str = "019ac8f2-0000-7000-8000-000000000001";
+
+    fn composer_thread(enabled: bool) -> (Translator, Effects) {
+        let mut translator = Translator::new("/w", None).with_composer_items(enabled);
+        translator.initialize();
+        translator.output(&lines(&[json!({ "id": "lithe-1", "result": {} })]));
+        let opened = translator.output(&lines(&[json!({ "id": "lithe-2", "result": {
+            "thread": { "id": THREAD }, "model": "gpt-5.5"
+        } })]));
+        (translator, opened)
+    }
+
+    fn catalog_reply(translator: &mut Translator, request: &Value, result: Value) -> Effects {
+        translator.output(&lines(&[json!({ "id": request["id"], "result": result })]))
+    }
+
+    #[test]
+    fn composer_catalog_uses_live_skills_and_paginated_mcp_and_refreshes() {
+        let (mut translator, opened) = composer_thread(true);
+        let requests = written(&opened);
+        assert_eq!(requests[0]["method"], "skills/list");
+        assert_eq!(requests[0]["params"]["cwds"], json!(["/w"]));
+        assert_eq!(requests[1]["method"], "mcpServerStatus/list");
+        assert_eq!(requests[1]["params"]["threadId"], THREAD);
+        let skills = catalog_reply(
+            &mut translator,
+            &requests[0],
+            json!({ "data": [{
+            "cwd": "/w", "skills": [
+                { "name": "review", "path": "/skills/review/SKILL.md", "enabled": true,
+                  "scope": "user", "description": "Review code" },
+                { "name": "off", "path": "/skills/off/SKILL.md", "enabled": false },
+                { "name": "bad name", "path": "/bad", "enabled": true }
+            ]
+        }, { "cwd": "/other", "skills": [{ "name": "foreign", "path": "/other", "enabled": true }] }] }),
+        );
+        assert_eq!(skills.events[0]["items"].as_array().unwrap().len(), 1);
+        let page = catalog_reply(
+            &mut translator,
+            &requests[1],
+            json!({
+                "data": [{ "name": "docs" }, { "name": "disabled", "runtimeStatus": "disabled" }],
+                "nextCursor": "next"
+            }),
+        );
+        assert!(page.events.is_empty());
+        let next = &written(&page)[0];
+        assert_eq!(next["params"]["cursor"], "next");
+        let last = catalog_reply(
+            &mut translator,
+            next,
+            json!({ "data": [{ "name": "search" }] }),
+        );
+        let items = last.events[0]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(items
+            .iter()
+            .any(|item| item["kind"] == "skill" && item["name"] == "review"));
+        assert!(items
+            .iter()
+            .any(|item| item["kind"] == "mcp" && item["name"] == "docs"));
+        let changed = translator.output(&lines(&[notify("skills/changed", json!({}))]));
+        assert_eq!(written(&changed)[0]["method"], "skills/list");
+        let empty = catalog_reply(
+            &mut translator,
+            &written(&changed)[0],
+            json!({ "data": [] }),
+        );
+        assert!(empty.events[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["kind"] == "mcp"));
+        let refresh = translator.output(&lines(&[notify(
+            "mcpServer/startupStatus/updated",
+            json!({
+                "threadId": THREAD, "name": "docs", "status": "ready"
+            }),
+        )]));
+        assert_eq!(written(&refresh)[0]["method"], "mcpServerStatus/list");
+    }
+
+    #[test]
+    fn composer_false_or_omitted_does_not_discover_or_report() {
+        for enabled in [false, Translator::new("/w", None).catalog.enabled] {
+            let (mut translator, opened) = composer_thread(enabled);
+            assert!(opened.writes.is_empty());
+            let effects = translator.output(&lines(&[
+                notify("skills/changed", json!({})),
+                notify(
+                    "mcpServer/startupStatus/updated",
+                    json!({ "name": "docs", "status": "ready" }),
+                ),
+            ]));
+            assert!(effects.writes.is_empty());
+            assert!(!effects
+                .events
+                .iter()
+                .any(|event| event["kind"] == "composerItems"));
+        }
+    }
+
+    #[test]
+    fn composer_refresh_during_discovery_is_replayed_after_the_pending_response() {
+        let (mut translator, opened) = composer_thread(true);
+        let requests = written(&opened);
+        let pending = translator.output(&lines(&[
+            notify("skills/changed", json!({})),
+            notify(
+                "mcpServer/startupStatus/updated",
+                json!({ "threadId": THREAD, "name": "docs", "status": "ready" }),
+            ),
+        ]));
+        assert!(pending.writes.is_empty());
+        let skills = catalog_reply(&mut translator, &requests[0], json!({ "data": [] }));
+        assert_eq!(written(&skills)[0]["method"], "skills/list");
+        let mcp = catalog_reply(&mut translator, &requests[1], json!({ "data": [] }));
+        assert_eq!(written(&mcp)[0]["method"], "mcpServerStatus/list");
+    }
+
+    #[test]
+    fn unsupported_composer_rpcs_do_not_break_prompts_or_invent_catalogs() {
+        let (mut translator, opened) = composer_thread(true);
+        let refused: Vec<_> = written(&opened)
+            .iter()
+            .map(|request| {
+                json!({ "id": request["id"],
+            "error": { "code": -32601, "message": "Method not found" } })
+            })
+            .collect();
+        let effects = translator.output(&lines(&refused));
+        assert!(effects.events.is_empty());
+        assert!(effects.writes.is_empty());
+        let prompt = translator.prompt_references(
+            1,
+            "$review /plan",
+            Vec::new(),
+            vec![AgentReference {
+                kind: AgentComposerKind::Skill,
+                id: "library-selection".into(),
+                name: "review".into(),
+            }],
+        );
+        assert_eq!(
+            written(&prompt)[0]["params"]["input"],
+            json!([
+                { "type": "text", "text": "$review /plan", "text_elements": [] }
+            ])
+        );
+    }
+
+    #[test]
+    fn prompt_and_steer_references_use_only_discovered_skill_paths_without_duplicating_text() {
+        let (mut translator, opened) = composer_thread(true);
+        catalog_reply(
+            &mut translator,
+            &written(&opened)[0],
+            json!({ "data": [{ "cwd": "/w", "skills": [
+            { "name": "review", "path": "/skills/review/SKILL.md", "enabled": true }
+        ] }] }),
+        );
+        let selected = AgentReference {
+            kind: AgentComposerKind::Skill,
+            id: "/skills/review/SKILL.md".into(),
+            name: "review".into(),
+        };
+        let refs = vec![
+            selected.clone(),
+            selected,
+            AgentReference {
+                kind: AgentComposerKind::Skill,
+                id: "/untrusted/path".into(),
+                name: "stale".into(),
+            },
+            AgentReference {
+                kind: AgentComposerKind::Mcp,
+                id: "docs".into(),
+                name: "docs".into(),
+            },
+            AgentReference {
+                kind: AgentComposerKind::Command,
+                id: "plan".into(),
+                name: "plan".into(),
+            },
+        ];
+        let text = "/plan $review $docs $stale café";
+        let prompt = translator.prompt_references(1, text, vec!["/image.png".into()], refs.clone());
+        let request = &written(&prompt)[0];
+        assert_eq!(
+            request["params"]["input"],
+            json!([
+                { "type": "text", "text": text, "text_elements": [] },
+                { "type": "localImage", "path": "/image.png" },
+                { "type": "skill", "name": "review", "path": "/skills/review/SKILL.md" }
+            ])
+        );
+        catalog_reply(&mut translator, request, json!({ "turn": { "id": "t1" } }));
+        let steer = translator.steer_references(1, "input-1", text, Vec::new(), &refs);
+        let request = &written(&steer)[0];
+        assert_eq!(request["method"], "turn/steer");
+        assert_eq!(request["params"]["input"].as_array().unwrap().len(), 2);
+        assert_eq!(request["params"]["input"][0]["text"], text);
+        let stale = translator.steer_references(1, "input-2", "$review,", Vec::new(), &refs);
+        assert_eq!(
+            written(&stale)[0]["params"]["input"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 
     fn lines(values: &[Value]) -> Vec<String> {
         values.iter().map(Value::to_string).collect()

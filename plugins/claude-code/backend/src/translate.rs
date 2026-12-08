@@ -18,13 +18,15 @@
 //! The CLI answers control requests out of order, so `get_settings` is asked
 //! only after a change was answered, and then reported.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde_json::{json, Map, Value};
 
+use crate::composer::{self, Catalog};
 use crate::settings::{self, Settings};
 use crate::text::{head, label, one_line, tail};
 use crate::usage;
+use lithe_plugin_sdk::AgentComposerKind;
 
 /// Longest text of a message, plan entry or tool diff (contract limit).
 const MAX_TEXT: usize = 1024 * 1024;
@@ -154,6 +156,8 @@ pub struct Translator {
     reported_settings: Option<Value>,
     /// Core takes a shell call's command apart from its title.
     tool_commands: bool,
+    catalog: Catalog,
+    skill_names: BTreeSet<String>,
 }
 
 fn valid_label(value: &str) -> bool {
@@ -344,6 +348,11 @@ impl Translator {
         }
     }
 
+    pub fn with_composer_items(mut self, enabled: bool) -> Self {
+        self.catalog.enabled = enabled;
+        self
+    }
+
     /// The control request that opens a stream-json session, written once
     /// before the first prompt. Its answer lists the models.
     pub fn initialize(&mut self) -> String {
@@ -425,6 +434,7 @@ impl Translator {
         let answer = (response["subtype"] == "success").then(|| &response["response"]);
         match (call, answer) {
             (Call::Initialize, Some(answer)) => {
+                self.commands(&answer["commands"], false, effects);
                 self.settings.initialized(answer);
                 self.report_settings(effects, false);
                 self.read_settings(effects);
@@ -701,6 +711,16 @@ impl Translator {
     fn message(&mut self, message: &Value, effects: &mut Effects) {
         match string(message, "type") {
             Some("system") if message["subtype"] == "init" => self.init(message, effects),
+            Some("system") if message["subtype"] == "commands_changed" && !is_subagent(message) => {
+                if message["session_id"].as_str()
+                    == self
+                        .reported
+                        .as_ref()
+                        .and_then(|event| event["agentSessionID"].as_str())
+                {
+                    self.commands(&message["commands"], true, effects);
+                }
+            }
             Some("system") if message["subtype"] == "status" => {
                 if let Some(mode) = string(message, "permissionMode") {
                     self.settings.moved_to(mode);
@@ -738,6 +758,9 @@ impl Translator {
     }
 
     fn init(&mut self, message: &Value, effects: &mut Effects) {
+        if is_subagent(message) {
+            return;
+        }
         let Some(id) = string(message, "session_id").filter(|id| valid_label(id)) else {
             return;
         };
@@ -764,6 +787,102 @@ impl Translator {
             effects.event(event);
         }
         self.report_settings(effects, false);
+        if self.catalog.enabled {
+            if let Some(skills) = message["skills"].as_array() {
+                self.skill_names = skills
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                self.catalog.replace(
+                    "skills",
+                    self.skill_names
+                        .iter()
+                        .filter_map(|name| {
+                            composer::item(AgentComposerKind::Skill, name, name, None, None, None)
+                        })
+                        .collect(),
+                );
+            }
+            self.mcp_servers(&message["mcp_servers"]);
+            self.commands(&message["slash_commands"], false, effects);
+            self.report_catalog(effects);
+        }
+    }
+
+    fn report_catalog(&mut self, effects: &mut Effects) {
+        if let Some(event) = self.catalog.event() {
+            effects.event(event);
+        }
+    }
+
+    /// The initialize response and commands_changed use SlashCommand rows;
+    /// system/init uses plain slash_commands names. Neither implies a skill.
+    fn commands(&mut self, commands: &Value, refresh: bool, effects: &mut Effects) {
+        if !self.catalog.enabled {
+            return;
+        }
+        let Some(commands) = commands.as_array() else {
+            return;
+        };
+        let items: Vec<_> = commands
+            .iter()
+            .filter_map(|command| {
+                let name = command.as_str().or_else(|| string(command, "name"))?;
+                composer::item(
+                    AgentComposerKind::Command,
+                    name,
+                    name,
+                    string(command, "description"),
+                    string(command, "argumentHint"),
+                    (command["builtin"] == true).then_some("builtin"),
+                )
+            })
+            .collect();
+        if refresh {
+            self.skill_names
+                .retain(|name| items.iter().any(|item| &item.name == name));
+            self.catalog.replace(
+                "skills",
+                self.skill_names
+                    .iter()
+                    .filter_map(|name| {
+                        composer::item(AgentComposerKind::Skill, name, name, None, None, None)
+                    })
+                    .collect(),
+            );
+        }
+        self.catalog.replace("commands", items);
+        self.report_catalog(effects);
+    }
+
+    fn mcp_servers(&mut self, servers: &Value) {
+        if !self.catalog.enabled {
+            return;
+        }
+        let Some(servers) = servers.as_array() else {
+            return;
+        };
+        self.catalog.replace(
+            "mcp",
+            servers
+                .iter()
+                .filter_map(|server| {
+                    if server["status"] == "disabled" {
+                        return None;
+                    }
+                    let name = string(server, "name")?;
+                    composer::item(
+                        AgentComposerKind::Mcp,
+                        name,
+                        name,
+                        None,
+                        None,
+                        string(server, "source"),
+                    )
+                })
+                .collect(),
+        );
     }
 
     /// Notes the model and context of a main-conversation request.
@@ -1136,6 +1255,66 @@ fn context_window(model_usage: &Value, model: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_init_and_runtime_commands_come_from_stream_json() {
+        let mut translator = Translator::new(false).with_composer_items(true);
+        let init = json!({ "type": "system", "subtype": "init", "session_id": "s1",
+            "slash_commands": ["compact", "review", "bad name"], "skills": ["review"],
+            "mcp_servers": [{ "name": "docs", "status": "connected", "source": "project" },
+                { "name": "off", "status": "disabled" }] });
+        let effects = translator.output(&[init.to_string()]);
+        let catalog = effects
+            .events
+            .iter()
+            .find(|event| event["kind"] == "composerItems")
+            .unwrap();
+        let items = catalog["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        assert!(items
+            .iter()
+            .any(|item| item["kind"] == "skill" && item["name"] == "review"));
+        assert!(items
+            .iter()
+            .any(|item| item["kind"] == "command" && item["name"] == "compact"));
+        assert!(items
+            .iter()
+            .any(|item| item["kind"] == "mcp" && item["name"] == "docs"));
+        assert!(effects.writes.is_empty());
+        let changed = json!({ "type": "system", "subtype": "commands_changed", "session_id": "s1",
+            "commands": [{ "name": "fresh", "description": "Fresh command", "argumentHint": "<path>" }] });
+        let effects = translator.output(&[changed.to_string()]);
+        let items = effects.events[0]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items
+            .iter()
+            .any(|item| item["name"] == "fresh" && item["argumentHint"] == "<path>"));
+        assert!(!items.iter().any(|item| item["kind"] == "skill"));
+        let duplicate = translator.output(&[changed.to_string()]);
+        assert!(duplicate.events.is_empty());
+        let mut changed = changed;
+        changed["session_id"] = "other".into();
+        let foreign = translator.output(&[changed.to_string()]);
+        assert!(foreign.events.is_empty());
+    }
+
+    #[test]
+    fn composer_false_or_omitted_keeps_older_hosts_compatible() {
+        for mut translator in [
+            Translator::new(false),
+            Translator::new(false).with_composer_items(false),
+        ] {
+            let effects = translator.output(&[json!({ "type": "system", "subtype": "init",
+                "session_id": "s1", "slash_commands": ["compact"], "skills": ["review"],
+                "mcp_servers": [{ "name": "docs", "status": "connected" }] })
+            .to_string()]);
+            assert!(!effects
+                .events
+                .iter()
+                .any(|event| event["kind"] == "composerItems"));
+            assert!(effects.writes.is_empty());
+        }
+    }
 
     #[test]
     fn structured_questions_return_labels_in_updated_input_and_can_be_cancelled() {

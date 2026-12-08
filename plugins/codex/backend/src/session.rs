@@ -9,8 +9,8 @@
 use std::collections::HashSet;
 
 use lithe_plugin_sdk::{
-    text_with_links, AgentAttachment, AgentSession, AgentSessionHandle, AgentSessionStart,
-    Diagnostics, FunctionError, PluginError,
+    text_with_links, AgentAttachment, AgentReference, AgentSession, AgentSessionHandle,
+    AgentSessionStart, Diagnostics, FunctionError, PluginError,
 };
 
 use crate::launch::{self, AGENT};
@@ -58,7 +58,8 @@ impl CodexSession {
             handle,
             diagnostics,
             translator: Translator::new(&start.cwd, start.resume.as_deref())
-                .with_tool_commands(start.tool_commands),
+                .with_tool_commands(start.tool_commands)
+                .with_composer_items(start.composer_items),
             noted: HashSet::new(),
         };
         let initialize = session.translator.initialize();
@@ -120,6 +121,44 @@ impl CodexSession {
 }
 
 impl AgentSession for CodexSession {
+    fn prompt_references(
+        &mut self,
+        turn: u64,
+        text: String,
+        attachments: Vec<AgentAttachment>,
+        references: Vec<AgentReference>,
+    ) -> Result<(), FunctionError> {
+        let (images, files): (Vec<_>, Vec<_>) =
+            attachments.into_iter().partition(AgentAttachment::is_image);
+        let effects = self.translator.prompt_references(
+            turn,
+            &text_with_links(&text, &files),
+            images.into_iter().map(|image| image.path).collect(),
+            references,
+        );
+        self.send_prompt(effects)
+    }
+
+    fn steer_references(
+        &mut self,
+        turn: u64,
+        input: String,
+        text: String,
+        attachments: Vec<AgentAttachment>,
+        references: Vec<AgentReference>,
+    ) -> Result<(), FunctionError> {
+        let (images, files): (Vec<_>, Vec<_>) =
+            attachments.into_iter().partition(AgentAttachment::is_image);
+        let effects = self.translator.steer_references(
+            turn,
+            &input,
+            &text_with_links(&text, &files),
+            images.into_iter().map(|image| image.path).collect(),
+            &references,
+        );
+        self.apply(effects)
+    }
+
     fn output(&mut self, lines: Vec<String>) -> Result<(), FunctionError> {
         let effects = self.translator.output(&lines);
         self.apply(effects)

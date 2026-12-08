@@ -19,8 +19,8 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 # Oversized prompt images are resized so one ACP JSON-RPC line stays bounded.
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
-# Same pinned Core main commit as codex, claude-code and pi.
-lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b6957ad613cb4afe49190cd6e033f01cce2b2558" }
+# Same Core #300 API-45 composer/reference SDK as codex, claude-code and pi.
+lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "dc7a10efcafeed335896ca6b760326fbfca6bf6a" }
 # Read-only lookup of agy's conversation_summaries.db for titles, workspaces and parent threads.
 rusqlite = { version = "0.32", features = ["bundled"] }
 # Config files are rewritten preserving key order and exact number formatting.
@@ -30,10 +30,10 @@ ureq = { version = "3.5", default-features = false, features = ["native-tls", "s
 webpki-root-certs = "1"
 
 [dev-dependencies]
-lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b6957ad613cb4afe49190cd6e033f01cce2b2558" }
-lithe-plugin-agents = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b6957ad613cb4afe49190cd6e033f01cce2b2558" }
-lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b6957ad613cb4afe49190cd6e033f01cce2b2558" }
-lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "b6957ad613cb4afe49190cd6e033f01cce2b2558" }
+lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "dc7a10efcafeed335896ca6b760326fbfca6bf6a" }
+lithe-plugin-agents = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "dc7a10efcafeed335896ca6b760326fbfca6bf6a" }
+lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "dc7a10efcafeed335896ca6b760326fbfca6bf6a" }
+lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "dc7a10efcafeed335896ca6b760326fbfca6bf6a" }
 
 [profile.release]
 strip = true
