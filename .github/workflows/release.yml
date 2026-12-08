@@ -25,16 +25,17 @@ jobs:
       package: ${{ steps.plugin.outputs.package }}
       name: ${{ steps.plugin.outputs.name }}
       version: ${{ steps.plugin.outputs.version }}
+      min_desktop: ${{ steps.plugin.outputs.min_desktop }}
     steps:
       - id: plugin
         env:
           TAG: ${{ github.ref_name }}
         run: |
           case "$TAG" in
-            codex-v*) directory=codex package=io.github.lithe-idea.codex name=Codex ;;
-            claude-code-v*) directory=claude-code package=io.github.lithe-idea.claude-code name="Claude Code" ;;
-            pi-v*) directory=pi package=io.github.lithe-idea.pi name=Pi ;;
-            antigravity-v*) directory=antigravity package=io.github.lithe-idea.antigravity name=Antigravity ;;
+            codex-v*) directory=codex package=io.github.lithe-idea.codex name=Codex min_desktop=desktop-v0.8.29 ;;
+            claude-code-v*) directory=claude-code package=io.github.lithe-idea.claude-code name="Claude Code" min_desktop=desktop-v0.8.29 ;;
+            pi-v*) directory=pi package=io.github.lithe-idea.pi name=Pi min_desktop=desktop-v0.8.27 ;;
+            antigravity-v*) directory=antigravity package=io.github.lithe-idea.antigravity name=Antigravity min_desktop=desktop-v0.8.27 ;;
             *) echo "::error::$TAG names no plugin of this repository"; exit 1 ;;
           esac
           {
@@ -42,6 +43,7 @@ jobs:
             echo "package=$package"
             echo "name=$name"
             echo "version=${TAG#"$directory"-v}"
+            echo "min_desktop=$min_desktop"
           } >> "$GITHUB_OUTPUT"
 
   # Tested, built and packaged as CI does, with the tag checked against plugin.json.
@@ -73,6 +75,7 @@ jobs:
           DIRECTORY: ${{ needs.resolve.outputs.directory }}
           NAME: ${{ needs.resolve.outputs.name }}
           VERSION: ${{ needs.resolve.outputs.version }}
+          MIN_DESKTOP: ${{ needs.resolve.outputs.min_desktop }}
           # List a tag here before pushing it to publish it as a pre-release, for
           # a version that needs host changes no desktop release has yet. The
           # first releases, codex-v0.0.1 and claude-code-v0.0.1, contribute agents
@@ -87,7 +90,7 @@ jobs:
           done
           notes="plugins/$DIRECTORY/docs/releases/v$VERSION.md"
           {
-            echo "兼容性：按插件契约 v0（schemaVersion 0、pluginAPIVersion 0）编写，需要 Lithe 桌面端 desktop-v0.8.27 或更新版本；更早的桌面端会拒绝这个插件的清单。"
+            echo "兼容性：按插件契约 v0（schemaVersion 0、pluginAPIVersion 0）编写，需要 Lithe 桌面端 $MIN_DESKTOP 或更新版本；更早的桌面端会拒绝这个插件的清单。"
             echo
             if [[ -s "$notes" ]]; then
               cat "$notes"

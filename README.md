@@ -36,9 +36,9 @@ Lithe 的 AI 管理界面（用量、请求、会话、资源库、模型与供�
 
 ## 兼容性
 
-Codex、Claude Code、Pi 和 Antigravity 都按插件契约 v0 编写，后端统一固定 Core 的提交
-`dc7a10efcafeed335896ca6b760326fbfca6bf6a`（[Lithe-IDEA/Lithe-core-rust#300](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/300)）。
-`pluginAPIVersion: 0`、`schemaVersion: 0`、`requires.agents: 0` 和插件发布版本保持不变。
+Codex、Claude Code、Pi 和 Antigravity 都按插件契约 v0 编写，0.1.0 后端统一固定 Core `main` 的提交
+`c44c97671d414f34de684e40deca46acfac60586`（包含 [Lithe-IDEA/Lithe-core-rust#300](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/300)），
+`pluginAPIVersion: 0`、`schemaVersion: 0` 与 `requires.agents: 0` 保持不变。
 其中 Codex、Claude Code 和 Pi 用到的既有能力包括：
 
 - Agent 配置声明（`agents[].configuration`，[Lithe-core-rust#223](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/223)）
@@ -52,11 +52,12 @@ Codex、Claude Code、Pi 和 Antigravity 都按插件契约 v0 编写，后端�
 - 资源库 Hook 的通用事件（`configuration.hooks`，Codex 和 Claude Code 声明，Pi 没有 Hook），[#272](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/272)；
 - 资源库子代理、斜杠命令、规则与环境变量（[#273](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/273)），供应商协议预设、请求头与探测（[#266](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/266)），以及会话提示范围、工具调用次数、已取消调用、调用用途和用量功能声明（[#267](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/267)、[#276](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/276)）。
 
-以上能力均已包含在 Lithe 桌面端 `desktop-v0.8.27` 及更新版本中（`0.8.27` 固定的 Core 为 `ea8bf0d7`）；较早的桌面端会拒绝当前版本的清单。各插件需要的其余说明写在各自 README 的“兼容性”里。
+其中 Pi 0.1.0 与 Antigravity 0.1.0 的清单兼容 Lithe 桌面端 `desktop-v0.8.27` 及更新版本；Codex 0.1.0 与 Claude Code 0.1.0
+在 `sessionSources` 声明了 `parserVersion`（[Lithe-core-rust#291](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/291)），需要 Lithe 桌面端 `desktop-v0.8.29` 及更新版本，较早的桌面端会拒绝它们的清单。各插件需要的其余说明写在各自 README 的“兼容性”里。
 
-四个插件还支持 #300 在 API-45、`agents` 0 内追加的输入框候选和提示引用。只有宿主在
-`didStart` 里明确发送 `composerItems: true` 时，插件才报告 `composerItems`；省略或为 `false`
-时不报告，也不发起新增的候选发现请求。支持此扩展的首个桌面版本尚未指定，以上既有宿主兼容性不变。
+四个插件在 0.1.0 还支持 #300 在 API-45、`agents` 0 内追加的输入框候选和提示引用，需搭配 Lithe 桌面端 `desktop-v0.8.30` 及更新版本使用。只有宿主在
+`didStart` 里明确发送 `composerItems: true` 时，插件才报告 `composerItems`；较早宿主省略或为 `false`
+时不报告，也不发起新增的候选发现请求。
 
 所有实时候选都来自 CLI 实际返回的协议数据；插件没有内置命令、技能或 MCP 名单。
 首次实时报告前，Core 仍可使用资源库的配置候选；实时报告会替换整个候选列表，空列表也会生效。

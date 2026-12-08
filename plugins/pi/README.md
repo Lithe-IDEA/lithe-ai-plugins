@@ -188,8 +188,8 @@ Lithe 读取服务器名、命令、参数、URL，以及 stdio 服务器 `env` 
 
 ## 兼容性
 
-- 插件契约 v0（`schemaVersion 0`、`pluginAPIVersion 0`）。0.0.2 的后端固定 Core main 的提交
-  `dc7a10efcafeed335896ca6b760326fbfca6bf6a`，与其余三个插件相同；它含终端恢复参数和子代理线程
+- 插件契约 v0（`schemaVersion 0`、`pluginAPIVersion 0`）。0.1.0 的后端固定 Core `main` 的提交
+  `c44c97671d414f34de684e40deca46acfac60586`，与其余三个插件相同；它含终端恢复参数和子代理线程
   （[#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)）、插件注入的模型列表与思考等级
   （[#263](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/263)）、供应商协议预设和获取模型与测试连接
   （[#266](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/266)）、用量功能与会话扫描扩展
@@ -205,14 +205,14 @@ Lithe 读取服务器名、命令、参数、URL，以及 stdio 服务器 `env` 
 - 会话文件格式版本 3；扫描器按 `type` 分派，不依赖字段顺序，也接受字符串形式的用户消息
   （Pi 的 user content 可以是字符串，PiG 是数组）。
 - [Lithe-IDEA/Lithe-core-rust#300](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/300) 的 API-45
-  输入框候选/引用扩展不改 `pluginAPIVersion`、`schemaVersion`、`requires.agents` 或发布版本。
+  输入框候选/引用扩展不改 `pluginAPIVersion`、`schemaVersion` 或 `requires.agents`，随 0.1.0 发布，需搭配 Lithe 桌面端 `desktop-v0.8.30` 或更新版本使用。
   只有 `didStart.composerItems: true` 时，启动和 `agent_settled` 后才调用 `get_commands` 并报告结果；
   `data.commands[].source` 为 `extension` / `prompt` 的是命令，为 `skill` 的是技能（去掉 `skill:` 名称前缀）。
   按 Pi 1.8.0 安装包 `docs/rpc-commands.md`、`dist/modes/rpc/rpc-types.d.ts` 和 `rpc-mode.js` 核对。
   RPC 不列出 MCP 服务器和仅 TUI 可用的内置命令，不补静态名单。
   `prompt` 和 `steer` 都只把选中的完整 `$<skill>` token 转成 `/skill:<name>`，保留 `/command`，
   MCP 资源库引用转为 `[MCP server: <name>]` 文本；图片和文件链接继续按原协议发送。
-  较早宿主没有新增报告或请求；首个支持 #300 的桌面版本尚未指定。
+  在 `desktop-v0.8.27`–`0.8.29` 上仍可安装和正常运行，没有新增报告或请求。
 
 ## 构建和测试
 
