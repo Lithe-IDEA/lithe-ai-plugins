@@ -30,7 +30,7 @@
 > 0.0.2 需要 Lithe 桌面端 0.8.23 或更新版本：对话中排进下一轮、回答提问和按实时样式回显历史里的工具调用，用到 0.8.23 在 `agents` 0 内新增的请求和事件；
 > 清单的 `toolDefinitions` 1（`npm` 归到“包管理器”一组）需要 0.8.22。
 > 0.0.3 在 Lithe 桌面端 0.8.24 或更新版本上把命令类工具调用的命令行单独发给 Lithe（`agents` 0 内的 `toolCommands`）；更早的桌面端不声明它，工具调用照旧只有标题。
-> 0.0.4 需要 Lithe 桌面端 `desktop-v0.8.27` 或更新版本（后端固定 Core `dc7a10efcafeed335896ca6b760326fbfca6bf6a`，`0.8.27` 固定的 Core `ea8bf0d7` 已包含以下既有 `agents` 0 内的补充）：
+> 0.0.4 需要 Lithe 桌面端 `desktop-v0.8.27` 或更新版本（`0.8.27` 固定的 Core `ea8bf0d7` 已包含以下既有 `agents` 0 内的补充）：
 > [Lithe-core-rust#248](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/248) 和 [#249](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/249)
 > （给 AI 管理窗口回答模型与供应商，`configuration.providers`，清单声明 `listKeptBy: "lithe"`，并新增 `credentials.store` 权限存供应商密钥；
 > Lithe 桌面端 0.8.25 起包含）、
@@ -44,8 +44,11 @@
 > 按 Claude Code 2.1.332 的真实输出核对过，模型与供应商按 2.1.333 核对；子代理线程、继续会话的参数、模型清单、订阅的额外模型、推理强度、速度和 `/model` 菜单
 > 按本机 Claude Code 2.1.335 的会话文件、`claude --help` 和程序里的设置说明核对。
 
+0.1.0 后端固定 Core `main` 提交 `c44c97671d414f34de684e40deca46acfac60586`。清单在 `sessionSources` 中新增
+`parserVersion: 1`（[Lithe-core-rust#291](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/291)），需要 Lithe 桌面端
+`desktop-v0.8.29` 或更新版本（较早的桌面端会拒绝 0.1.0 的清单）。
 输入框候选和引用使用 [Lithe-IDEA/Lithe-core-rust#300](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/300)
-的 API-45 扩展，清单版本和发布版本不变。只有 `didStart.composerItems: true` 时才报告候选：
+的 API-45 扩展（`pluginAPIVersion: 0`、`schemaVersion: 0`、`requires.agents: 0` 不变），需搭配 Lithe 桌面端 `desktop-v0.8.30` 或更新版本使用。只有 `didStart.composerItems: true` 时才报告候选：
 来源是 `initialize` 控制响应的 `commands`、每轮 `system/init` 的 `slash_commands`、`skills`、
 `mcp_servers`，以及运行中 `system/commands_changed.commands` 的完整替换列表。
 按 Claude Agent SDK 0.3.337 的 `SDKControlInitializeResponse`、`SDKSystemMessage`、
@@ -54,7 +57,7 @@
 选中的 `$<skill>` 完整 token 转为 `/<skill>`，`/command` 保持原样；MCP 引用转成
 `[MCP server: <name>]` 文本，不增加 CLI 不支持的字段。周围文字、空白、图片和文件链接保持原处理。
 stream-json 不支持 steer，仍交由 SDK 拒绝并恢复输入。
-省略/关闭宿主能力时不报告候选；首个支持 #300 的桌面版本尚未指定。
+在 `desktop-v0.8.29` 上省略宿主能力标记时不报告候选。
 
 ## 功能
 

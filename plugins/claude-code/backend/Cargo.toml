@@ -2,7 +2,7 @@
 name = "claude-code-backend"
 description = "The Claude Code plugin's backend: translates the CLI's stream-json sessions for Lithe, parses its session files, and reads and edits its configuration for Lithe's agent library."
 # Kept equal to the plugin's version; scripts/package.mjs refuses a mismatch.
-version = "0.0.4"
+version = "0.1.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.88"
@@ -17,7 +17,7 @@ path = "src/main.rs"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 # Pin the SDK and Core test dependencies together; Core #300 adds API-45
 # composer catalogs and prompt references without changing the manifest version.
-lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "dc7a10efcafeed335896ca6b760326fbfca6bf6a" }
+lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "c44c97671d414f34de684e40deca46acfac60586" }
 # The images of a prompt go to the CLI in base64, scaled down when the
 # Messages API takes them smaller.
 base64 = "0.22"
@@ -42,13 +42,13 @@ serde_yaml_ng = "0.10"
 [dev-dependencies]
 # Core's own check of the manifest, the one every host runs before installing
 # the plugin; a test passes plugin.json through it. Same commit as the SDK.
-lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "dc7a10efcafeed335896ca6b760326fbfca6bf6a" }
+lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "c44c97671d414f34de684e40deca46acfac60586" }
 # Core's session cache, which checks and stores what the scan function
 # answers; a test reads session files through it the way Lithe does.
-lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "dc7a10efcafeed335896ca6b760326fbfca6bf6a" }
+lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "c44c97671d414f34de684e40deca46acfac60586" }
 # Core's rule for a page URL, which releaseNotesUrl and install.url follow.
-lithe-plugin-agents = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "dc7a10efcafeed335896ca6b760326fbfca6bf6a" }
-lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "dc7a10efcafeed335896ca6b760326fbfca6bf6a" }
+lithe-plugin-agents = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "c44c97671d414f34de684e40deca46acfac60586" }
+lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "c44c97671d414f34de684e40deca46acfac60586" }
 
 [profile.release]
 strip = true
