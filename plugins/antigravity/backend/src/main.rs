@@ -56,16 +56,16 @@ fn backend() -> Result<Backend, SdkError> {
         })?
         .function(providers::READ, |params, context| {
             let creds = context.credentials();
-            providers::read(&params, Some(&creds))
+            providers::read(&params, Some(&creds as &dyn providers::KeyStore))
         })?
         .function(providers::EDIT, |params, context| {
             let creds = context.credentials();
-            providers::edit(&params, Some(&creds))
+            providers::edit(&params, Some(&creds as &dyn providers::KeyStore))
         })?
         .function(probe::FUNCTION, |params, context| {
             context.check_cancelled()?;
             let creds = context.credentials();
-            probe::probe(&params, Some(&creds))
+            probe::probe(&params, Some(&creds as &dyn providers::KeyStore))
         })?
         .on_agent_sessions(move |start, handle| {
             AntigravitySession::start(start, handle, diagnostics.clone())
