@@ -169,12 +169,6 @@
           ]
         },
         {
-          "path": "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
-          "platforms": [
-            "windows"
-          ]
-        },
-        {
           "path": "pi.cmd",
           "platforms": [
             "windows"
@@ -194,6 +188,18 @@
         },
         {
           "path": "bin/pi.exe",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "pi",
           "platforms": [
             "windows"
           ]

@@ -17,6 +17,19 @@ test("pi declares Windows layouts, its tool and a shared npm installer", () => {
   assert.ok(tool.executableLayouts.some((l) => l.path.includes("@earendil-works/pi-coding-agent") && l.platforms?.includes("macos")));
   assert.deepEqual(tool.commands, ["pi"]);
 
+  // Windows tries layouts in order and runs the first that exists. pi.cmd and pi.exe
+  // run; the JavaScript entry point cannot start without an interpreter. The bare "pi"
+  // layout is the shell shim npm and pi's own installer put on PATH, which maps back
+  // to the home that holds the runnable shims.
+  const windowsLayouts = tool.executableLayouts
+    .filter((l) => l.platforms?.includes("windows"))
+    .map((l) => l.path);
+  assert.ok(windowsLayouts.includes("pi"));
+  assert.ok(
+    windowsLayouts.indexOf("pi.cmd") <
+      windowsLayouts.indexOf("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"),
+  );
+
   const npm = manifest.toolDefinitions.find((t) => t.id === "npm");
   assert.ok(npm, "the shared npm tool");
   assert.ok(npm.executableLayouts.some((l) => l.path === "npm.cmd" && l.platforms?.includes("windows")));
