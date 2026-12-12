@@ -84,6 +84,7 @@ impl AntigravitySession {
     fn apply(&mut self, effects: Effects) -> Result<(), FunctionError> {
         self.write(&effects.writes)?;
         let mut cancellations = Vec::new();
+        let mut notices = Vec::new();
         for batch in effects.events.chunks(BATCH) {
             let Err(error) = self.handle.report(batch) else {
                 continue;
@@ -94,9 +95,15 @@ impl AntigravitySession {
             self.note("session.eventRefused");
             for event in batch {
                 if self.handle.report(std::slice::from_ref(event)).is_err() {
-                    cancellations.extend(self.translator.refused(event).writes);
+                    let refused = self.translator.refused(event);
+                    cancellations.extend(refused.writes);
+                    notices.extend(refused.events);
                 }
             }
+        }
+        if !notices.is_empty() {
+            // The notice only explains the cancellation; it must not stop it.
+            let _ = self.handle.report(&notices);
         }
         self.write(&cancellations)
     }

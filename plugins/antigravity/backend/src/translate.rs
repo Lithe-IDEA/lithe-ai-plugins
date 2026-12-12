@@ -31,6 +31,7 @@ const MAX_TITLE: usize = 1000;
 const MAX_OUTPUT: usize = 64 * 1024;
 const MAX_LOCATIONS: usize = 64;
 const MAX_PENDING: usize = 16;
+const MAX_PERMISSION_OPTIONS: usize = 8;
 const MAX_COMMAND: usize = 1024 * 1024;
 const MAX_PLAN_ENTRIES: usize = 256;
 
@@ -236,17 +237,24 @@ impl Translator {
         effects
     }
 
-    /// If Core refused a `permissionRequested` event, cancel it so `agy acp` never hangs.
+    /// If Core refused a `permissionRequested` event, cancel it so `agy acp`
+    /// never hangs, and tell the user: the CLI reads the cancellation as a
+    /// denial, so without the notice the turn would stop with no reason shown.
     pub fn refused(&mut self, event: &Value) -> Effects {
         let mut effects = Effects::default();
         if event["kind"] == "permissionRequested" {
             if let Some(permission) = event["permission"].as_str() {
                 if let Some(pending) = self.pending_permissions.remove(permission) {
-                    effects.write(json!({
-                        "jsonrpc": "2.0",
-                        "id": pending.rpc_id,
-                        "result": { "outcome": { "outcome": "cancelled" } }
-                    }));
+                    effects.write(cancel_permission(pending.rpc_id));
+                    let title = event["title"].as_str().unwrap_or("Permission requested");
+                    self.notice(
+                        &mut effects,
+                        "warning",
+                        &format!(
+                            "Lithe could not show Antigravity's permission request \"{title}\", so it was declined."
+                        ),
+                        "antigravity.permissionRefused",
+                    );
                 }
             }
         }
@@ -299,7 +307,7 @@ impl Translator {
         let reason = if self.turn_cancelled {
             "cancelled"
         } else {
-            "error"
+            "failed"
         };
         let msg = if self.turn_cancelled {
             None
@@ -388,13 +396,13 @@ impl Translator {
                         err_msg.clone()
                     };
                     self.notice(effects, "error", &notice_text, "antigravity.sessionFailed");
-                    self.end_turn(effects, "error", Some(notice_text));
+                    self.end_turn(effects, "failed", Some(notice_text));
                 }
                 RequestKind::Prompt(turn) if self.turn == Some(turn) => {
                     let reason = if self.turn_cancelled {
                         "cancelled"
                     } else {
-                        "error"
+                        "failed"
                     };
                     self.end_turn(effects, reason, Some(err_msg));
                 }
@@ -477,12 +485,10 @@ impl Translator {
                     }
                 }
                 let stop_reason = result["stopReason"].as_str().unwrap_or("end_turn");
-                let reason = if self.turn_cancelled || stop_reason == "cancelled" {
+                let reason = if self.turn_cancelled {
                     "cancelled"
-                } else if stop_reason == "max_tokens" || stop_reason == "max_turn_requests" {
-                    "maxTokens"
                 } else {
-                    "completed"
+                    map_stop_reason(stop_reason)
                 };
                 self.end_turn(effects, reason, None);
             }
@@ -618,24 +624,47 @@ impl Translator {
             .as_str()
             .and_then(|t| label(t, MAX_TITLE))
             .unwrap_or_else(|| "Permission requested".to_string());
-        let permission_id = format!("perm-{}", rpc_id);
+        let request_key = rpc_id
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| rpc_id.to_string());
+        let permission_id = format!("perm-{}", head(&request_key, MAX_LABEL - 5));
+        if self.pending_permissions.contains_key(&permission_id) {
+            effects.write(cancel_permission(rpc_id));
+            return;
+        }
 
+        // Core takes 1 to 8 options with unique IDs of 1 to 1024 bytes and
+        // refuses the whole event otherwise. IDs go back to the CLI as they
+        // came, so an ID that does not fit is dropped, never shortened.
         let mut options_json = Vec::new();
         let mut valid_option_ids = HashSet::new();
         if let Some(opts) = params["options"].as_array() {
             for opt in opts {
-                let Some(option_id) = opt["optionId"].as_str().filter(|s| !s.is_empty()) else {
+                if options_json.len() == MAX_PERMISSION_OPTIONS {
+                    break;
+                }
+                let Some(option_id) = opt["optionId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= MAX_LABEL)
+                else {
                     continue;
                 };
-                let name = opt["name"]
+                if valid_option_ids.contains(option_id) {
+                    continue;
+                }
+                let Some(name) = opt["name"]
                     .as_str()
                     .and_then(|n| label(n, MAX_LABEL))
-                    .unwrap_or_else(|| option_id.to_string());
+                    .or_else(|| label(option_id, MAX_LABEL))
+                else {
+                    continue;
+                };
                 let kind = map_permission_option_kind(opt["kind"].as_str().unwrap_or_default());
                 valid_option_ids.insert(option_id.to_string());
                 options_json.push(json!({
-                    "optionID": option_id,
-                    "name": name,
+                    "id": option_id,
+                    "label": name,
                     "optionKind": kind,
                 }));
             }
@@ -985,6 +1014,17 @@ fn map_tool_status(status: &str) -> &'static str {
     }
 }
 
+/// An ACP v1 `stopReason` as a Lithe `turnEnded` reason.
+fn map_stop_reason(reason: &str) -> &'static str {
+    match reason {
+        "cancelled" => "cancelled",
+        "max_tokens" => "maxTokens",
+        "max_turn_requests" => "maxTurns",
+        "refusal" => "refused",
+        _ => "completed",
+    }
+}
+
 fn map_permission_option_kind(kind: &str) -> &'static str {
     match kind {
         "allow_once" | "allowOnce" => "allowOnce",
@@ -1309,5 +1349,215 @@ mod tests {
         let req: Value = serde_json::from_str(&eff.writes[0]).expect("load req");
         assert_eq!(req["method"], "session/load");
         assert_eq!(req["params"]["sessionId"], "prev-id");
+    }
+
+    /// A translator with session `s1` open and `turn` running; the prompt is RPC 3.
+    fn running(turn: u64) -> Translator {
+        let mut t = Translator::new("/w", None);
+        t.initialize();
+        t.output(&[line(json!({ "id": 1, "result": { "protocolVersion": 1 } }))]);
+        t.output(&[line(json!({ "id": 2, "result": { "sessionId": "s1" } }))]);
+        t.prompt(turn, "hi", Vec::new());
+        t
+    }
+
+    fn permission_request(id: Value, options: Value) -> String {
+        line(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "toolCall": { "toolCallId": "tc-1", "title": "git status" },
+                "options": options,
+            }
+        }))
+    }
+
+    fn ended(effects: &Effects) -> &Value {
+        effects
+            .events
+            .iter()
+            .find(|event| event["kind"] == "turnEnded")
+            .expect("turnEnded")
+    }
+
+    fn written(effects: &Effects) -> Vec<Value> {
+        effects
+            .writes
+            .iter()
+            .map(|w| serde_json::from_str(w).expect("json line"))
+            .collect()
+    }
+
+    #[test]
+    fn permission_request_reports_contract_options_and_waits_for_the_user() {
+        let mut t = running(1);
+        let eff = t.output(&[permission_request(
+            json!(7),
+            json!([
+                { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "allow_always", "name": "Always allow", "kind": "allow_always" },
+                { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+            ]),
+        )]);
+        assert!(eff.writes.is_empty(), "the CLI waits for the user's answer");
+        assert_eq!(
+            eff.events,
+            vec![json!({
+                "kind": "permissionRequested",
+                "turn": 1,
+                "permission": "perm-7",
+                "title": "git status",
+                "toolCallID": "tc-1",
+                "options": [
+                    { "id": "allow_once", "label": "Allow once", "optionKind": "allowOnce" },
+                    { "id": "allow_always", "label": "Always allow", "optionKind": "allowAlways" },
+                    { "id": "reject_once", "label": "Reject", "optionKind": "rejectOnce" }
+                ]
+            })]
+        );
+        assert_eq!(
+            written(&t.decide("perm-7", "allow_always")),
+            vec![json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "result": { "outcome": { "outcome": "selected", "optionId": "allow_always" } }
+            })]
+        );
+    }
+
+    /// The request `agy` 1.5.29 sent before running a shell command, as
+    /// captured from `agy acp`: a string RPC ID and the CLI's own option IDs.
+    #[test]
+    fn captured_agy_permission_request_round_trips() {
+        let mut t = running(1);
+        let captured = r#"{"jsonrpc":"2.0","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"sessionUpdate":"tool_call","toolCallId":"call_2840721634119117717","name":"run_command","args":{"CommandLine":"echo lithe-probe","WaitMsBeforeAsync":5000,"toolSummary":"Run echo probe command"},"status":"pending","kind":"execute","title":"echo lithe-probe","rawInput":{"CommandLine":"echo lithe-probe","WaitMsBeforeAsync":5000,"toolSummary":"Run echo probe command"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]},"id":"1"}"#;
+        let eff = t.output(&[captured.to_string()]);
+        assert!(eff.writes.is_empty());
+        assert_eq!(
+            eff.events,
+            vec![json!({
+                "kind": "permissionRequested",
+                "turn": 1,
+                "permission": "perm-1",
+                "title": "echo lithe-probe",
+                "toolCallID": "call_2840721634119117717",
+                "options": [
+                    { "id": "allow", "label": "Allow", "optionKind": "allowOnce" },
+                    { "id": "deny", "label": "Deny", "optionKind": "rejectOnce" }
+                ]
+            })]
+        );
+        assert_eq!(
+            written(&t.decide("perm-1", "allow")),
+            vec![json!({
+                "jsonrpc": "2.0",
+                "id": "1",
+                "result": { "outcome": { "outcome": "selected", "optionId": "allow" } }
+            })]
+        );
+    }
+
+    #[test]
+    fn permission_options_stay_within_core_bounds() {
+        let mut t = running(1);
+        let mut options = vec![
+            json!({ "optionId": "", "name": "No ID", "kind": "allow_once" }),
+            json!({ "optionId": "x".repeat(MAX_LABEL + 1), "name": "Long ID" }),
+            json!({ "optionId": "a0", "name": "\n", "kind": "allow_once" }),
+            json!({ "optionId": "a0", "name": "Repeated", "kind": "reject_once" }),
+        ];
+        options
+            .extend((1..12).map(|i| json!({ "optionId": format!("a{i}"), "kind": "allow_once" })));
+        let eff = t.output(&[permission_request(json!("req-1"), json!(options))]);
+        let event = &eff.events[0];
+        assert_eq!(event["permission"], "perm-req-1");
+        let ids: Vec<&str> = event["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| {
+                assert!(!option["label"].as_str().unwrap().trim().is_empty());
+                option["id"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(ids, ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"]);
+        assert_eq!(event["options"][0]["label"], "a0");
+
+        // An option Lithe did not show cancels rather than picks.
+        assert_eq!(
+            written(&t.decide("perm-req-1", "a9")),
+            vec![json!({
+                "jsonrpc": "2.0",
+                "id": "req-1",
+                "result": { "outcome": { "outcome": "cancelled" } }
+            })]
+        );
+    }
+
+    #[test]
+    fn refused_permission_is_cancelled_and_explained() {
+        let mut t = running(1);
+        let eff = t.output(&[permission_request(
+            json!(7),
+            json!([{ "optionId": "allow", "name": "Allow", "kind": "allow_once" }]),
+        )]);
+        let refused = t.refused(&eff.events[0]);
+        assert_eq!(
+            written(&refused),
+            vec![json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "result": { "outcome": { "outcome": "cancelled" } }
+            })]
+        );
+        assert_eq!(refused.events.len(), 1);
+        assert_eq!(refused.events[0]["kind"], "notice");
+        assert_eq!(refused.events[0]["code"], "antigravity.permissionRefused");
+        assert!(t.refused(&eff.events[0]).writes.is_empty());
+    }
+
+    #[test]
+    fn turns_end_with_core_stop_reasons() {
+        for (stop, reason) in [
+            ("end_turn", "completed"),
+            ("max_tokens", "maxTokens"),
+            ("max_turn_requests", "maxTurns"),
+            ("refusal", "refused"),
+            ("cancelled", "cancelled"),
+        ] {
+            let mut t = running(1);
+            let eff = t.output(&[line(json!({ "id": 3, "result": { "stopReason": stop } }))]);
+            assert_eq!(
+                ended(&eff),
+                &json!({ "kind": "turnEnded", "turn": 1, "reason": reason }),
+                "{stop}"
+            );
+        }
+
+        let mut t = running(1);
+        let eff = t.output(&[line(json!({
+            "id": 3, "error": { "code": -32603, "message": "model overloaded" }
+        }))]);
+        assert_eq!(
+            ended(&eff),
+            &json!({ "kind": "turnEnded", "turn": 1, "reason": "failed", "message": "model overloaded" })
+        );
+
+        let mut t = running(1);
+        assert_eq!(ended(&t.exited())["reason"], "failed");
+
+        let mut t = running(1);
+        t.cancel(1);
+        assert_eq!(ended(&t.exited())["reason"], "cancelled");
+
+        let mut t = Translator::new("/w", None);
+        t.initialize();
+        t.prompt(1, "hi", Vec::new());
+        let eff = t.output(&[line(json!({
+            "id": 1, "error": { "code": -32000, "message": "Authentication required" }
+        }))]);
+        assert_eq!(ended(&eff)["reason"], "failed");
     }
 }
