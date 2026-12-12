@@ -2,7 +2,7 @@
 name = "pi-backend"
 description = "The Pi plugin's backend: translates the CLI's RPC sessions for Lithe, parses its session files, and reads and edits its MCP configuration for Lithe's agent library."
 # Kept equal to the plugin's version; scripts/package.mjs refuses a mismatch.
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 rust-version = "1.88"
