@@ -23,12 +23,22 @@ pub const SOURCES: [&str; 1] = ["sessions"];
 pub const SCAN: &str = "pi.sessions.scan";
 /// `sessionSources[].read` in plugin.json.
 pub const READ: &str = "pi.sessions.read";
-/// Longest text of one span or message (contract limit).
-const MAX_TEXT: usize = 1024 * 1024;
+/// Longest text of one span (contract limit).
+const MAX_TEXT: usize = 256 * 1024;
+/// Encoded size of all the messages of one read, fitting Core's 1 MiB RPC limit.
+const MAX_MESSAGES_BYTES: usize = 896 * 1024;
 /// Longest title the read function answers.
 const MAX_TITLE: usize = 512;
 /// Most messages one read answers.
 const MAX_MESSAGES: usize = 2048;
+/// Longest tool name Core accepts.
+const MAX_TOOL_NAME: usize = 256;
+/// Longest working directory Core accepts.
+const MAX_CWD: usize = 4096;
+
+fn valid_cwd(cwd: &str) -> bool {
+    !cwd.is_empty() && cwd.len() <= MAX_CWD && !cwd.chars().any(char::is_control)
+}
 
 fn string(value: &Value, key: &str) -> Option<String> {
     value[key].as_str().map(str::to_string)
@@ -61,8 +71,8 @@ struct State {
     started: Option<i64>,
     updated: Option<i64>,
     parent: Option<String>,
-    title: Option<Range>,
-    first_user: Option<Range>,
+    named: bool,
+    titled: bool,
     /// The user's latest prompt.
     prompt: Option<Range>,
 }
@@ -75,14 +85,25 @@ impl State {
                 end: value[end].as_u64()?,
             })
         };
+        let named =
+            value["named"].as_bool().unwrap_or(false) || range("titleStart", "titleEnd").is_some();
+        let titled = named
+            || value["titled"].as_bool().unwrap_or(false)
+            || range("firstStart", "firstEnd").is_some();
         Self {
             session: value["session"].as_str().unwrap_or_default().to_string(),
-            cwd: value["cwd"].as_str().map(str::to_string),
+            cwd: value["cwd"]
+                .as_str()
+                .filter(|cwd| valid_cwd(cwd))
+                .map(str::to_string),
             started: value["started"].as_i64(),
             updated: value["updated"].as_i64(),
-            parent: value["parent"].as_str().map(str::to_string),
-            title: range("titleStart", "titleEnd"),
-            first_user: range("firstStart", "firstEnd"),
+            parent: value["parent"]
+                .as_str()
+                .filter(|parent| token(parent))
+                .map(str::to_string),
+            named,
+            titled,
             prompt: range("promptStart", "promptEnd").filter(|prompt| prompt.start < prompt.end),
         }
     }
@@ -91,6 +112,8 @@ impl State {
         let mut state = json!({
             "v": 1,
             "session": self.session,
+            "named": self.named,
+            "titled": self.titled,
         });
         if let Some(cwd) = &self.cwd {
             state["cwd"] = json!(cwd);
@@ -103,14 +126,6 @@ impl State {
         }
         if let Some(parent) = &self.parent {
             state["parent"] = json!(parent);
-        }
-        if let Some(title) = self.title {
-            state["titleStart"] = json!(title.start);
-            state["titleEnd"] = json!(title.end);
-        }
-        if let Some(first) = self.first_user {
-            state["firstStart"] = json!(first.start);
-            state["firstEnd"] = json!(first.end);
         }
         if let Some(prompt) = self.prompt {
             state["promptStart"] = json!(prompt.start);
@@ -126,10 +141,6 @@ impl State {
             call["promptRange"] = prompt.json();
         }
     }
-
-    fn title_range(&self) -> Option<Range> {
-        self.title.or(self.first_user)
-    }
 }
 
 /// The records of one chunk.
@@ -137,6 +148,7 @@ impl State {
 struct Chunk {
     calls: BTreeMap<String, Value>,
     spans: Vec<Value>,
+    title_range: Option<Range>,
 }
 
 fn check(params: &Value) -> Result<(), FunctionError> {
@@ -187,11 +199,11 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
         }
     }
     let mut sessions = Vec::new();
-    if !state.session.is_empty() {
+    if !state.session.is_empty() && token(&state.session) {
         let mut record = Map::new();
         record.insert("sessionID".into(), state.session.clone().into());
-        if let Some(cwd) = &state.cwd {
-            record.insert("cwd".into(), cwd.clone().into());
+        if let Some(cwd) = state.cwd.as_deref().filter(|cwd| valid_cwd(cwd)) {
+            record.insert("cwd".into(), cwd.into());
         }
         if let Some(started) = state.started {
             record.insert("startedAtMs".into(), started.into());
@@ -199,10 +211,10 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
         if let Some(updated) = state.updated {
             record.insert("updatedAtMs".into(), updated.into());
         }
-        if let Some(parent) = &state.parent {
-            record.insert("parentSessionID".into(), parent.clone().into());
+        if let Some(parent) = state.parent.as_deref().filter(|parent| token(parent)) {
+            record.insert("parentSessionID".into(), parent.into());
         }
-        if let Some(title) = state.title_range() {
+        if let Some(title) = chunk.title_range {
             record.insert("titleRange".into(), title.json());
         }
         sessions.push(Value::Object(record));
@@ -225,7 +237,7 @@ fn scan_line(state: &mut State, chunk: &mut Chunk, value: &Value, at: Option<i64
                 return;
             };
             state.session = id;
-            state.cwd = string(value, "cwd");
+            state.cwd = string(value, "cwd").filter(|cwd| valid_cwd(cwd));
             state.started = at;
             state.updated = at;
             state.parent = value["parentSession"]
@@ -237,10 +249,12 @@ fn scan_line(state: &mut State, chunk: &mut Chunk, value: &Value, at: Option<i64
                         parent_id(parent)
                     }
                 })
-                .or_else(|| value["parentSessionID"].as_str().map(str::to_string));
-            state.title = None;
-            state.first_user = None;
+                .or_else(|| value["parentSessionID"].as_str().map(str::to_string))
+                .filter(|parent| token(parent));
+            state.named = false;
+            state.titled = false;
             state.prompt = None;
+            chunk.title_range = None;
         }
         "message" => {
             let Some(message) = value.get("message").filter(|message| message.is_object()) else {
@@ -252,8 +266,9 @@ fn scan_line(state: &mut State, chunk: &mut Chunk, value: &Value, at: Option<i64
                     if text.trim().is_empty() {
                         return;
                     }
-                    if state.first_user.is_none() {
-                        state.first_user = Some(range);
+                    if !state.named && !state.titled {
+                        state.titled = true;
+                        chunk.title_range = Some(range);
                     }
                     state.prompt = Some(range);
                     span(chunk, state, range, at, &text);
@@ -324,9 +339,11 @@ fn scan_line(state: &mut State, chunk: &mut Chunk, value: &Value, at: Option<i64
                 .as_str()
                 .is_some_and(|name| !name.trim().is_empty())
             {
-                state.title = Some(range);
+                state.named = true;
+                state.titled = true;
+                chunk.title_range = Some(range);
             } else {
-                state.title = None;
+                state.named = false;
             }
         }
         _ => {}
@@ -377,36 +394,35 @@ fn call_of(
         i64::try_from(duration.unwrap_or(0))
             .map(|duration| at.saturating_sub(duration))
             .unwrap_or(at)
-    });
+    })?;
     let mut call = json!({
         "sessionID": state.session,
         "key": call_key(value, range),
+        "startedAtMs": started,
         "tokens": Value::Object(counts.tokens()),
         "compaction": compaction,
         "purpose": purpose(compaction),
         "range": range.json(),
     });
-    if let Some(model) = assistant_model(message) {
+    if let Some(model) = assistant_model(message).filter(|model| token(model)) {
         call["model"] = json!(model);
     }
-    if let Some(requested) = string(message, "model") {
+    if let Some(requested) = string(message, "model").filter(|requested| token(requested)) {
         call["requestedModel"] = json!(requested);
     }
-    if let Some(provider) = string(message, "provider") {
+    if let Some(provider) = string(message, "provider").filter(|provider| token(provider)) {
         call["provider"] = json!(provider);
     }
-    if let Some(effort) =
-        string(message, "thinkingLevel").or_else(|| string(message, "providerThinkingLevel"))
+    if let Some(effort) = string(message, "thinkingLevel")
+        .or_else(|| string(message, "providerThinkingLevel"))
+        .filter(|effort| token(effort))
     {
         call["effort"] = json!(effort);
-    }
-    if let Some(started) = started {
-        call["startedAtMs"] = json!(started);
     }
     if let Some(duration) = duration.filter(|duration| *duration > 0) {
         call["durationMs"] = json!(duration);
     }
-    if let Some(request) = string(message, "responseId") {
+    if let Some(request) = string(message, "responseId").filter(|request| token(request)) {
         call["requestID"] = json!(request);
     }
     match message["stopReason"].as_str() {
@@ -440,25 +456,24 @@ fn usage_call(
     if !counts.reported() {
         return None;
     }
+    let at = at?;
     let mut call = json!({
         "sessionID": state.session,
         "key": call_key(value, range),
+        "startedAtMs": at,
         "tokens": Value::Object(counts.tokens()),
         "compaction": compaction,
         "purpose": purpose(compaction),
         "range": range.json(),
     });
-    if let Some(model) = string(value, "model") {
+    if let Some(model) = string(value, "model").filter(|model| token(model)) {
         call["model"] = json!(model);
     }
-    if let Some(provider) = string(value, "provider") {
+    if let Some(provider) = string(value, "provider").filter(|provider| token(provider)) {
         call["provider"] = json!(provider);
     }
-    if let Some(effort) = string(value, "thinkingLevel") {
+    if let Some(effort) = string(value, "thinkingLevel").filter(|effort| token(effort)) {
         call["effort"] = json!(effort);
-    }
-    if let Some(at) = at {
-        call["startedAtMs"] = json!(at);
     }
     if !compaction {
         state.name_prompt(&mut call, range);
@@ -519,8 +534,10 @@ fn parent_id(path: &str) -> Option<String> {
 fn title(lines: &[Value]) -> Option<String> {
     let mut first = None;
     for line in lines {
-        let Ok(value) = serde_json::from_str::<Value>(line["text"].as_str().unwrap_or_default())
-        else {
+        let Some(raw) = line.as_str() else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(raw) else {
             continue;
         };
         if value["type"] == "session_info" {
@@ -544,12 +561,15 @@ fn title(lines: &[Value]) -> Option<String> {
 /// The conversation of the lines, as much of it as one read answers.
 fn messages(lines: &[Value]) -> Vec<Value> {
     let mut messages = Vec::new();
+    let mut size = 0usize;
     for line in lines {
-        if messages.len() >= MAX_MESSAGES {
+        if messages.len() >= MAX_MESSAGES || size >= MAX_MESSAGES_BYTES {
             break;
         }
-        let Ok(value) = serde_json::from_str::<Value>(line["text"].as_str().unwrap_or_default())
-        else {
+        let Some(raw) = line.as_str() else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(raw) else {
             continue;
         };
         if matches!(
@@ -561,7 +581,7 @@ fn messages(lines: &[Value]) -> Vec<Value> {
                 .filter(|summary| !summary.is_empty())
             {
                 let at = string(&value, "timestamp").and_then(|time| timestamp_ms(&time));
-                push_message(&mut messages, "assistant", None, summary, at);
+                push_message(&mut messages, &mut size, "assistant", None, summary, at);
             }
             continue;
         }
@@ -575,7 +595,7 @@ fn messages(lines: &[Value]) -> Vec<Value> {
         match message["role"].as_str().unwrap_or_default() {
             "user" => {
                 let text = content_text(message);
-                push_message(&mut messages, "user", None, &text, at);
+                push_message(&mut messages, &mut size, "user", None, &text, at);
             }
             "assistant" => {
                 for block in message["content"]
@@ -586,20 +606,27 @@ fn messages(lines: &[Value]) -> Vec<Value> {
                     match block["type"].as_str().unwrap_or_default() {
                         "text" => {
                             if let Some(text) = block["text"].as_str() {
-                                push_message(&mut messages, "assistant", None, text, at);
+                                push_message(&mut messages, &mut size, "assistant", None, text, at);
                             }
                         }
                         "thinking" => {
                             if block["redacted"] != true {
                                 if let Some(text) = block["thinking"].as_str() {
-                                    push_message(&mut messages, "thought", None, text, at);
+                                    push_message(
+                                        &mut messages,
+                                        &mut size,
+                                        "thought",
+                                        None,
+                                        text,
+                                        at,
+                                    );
                                 }
                             }
                         }
                         "toolCall" => {
                             let name = block["name"].as_str().unwrap_or("tool");
                             let text = block["arguments"].to_string();
-                            push_message(&mut messages, "tool", Some(name), &text, at);
+                            push_message(&mut messages, &mut size, "tool", Some(name), &text, at);
                         }
                         _ => {}
                     }
@@ -608,7 +635,7 @@ fn messages(lines: &[Value]) -> Vec<Value> {
             "toolResult" => {
                 let text = content_text(message);
                 let name = message["toolName"].as_str();
-                push_message(&mut messages, "tool", name, &text, at);
+                push_message(&mut messages, &mut size, "tool", name, &text, at);
             }
             "bashExecution" => {
                 let mut text = string(message, "command").unwrap_or_default();
@@ -616,7 +643,7 @@ fn messages(lines: &[Value]) -> Vec<Value> {
                     text.push('\n');
                     text.push_str(&output);
                 }
-                push_message(&mut messages, "tool", Some("bash"), &text, at);
+                push_message(&mut messages, &mut size, "tool", Some("bash"), &text, at);
             }
             _ => {}
         }
@@ -626,22 +653,28 @@ fn messages(lines: &[Value]) -> Vec<Value> {
 
 fn push_message(
     messages: &mut Vec<Value>,
+    size: &mut usize,
     role: &str,
     tool: Option<&str>,
     text: &str,
     at: Option<i64>,
 ) {
-    if text.trim().is_empty() {
+    if text.trim().is_empty() || messages.len() >= MAX_MESSAGES || *size >= MAX_MESSAGES_BYTES {
         return;
     }
     let mut message = json!({ "role": role, "text": head(text, MAX_TEXT) });
-    if let Some(tool) = tool {
-        message["toolName"] = json!(head(tool, 1024));
+    if let Some(tool) = tool.map(str::trim).filter(|name| !name.is_empty()) {
+        message["toolName"] = json!(head(tool, MAX_TOOL_NAME));
     }
     if let Some(at) = at {
         message["atMs"] = json!(at);
     }
-    messages.push(message);
+    *size += message.to_string().len() + 1;
+    if *size <= MAX_MESSAGES_BYTES {
+        messages.push(message);
+    } else {
+        *size = MAX_MESSAGES_BYTES;
+    }
 }
 
 /// Answers a read request with titles or messages.
@@ -867,20 +900,45 @@ mod tests {
 
     #[test]
     fn reads_titles_and_messages() {
-        let lines = session();
+        let lines: Vec<Value> = session()
+            .into_iter()
+            .map(|entry| entry["text"].clone())
+            .collect();
         let answer = read(
             &json!({ "agentID": "pi", "sourceID": "sessions", "mode": "titles",
-            "items": [{ "path": "/p", "lines": lines }] }),
+            "items": [{ "path": "/p", "lines": lines.clone() }] }),
         )
         .expect("titles");
         assert_eq!(answer["items"][0]["title"], "Build fixes");
         let answer = read(&json!({ "agentID": "pi", "sourceID": "sessions",
-            "mode": "messages", "items": [{ "path": "/p", "lines": session() }] }))
+            "mode": "messages", "items": [{ "path": "/p", "lines": lines }] }))
         .expect("messages");
         let messages = answer["items"][0]["messages"].as_array().expect("messages");
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1]["role"], "assistant");
         assert_eq!(messages[1]["text"], "Done.");
+
+        let long_tool = "t".repeat(400);
+        let tool_line = json!({
+            "type": "message",
+            "id": "a2",
+            "timestamp": "2026-11-28T00:00:04.000Z",
+            "message": {
+                "role": "assistant",
+                "content": [{ "type": "toolCall", "id": "tc1", "name": long_tool, "arguments": { "a": 1 } }]
+            }
+        })
+        .to_string();
+        let answer = read(&json!({
+            "agentID": "pi",
+            "sourceID": "sessions",
+            "mode": "messages",
+            "items": [{ "path": "/p", "lines": [tool_line] }]
+        }))
+        .expect("tool message");
+        let tool_msgs = answer["items"][0]["messages"].as_array().expect("messages");
+        assert_eq!(tool_msgs.len(), 1);
+        assert_eq!(tool_msgs[0]["toolName"].as_str().unwrap().len(), 256);
     }
 
     /// Pi keeps no thread other than the session's own: its subagents are

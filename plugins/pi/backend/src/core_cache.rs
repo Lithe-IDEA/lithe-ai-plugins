@@ -193,6 +193,23 @@ fn cores_cache_accepts_every_record() {
 
     // Unchanged files are not read again.
     assert_eq!(sync(&mut store, &home).files_unchanged, 1);
+
+    // Appending new lines must not fail Core's validation by re-emitting the
+    // earlier chunk's titleRange.
+    let mut existing = fs::read_to_string(&file).expect("read");
+    existing.push_str(&format!(
+        "{}\n",
+        line(
+            "2026-11-28T00:00:05.000Z",
+            json!({ "type": "message", "id": "u2",
+                "message": { "role": "user", "content": [
+                    { "type": "text", "text": "Follow up" } ] } }),
+        )
+    ));
+    fs::write(&file, existing).expect("append");
+    let second = sync(&mut store, &home);
+    assert_eq!(second.files_failed, 0, "{:?}", second.failures);
+    assert_eq!(second.files_read, 1);
 }
 
 /// Reads this computer's real Pi sessions into a scratch cache and prints
