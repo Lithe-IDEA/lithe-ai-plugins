@@ -13,13 +13,20 @@
 //!    thinking text, tool calls (with locations/diffs/output), plans, config
 //!    option updates, and usage. `session/request_permission` requests become
 //!    Lithe `permissionRequested` events and are answered with JSON-RPC results.
+//!    `elicitation/create` form requests (agy's `ask_question`) become
+//!    `questionRequested` events; see `questions.rs`.
+//! 5. Steering: a `session/prompt` sent while one is running is agy's own
+//!    way to add to the running turn. agy answers the earlier prompt at once
+//!    and carries on with both, so the turn ends only when the last prompt
+//!    it holds is answered, and the earlier answer confirms the steer.
 
 use std::collections::{HashMap, HashSet};
 
-use lithe_plugin_sdk::AgentComposerKind;
+use lithe_plugin_sdk::{AgentComposerKind, AgentQuestionAnswer};
 use serde_json::{json, Value};
 
 use crate::composer::{self, Catalog};
+use crate::questions::{Form, Unmappable};
 
 use crate::text::{head, label, one_line, tail};
 use crate::usage::Counts;
@@ -32,6 +39,8 @@ const MAX_OUTPUT: usize = 64 * 1024;
 const MAX_LOCATIONS: usize = 64;
 const MAX_PENDING: usize = 16;
 const MAX_PERMISSION_OPTIONS: usize = 8;
+/// Question batches Core keeps waiting at once.
+const MAX_PENDING_QUESTIONS: usize = 8;
 const MAX_COMMAND: usize = 1024 * 1024;
 const MAX_PLAN_ENTRIES: usize = 256;
 /// Most settings, and most values of one, Core takes in a settings report.
@@ -86,6 +95,19 @@ struct PendingPermission {
 }
 
 #[derive(Debug)]
+struct PendingQuestion {
+    rpc_id: Value,
+    form: Form,
+}
+
+/// A running-turn input sent to the CLI, waiting for it to take it.
+#[derive(Debug)]
+struct Steering {
+    input: String,
+    rpc: u64,
+}
+
+#[derive(Debug)]
 enum RequestKind {
     Initialize,
     OpenSession,
@@ -114,6 +136,9 @@ pub struct Translator {
     active_thought_id: Option<String>,
     tools: HashMap<String, ToolCall>,
     pending_permissions: HashMap<String, PendingPermission>,
+    questions: HashMap<String, PendingQuestion>,
+    question_seq: u64,
+    steering: Option<Steering>,
     usage: Counts,
     current_model: Option<String>,
     current_effort: Option<String>,
@@ -140,6 +165,9 @@ impl Translator {
             active_thought_id: None,
             tools: HashMap::new(),
             pending_permissions: HashMap::new(),
+            questions: HashMap::new(),
+            question_seq: 0,
+            steering: None,
             usage: Counts::default(),
             current_model: None,
             current_effort: None,
@@ -184,7 +212,9 @@ impl Translator {
             "method": "initialize",
             "params": {
                 "protocolVersion": 1,
-                "clientCapabilities": {},
+                // agy sends `ask_question` as a form elicitation only to a
+                // client that declares it; otherwise it falls back to text.
+                "clientCapabilities": { "elicitation": { "form": {} } },
                 "clientInfo": {
                     "name": "lithe",
                     "version": env!("CARGO_PKG_VERSION"),
@@ -242,6 +272,65 @@ impl Translator {
         effects
     }
 
+    /// Adds `text` to the running `turn` with another `session/prompt`, which
+    /// agy takes into the turn it is running. `Err` when no turn of that
+    /// number can take it; nothing was written then.
+    pub fn steer(
+        &mut self,
+        turn: u64,
+        input: &str,
+        text: &str,
+        images: Vec<ImageBlock>,
+    ) -> Result<Effects, &'static str> {
+        let mut effects = Effects::default();
+        if self.turn != Some(turn) || self.turn_cancelled || self.steering.is_some() {
+            return Err("antigravity.steer.noTurn");
+        }
+        let Some(session_id) = self.session_id.clone() else {
+            return Err("antigravity.steer.noTurn");
+        };
+        if !self.prompt_running(turn) {
+            return Err("antigravity.steer.noTurn");
+        }
+        let rpc = self.write_prompt(&session_id, turn, text, &images, &mut effects);
+        self.steering = Some(Steering {
+            input: input.to_string(),
+            rpc,
+        });
+        Ok(effects)
+    }
+
+    /// Forgets a steer whose prompt could not be written to the CLI.
+    pub fn abandon_steer(&mut self) {
+        if let Some(steering) = self.steering.take() {
+            self.in_flight.remove(&steering.rpc);
+        }
+    }
+
+    /// Answers a pending `elicitation/create` request: `accept` with the
+    /// user's answers, or `cancel`. `Err` when the answers do not fit the
+    /// form; the request stays pending so the user can answer again.
+    pub fn answer_question(
+        &mut self,
+        request: &str,
+        answers: &[AgentQuestionAnswer],
+        cancelled: bool,
+    ) -> Result<Effects, String> {
+        let mut effects = Effects::default();
+        let Some(pending) = self.questions.get(request) else {
+            // Withdrawn with its turn; the CLI no longer waits for it.
+            return Ok(effects);
+        };
+        let result = if cancelled {
+            json!({ "action": "cancel" })
+        } else {
+            json!({ "action": "accept", "content": pending.form.content(answers)? })
+        };
+        let pending = self.questions.remove(request).expect("pending question");
+        effects.write(json!({ "jsonrpc": "2.0", "id": pending.rpc_id, "result": result }));
+        Ok(effects)
+    }
+
     /// Answers a pending `session/request_permission` request from `agy acp`.
     pub fn decide(&mut self, permission: &str, option: &str) -> Effects {
         let mut effects = Effects::default();
@@ -266,6 +355,20 @@ impl Translator {
     /// denial, so without the notice the turn would stop with no reason shown.
     pub fn refused(&mut self, event: &Value) -> Effects {
         let mut effects = Effects::default();
+        if event["kind"] == "questionRequested" {
+            if let Some(pending) = event["request"]
+                .as_str()
+                .and_then(|request| self.questions.remove(request))
+            {
+                effects.write(decline_elicitation(pending.rpc_id));
+                self.notice(
+                    &mut effects,
+                    "warning",
+                    "Lithe could not show Antigravity's question, so it was declined.",
+                    "antigravity.questionRefused",
+                );
+            }
+        }
         if event["kind"] == "permissionRequested" {
             if let Some(permission) = event["permission"].as_str() {
                 if let Some(pending) = self.pending_permissions.remove(permission) {
@@ -356,7 +459,7 @@ impl Translator {
         text: &str,
         images: &[ImageBlock],
         effects: &mut Effects,
-    ) {
+    ) -> u64 {
         let mut blocks = Vec::with_capacity(images.len() + 1);
         for img in images {
             blocks.push(json!({
@@ -379,6 +482,48 @@ impl Translator {
                 "prompt": blocks,
             }
         }));
+        id
+    }
+
+    /// A `session/prompt` of `turn` still waits for the CLI's answer.
+    fn prompt_running(&self, turn: u64) -> bool {
+        self.in_flight
+            .values()
+            .any(|kind| matches!(kind, RequestKind::Prompt(t) if *t == turn))
+    }
+
+    /// Reports the steer as taken once the CLI answers a prompt of its turn
+    /// while another is still running: agy closes the earlier prompt the
+    /// moment it takes the new one. Text after it starts a new message.
+    fn steer_taken(&mut self, turn: u64, effects: &mut Effects) {
+        if let Some(steering) = self.steering.take() {
+            effects.event(json!({
+                "kind": "inputResolved",
+                "turn": turn,
+                "input": steering.input,
+                "accepted": true,
+            }));
+            self.active_text_id = None;
+            self.active_thought_id = None;
+        }
+    }
+
+    /// The CLI refused the steer's prompt, or the turn ended before it took it.
+    fn steer_refused(&mut self, turn: u64, message: Option<&str>, effects: &mut Effects) {
+        if let Some(steering) = self.steering.take() {
+            let mut event = json!({
+                "kind": "inputResolved",
+                "turn": turn,
+                "input": steering.input,
+                "accepted": false,
+            });
+            match message {
+                Some(message) => event["message"] = json!(head(message, MAX_TEXT)),
+                // Restores the input to the draft without an error.
+                None => event["code"] = json!("cancelled"),
+            }
+            effects.event(event);
+        }
     }
 
     fn handle_message(&mut self, message: &Value, effects: &mut Effects) {
@@ -423,6 +568,17 @@ impl Translator {
                     self.end_turn(effects, "failed", Some(notice_text));
                 }
                 RequestKind::Prompt(turn) if self.turn == Some(turn) => {
+                    if self.steering.as_ref().is_some_and(|s| s.rpc == id) {
+                        if self.turn_cancelled {
+                            self.steer_refused(turn, None, effects);
+                        } else {
+                            self.steer_refused(turn, Some(&err_msg), effects);
+                        }
+                    }
+                    if self.prompt_running(turn) {
+                        // Another prompt of the turn still runs it.
+                        return;
+                    }
                     let reason = if self.turn_cancelled {
                         "cancelled"
                     } else {
@@ -492,6 +648,11 @@ impl Translator {
                         session_event["effort"] = json!(effort);
                     }
                     effects.event(session_event);
+                    effects.event(json!({
+                        "kind": "interactionCapabilities",
+                        "steering": true,
+                        "questions": true,
+                    }));
                     self.emit_config_options(effects);
 
                     if let Some(queued) = self.queued_prompt.take() {
@@ -508,6 +669,21 @@ impl Translator {
                     if !counts.is_empty() {
                         self.usage.add(&counts);
                     }
+                }
+                if self.prompt_running(turn) {
+                    // agy answered one prompt while holding another: it took
+                    // the steer into the turn, which goes on. After a cancel
+                    // there is no telling, so the input goes back to the draft.
+                    if self.turn_cancelled {
+                        self.steer_refused(turn, None, effects);
+                    } else {
+                        self.steer_taken(turn, effects);
+                    }
+                    return;
+                }
+                if !self.turn_cancelled && self.steering.as_ref().is_some_and(|s| s.rpc == id) {
+                    // The steer's own prompt finished the turn.
+                    self.steer_taken(turn, effects);
                 }
                 let stop_reason = result["stopReason"].as_str().unwrap_or("end_turn");
                 let reason = if self.turn_cancelled {
@@ -646,6 +822,10 @@ impl Translator {
     fn handle_request(&mut self, message: &Value, effects: &mut Effects) {
         let method = message["method"].as_str().unwrap_or_default();
         let rpc_id = message["id"].clone();
+        if method == "elicitation/create" {
+            self.elicit(rpc_id, &message["params"], effects);
+            return;
+        }
         if method != "session/request_permission" {
             effects.write(json!({
                 "jsonrpc": "2.0",
@@ -742,6 +922,56 @@ impl Translator {
             event["toolCallID"] = json!(head(tc_id, MAX_LABEL));
         }
         effects.event(event);
+    }
+
+    /// Shows a form elicitation as a question batch, or declines it when no
+    /// turn can show it or the form cannot be asked as Lithe questions.
+    fn elicit(&mut self, rpc_id: Value, params: &Value, effects: &mut Effects) {
+        let Some(turn) = self.turn else {
+            effects.write(decline_elicitation(rpc_id));
+            return;
+        };
+        if params["mode"].as_str().is_some_and(|mode| mode != "form")
+            || params["sessionId"].as_str() != self.session_id.as_deref()
+        {
+            effects.write(decline_elicitation(rpc_id));
+            return;
+        }
+        if self.questions.len() >= MAX_PENDING_QUESTIONS {
+            effects.write(decline_elicitation(rpc_id));
+            self.once(
+                effects,
+                "antigravity.tooManyQuestions",
+                "Antigravity asked too many questions at once; Lithe declined one.",
+            );
+            return;
+        }
+        let (form, questions) = match Form::map(&params["requestedSchema"]) {
+            Ok(mapped) => mapped,
+            Err(why) => {
+                effects.write(decline_elicitation(rpc_id));
+                let text = match why {
+                    Unmappable::Secret => {
+                        "Antigravity asked for a secret; Lithe questions never collect secrets, so it was declined."
+                    }
+                    Unmappable::Shape => {
+                        "Antigravity asked a question Lithe cannot show, so it was declined."
+                    }
+                };
+                self.notice(effects, "warning", text, "antigravity.questionDeclined");
+                return;
+            }
+        };
+        self.question_seq = self.question_seq.saturating_add(1);
+        let request = format!("q{}", self.question_seq);
+        self.questions
+            .insert(request.clone(), PendingQuestion { rpc_id, form });
+        effects.event(json!({
+            "kind": "questionRequested",
+            "turn": turn,
+            "request": request,
+            "questions": questions,
+        }));
     }
 
     fn emit_stream_delta(&mut self, effects: &mut Effects, thinking: bool, text: &str) {
@@ -991,6 +1221,15 @@ impl Translator {
         for (_, pending) in self.pending_permissions.drain() {
             effects.write(cancel_permission(pending.rpc_id));
         }
+        // Core withdraws the turn's questions itself when it ends.
+        for (_, pending) in self.questions.drain() {
+            effects.write(json!({
+                "jsonrpc": "2.0",
+                "id": pending.rpc_id,
+                "result": { "action": "cancel" }
+            }));
+        }
+        self.steer_refused(turn, None, effects);
         if !self.usage.is_empty() {
             let mut usage = json!({
                 "kind": "usage",
@@ -1036,6 +1275,14 @@ impl Translator {
             }));
         }
     }
+}
+
+fn decline_elicitation(rpc_id: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "result": { "action": "decline" }
+    })
 }
 
 fn cancel_permission(rpc_id: Value) -> Value {
@@ -1346,9 +1593,13 @@ mod tests {
         }))]);
         assert_eq!(eff.events[0]["kind"], "session");
         assert_eq!(eff.events[0]["agentSessionID"], "sess-1");
-        assert_eq!(eff.events[1]["kind"], "configOptions");
         assert_eq!(
-            eff.events[1]["configOptions"][1]["category"],
+            eff.events[1],
+            json!({ "kind": "interactionCapabilities", "steering": true, "questions": true })
+        );
+        assert_eq!(eff.events[2]["kind"], "configOptions");
+        assert_eq!(
+            eff.events[2]["configOptions"][1]["category"],
             "thoughtLevel"
         );
 
@@ -1727,5 +1978,402 @@ mod tests {
             "id": 1, "error": { "code": -32000, "message": "Authentication required" }
         }))]);
         assert_eq!(ended(&eff)["reason"], "failed");
+    }
+
+    #[test]
+    fn initialize_declares_form_elicitation() {
+        let init: Value = serde_json::from_str(&Translator::new("/w", None).initialize()).unwrap();
+        assert_eq!(
+            init["params"]["clientCapabilities"],
+            json!({ "elicitation": { "form": {} } })
+        );
+    }
+
+    /// The `ask_question` request `agy` 1.5.30 sent once the client
+    /// declared form elicitation, as captured from `agy acp`.
+    fn captured_elicitation(id: u64) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"elicitation/create","params":{{"sessionId":"s1","toolCallId":"call_1","mode":"form","message":"The agent has 1 question.","requestedSchema":{{"type":"object","properties":{{"q1":{{"type":"string","title":"What is your favourite colour?","oneOf":[{{"const":"1","title":"red"}},{{"const":"2","title":"blue"}}]}},"q1_other":{{"type":"string","title":"Other","description":"Optional free-form answer to: What is your favourite colour?"}}}}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn ask_question_round_trips_as_a_question_batch() {
+        let mut t = running(1);
+        let eff = t.output(&[captured_elicitation(40)]);
+        assert!(eff.writes.is_empty(), "the CLI waits for the answer");
+        assert_eq!(
+            eff.events,
+            vec![json!({
+                "kind": "questionRequested", "turn": 1, "request": "q1",
+                "questions": [{ "id": "question-0", "title": "What is your favourite colour?",
+                    "text": "", "options": [{ "id": "option-0", "label": "red" },
+                                            { "id": "option-1", "label": "blue" }],
+                    "multiple": false, "allowText": true }]
+            })]
+        );
+        let answer = |options: &[&str], text: &str| {
+            vec![AgentQuestionAnswer {
+                question: "question-0".into(),
+                options: options.iter().map(|o| o.to_string()).collect(),
+                text: text.into(),
+            }]
+        };
+        assert!(
+            t.answer_question("q1", &answer(&["option-7"], ""), false)
+                .is_err(),
+            "an option Lithe never showed fails and stays pending"
+        );
+        assert_eq!(
+            written(
+                &t.answer_question("q1", &answer(&["option-1"], "teal"), false)
+                    .unwrap()
+            ),
+            vec![json!({ "jsonrpc": "2.0", "id": 40, "result": {
+                "action": "accept", "content": { "q1": "2", "q1_other": "teal" } } })]
+        );
+        assert!(t
+            .answer_question("q1", &answer(&[], ""), true)
+            .unwrap()
+            .writes
+            .is_empty());
+
+        t.output(&[captured_elicitation(41)]);
+        assert_eq!(
+            written(&t.answer_question("q2", &[], true).unwrap()),
+            vec![json!({ "jsonrpc": "2.0", "id": 41, "result": { "action": "cancel" } })]
+        );
+    }
+
+    #[test]
+    fn questions_are_declined_outside_a_turn_refused_or_ended() {
+        let mut t = Translator::new("/w", None);
+        t.session_id = Some("s1".into());
+        assert_eq!(
+            written(&t.output(&[captured_elicitation(5)])),
+            vec![json!({ "jsonrpc": "2.0", "id": 5, "result": { "action": "decline" } })]
+        );
+
+        let mut t = running(1);
+        let eff = t.output(&[captured_elicitation(6)]);
+        let refused = t.refused(&eff.events[0]);
+        assert_eq!(
+            written(&refused),
+            vec![json!({ "jsonrpc": "2.0", "id": 6, "result": { "action": "decline" } })]
+        );
+        assert_eq!(refused.events[0]["code"], "antigravity.questionRefused");
+
+        let secret = line(
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "elicitation/create",
+            "params": { "sessionId": "s1", "mode": "form", "message": "Sign in",
+                "requestedSchema": { "properties": { "pw": { "type": "string", "title": "Password" } } } } }),
+        );
+        let eff = t.output(&[secret]);
+        assert_eq!(written(&eff)[0]["result"]["action"], "decline");
+        assert_eq!(eff.events[0]["code"], "antigravity.questionDeclined");
+
+        let url = line(
+            json!({ "jsonrpc": "2.0", "id": 8, "method": "elicitation/create",
+            "params": { "sessionId": "s1", "mode": "url", "message": "Open", "url": "https://x" } }),
+        );
+        assert_eq!(written(&t.output(&[url]))[0]["result"]["action"], "decline");
+
+        t.output(&[captured_elicitation(9)]);
+        let eff = t.output(&[line(
+            json!({ "id": 3, "result": { "stopReason": "end_turn" } }),
+        )]);
+        assert_eq!(
+            written(&eff),
+            vec![json!({ "jsonrpc": "2.0", "id": 9, "result": { "action": "cancel" } })]
+        );
+        assert_eq!(ended(&eff)["reason"], "completed");
+    }
+
+    #[test]
+    fn steering_sends_another_prompt_and_keeps_the_turn() {
+        let mut t = running(1);
+        let eff = t.steer(1, "in-1", "use blue instead", Vec::new()).unwrap();
+        assert_eq!(
+            written(&eff),
+            vec![
+                json!({ "jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": {
+                "sessionId": "s1", "prompt": [{ "type": "text", "text": "use blue instead" }] } })
+            ]
+        );
+        assert!(
+            eff.events.is_empty(),
+            "nothing is confirmed before the CLI answers"
+        );
+        assert_eq!(
+            t.steer(1, "in-2", "again", Vec::new()),
+            Err("antigravity.steer.noTurn"),
+            "one steer at a time"
+        );
+
+        // As captured: agy answers the running prompt the moment it takes
+        // the new one, then finishes the work under the new prompt.
+        let eff = t.output(&[line(
+            json!({ "jsonrpc": "2.0", "id": 3, "result": { "stopReason": "end_turn" } }),
+        )]);
+        assert_eq!(
+            eff.events,
+            vec![json!({ "kind": "inputResolved", "turn": 1, "input": "in-1", "accepted": true })]
+        );
+        let eff = t.output(&[line(json!({ "method": "session/update", "params": {
+            "sessionId": "s1", "update": { "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Got it" } } } }))]);
+        assert_eq!(eff.events[0]["turn"], 1);
+        let eff = t.output(&[line(
+            json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": "end_turn" } }),
+        )]);
+        assert_eq!(
+            eff.events,
+            vec![json!({ "kind": "turnEnded", "turn": 1, "reason": "completed" })]
+        );
+        assert_eq!(
+            t.steer(1, "in-3", "late", Vec::new()),
+            Err("antigravity.steer.noTurn")
+        );
+    }
+
+    #[test]
+    fn steering_refused_or_cancelled_goes_back_to_the_draft() {
+        // The CLI refuses the steer's prompt; the running prompt carries on.
+        let mut t = running(1);
+        t.steer(1, "in-1", "more", Vec::new()).unwrap();
+        let eff = t.output(&[line(
+            json!({ "id": 4, "error": { "code": -32603, "message": "busy" } }),
+        )]);
+        assert_eq!(
+            eff.events,
+            vec![json!({ "kind": "inputResolved", "turn": 1, "input": "in-1",
+                         "accepted": false, "message": "busy" })]
+        );
+        let eff = t.output(&[line(
+            json!({ "id": 3, "result": { "stopReason": "end_turn" } }),
+        )]);
+        assert_eq!(ended(&eff)["reason"], "completed");
+
+        // A cancel before the CLI answers restores the input.
+        let mut t = running(1);
+        t.steer(1, "in-1", "more", Vec::new()).unwrap();
+        t.cancel(1);
+        assert!(t.steer(1, "in-2", "x", Vec::new()).is_err());
+        let eff = t.output(&[line(
+            json!({ "id": 3, "result": { "stopReason": "cancelled" } }),
+        )]);
+        assert_eq!(
+            eff.events,
+            vec![json!({ "kind": "inputResolved", "turn": 1, "input": "in-1",
+                         "accepted": false, "code": "cancelled" })]
+        );
+        let eff = t.output(&[line(
+            json!({ "id": 4, "result": { "stopReason": "cancelled" } }),
+        )]);
+        assert_eq!(ended(&eff)["reason"], "cancelled");
+
+        // The CLI exiting first restores it too, before the turn ends.
+        let mut t = running(1);
+        t.steer(1, "in-1", "more", Vec::new()).unwrap();
+        let eff = t.exited();
+        assert_eq!(eff.events[0]["kind"], "inputResolved");
+        assert_eq!(eff.events[0]["accepted"], false);
+        assert_eq!(eff.events[1]["kind"], "turnEnded");
+
+        // A write that failed leaves no steer behind.
+        let mut t = running(1);
+        t.steer(1, "in-1", "more", Vec::new()).unwrap();
+        t.abandon_steer();
+        let eff = t.output(&[line(
+            json!({ "id": 3, "result": { "stopReason": "end_turn" } }),
+        )]);
+        assert_eq!(
+            eff.events,
+            vec![json!({ "kind": "turnEnded", "turn": 1, "reason": "completed" })]
+        );
+    }
+
+    /// Drives the `agy` CLI of this computer through the translator, as
+    /// `session.rs` does, answering what it asks the way a user would.
+    #[test]
+    #[ignore = "runs the agy CLI of this computer and its model"]
+    fn live_agy_asks_questions_and_takes_steering() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct Agy(Child);
+        impl Drop for Agy {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let cwd = std::env::temp_dir().join(format!("lithe-agy-live-{}", std::process::id()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut agy = Agy(Command::new("agy")
+            .arg("acp")
+            .current_dir(&cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("agy on PATH"));
+        let mut stdin = agy.0.stdin.take().unwrap();
+        let stdout = agy.0.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut t = Translator::new(cwd.to_str().unwrap(), None);
+        let send = |stdin: &mut std::process::ChildStdin, lines: &[String]| {
+            for line in lines {
+                writeln!(stdin, "{line}").unwrap();
+            }
+        };
+        // Feeds the CLI's lines until `done` holds for what was reported,
+        // allowing every permission and taking each question's first option.
+        let pump = |t: &mut Translator,
+                    stdin: &mut std::process::ChildStdin,
+                    seen: &mut Vec<Value>,
+                    limit: Duration,
+                    done: &dyn Fn(&[Value]) -> bool| {
+            let deadline = Instant::now() + limit;
+            while !done(seen) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let line = rx.recv_timeout(left).expect("agy answered in time");
+                let eff = t.output(&[line]);
+                let mut writes = eff.writes;
+                for event in &eff.events {
+                    if event["kind"] == "permissionRequested" {
+                        let option = event["options"][0]["id"].as_str().unwrap();
+                        let permission = event["permission"].as_str().unwrap();
+                        writes.extend(t.decide(permission, option).writes);
+                    }
+                    if event["kind"] == "questionRequested" {
+                        let answers: Vec<_> = event["questions"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|q| AgentQuestionAnswer {
+                                question: q["id"].as_str().unwrap().into(),
+                                options: q["options"][0]["id"]
+                                    .as_str()
+                                    .map(|o| vec![o.to_string()])
+                                    .unwrap_or_default(),
+                                text: if q["options"].as_array().unwrap().is_empty() {
+                                    "blue".into()
+                                } else {
+                                    String::new()
+                                },
+                            })
+                            .collect();
+                        let request = event["request"].as_str().unwrap();
+                        writes.extend(t.answer_question(request, &answers, false).unwrap().writes);
+                    }
+                }
+                for line in &writes {
+                    writeln!(stdin, "{line}").unwrap();
+                }
+                seen.extend(eff.events);
+            }
+        };
+        let ended = |turn: u64| {
+            move |seen: &[Value]| {
+                seen.iter()
+                    .any(|e| e["kind"] == "turnEnded" && e["turn"] == turn)
+            }
+        };
+
+        let init = t.initialize();
+        send(&mut stdin, &[init]);
+        let mut seen = Vec::new();
+        pump(
+            &mut t,
+            &mut stdin,
+            &mut seen,
+            Duration::from_secs(60),
+            &|seen| seen.iter().any(|e| e["kind"] == "interactionCapabilities"),
+        );
+
+        let eff = t.prompt(
+            1,
+            "Use the ask_question tool right now to ask me my favourite colour \
+             (options red, blue, green). Then reply with exactly what I answered. \
+             Do not use any other tool.",
+            Vec::new(),
+        );
+        send(&mut stdin, &eff.writes);
+        let mut seen = Vec::new();
+        pump(
+            &mut t,
+            &mut stdin,
+            &mut seen,
+            Duration::from_secs(300),
+            &ended(1),
+        );
+        let asked = seen
+            .iter()
+            .find(|e| e["kind"] == "questionRequested")
+            .expect("ask_question reached Lithe as a question");
+        assert!(!asked["questions"][0]["options"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(seen.last().unwrap()["reason"], "completed", "{seen:#?}");
+
+        let eff = t.prompt(
+            2,
+            "Run the shell command `sleep 20 && echo done` and then write a short poem about the sea.",
+            Vec::new(),
+        );
+        send(&mut stdin, &eff.writes);
+        let mut seen = Vec::new();
+        pump(
+            &mut t,
+            &mut stdin,
+            &mut seen,
+            Duration::from_secs(120),
+            &|seen| seen.iter().any(|e| e["kind"] == "toolCall"),
+        );
+        let eff = t
+            .steer(
+                2,
+                "in-1",
+                "Change of plan: make the poem about mountains instead.",
+                Vec::new(),
+            )
+            .expect("the turn takes a steer");
+        send(&mut stdin, &eff.writes);
+        pump(
+            &mut t,
+            &mut stdin,
+            &mut seen,
+            Duration::from_secs(300),
+            &ended(2),
+        );
+        let resolved = seen
+            .iter()
+            .position(|e| e["kind"] == "inputResolved")
+            .expect("the steer was resolved");
+        assert_eq!(seen[resolved]["accepted"], true, "{seen:#?}");
+        let ends: Vec<_> = seen.iter().filter(|e| e["kind"] == "turnEnded").collect();
+        assert_eq!(ends.len(), 1, "one turn, not two: {ends:?}");
+        assert_eq!(ends[0]["reason"], "completed");
+        let reply: String = seen[resolved..]
+            .iter()
+            .filter(|e| e["role"] == "assistant")
+            .filter_map(|e| e["text"].as_str())
+            .collect();
+        eprintln!("reply after the steer: {reply}");
+        drop(stdin);
+        drop(agy);
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 }

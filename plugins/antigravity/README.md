@@ -47,5 +47,15 @@
 ACP 不公告单独的技能/MCP 目录，所以不报告这些类别。
 `session/prompt` 的文本块保留 `/command`，选中的资源库技能/MCP token 转为
 `[Skill: <name>]` / `[MCP server: <name>]` 文本；图片和文件附件照常发送。
-ACP v1 不提供运行中插入提示的方法，steer 继续通过 SDK 拒绝并恢复输入。
+插话（`didPrompt` `mode: "steer"`）：在当前轮次运行中再发一条 `session/prompt`。`agy` 收到后立即回答前一条
+`session/prompt`（`end_turn`），并在同一份工作里接着处理新输入，这是 CLI 自己的运行中插话，不是另开一轮。
+插件因此把“还有 `session/prompt` 未回答时收到的回答”当作 CLI 已接收插话，报告 `inputResolved accepted: true`，
+轮次直到最后一条 `session/prompt` 回答才结束；插话的 `session/prompt` 报错时报告 `accepted: false` 和错误原文，
+取消或 CLI 退出时报告 `code: "cancelled"`，Core 把输入放回输入框。按本机 `agy 1.5.30` 实测核对。
+结构化提问：`initialize` 声明 `clientCapabilities.elicitation.form`，`agy` 的 `ask_question` 改走 ACP
+`elicitation/create`（表单模式）。`requestedSchema` 的每个属性转为一个问题：带 `oneOf`/`enum` 的字符串是单选，
+`items` 带 `anyOf`/`oneOf`/`enum` 的数组是多选，布尔是“是/否”，普通字符串、数字、整数是文本；`agy` 附带的
+`<key>_other` 字符串变成该问题的自由文本。回答时按选项原样的 `const` 回 `{action: "accept", content}`，
+取消回 `{action: "cancel"}`；轮次结束时未回答的问题回 `cancel`。要求输入密码、密钥或令牌的表单、超过 8 个问题或
+16 个选项的表单、`url` 模式和无法表达的类型一律 `decline` 并给出提示。
 在 `desktop-v0.8.27`–`0.8.29` 上仍可安装和正常运行，不收到 `composerItems`。
