@@ -1,5 +1,6 @@
 //! Bounds and replacement semantics of Core's API-45 composer catalog.
-//! Only CLI-reported metadata reaches this catalog; nothing here discovers files.
+//! The catalog holds what the CLI's ACP reports and the names of the MCP
+//! servers its own `mcp_config.json` switches on; nothing here reads files.
 
 use std::collections::{BTreeMap, HashSet};
 

@@ -34,6 +34,16 @@ const MAX_PENDING: usize = 16;
 const MAX_PERMISSION_OPTIONS: usize = 8;
 const MAX_COMMAND: usize = 1024 * 1024;
 const MAX_PLAN_ENTRIES: usize = 256;
+/// Most settings, and most values of one, Core takes in a settings report.
+const MAX_CONFIG_OPTIONS: usize = 16;
+const MAX_CONFIG_VALUES: usize = 128;
+
+/// The commands Antigravity CLI builds in (agy 1.5.29). ACP reports them in
+/// one list with the skills it found, which the CLI's users add, and gives
+/// no flag telling them apart; every other name there is a skill.
+const BUILT_IN_COMMANDS: [&str; 9] = [
+    "goal", "compact", "schedule", "browser", "plan", "grill-me", "teamwork", "learn", "boost",
+];
 
 /// Lines to write to `agy acp` and events to report to Lithe Core.
 #[derive(Debug, Default, PartialEq)]
@@ -148,6 +158,20 @@ impl Translator {
 
     pub fn with_composer_items(mut self, enabled: bool) -> Self {
         self.catalog.enabled = enabled;
+        self
+    }
+
+    /// Offers the MCP servers the CLI loads for `$` references; ACP reports
+    /// none. With no servers the group stays out, so a session that reports
+    /// nothing else leaves Core on the library's list.
+    pub fn with_mcp_servers(mut self, names: &[String]) -> Self {
+        let items: Vec<_> = names
+            .iter()
+            .filter_map(|name| composer::item(AgentComposerKind::Mcp, name, name, None, None, None))
+            .collect();
+        if !items.is_empty() {
+            self.catalog.replace("mcp", items);
+        }
         self
     }
 
@@ -455,6 +479,7 @@ impl Translator {
                             self.available_commands(&commands, effects);
                         }
                     }
+                    self.report_catalog(effects);
                     self.update_config_options_from_value(result);
                     let mut session_event = json!({
                         "kind": "session",
@@ -550,8 +575,13 @@ impl Translator {
             }
             "current_mode_update" => {
                 if let Some(mode_id) = update["currentModeId"].as_str() {
+                    // A mode the setting does not list would make Core refuse
+                    // the report; the CLI's next option update brings it.
                     for opt in &mut self.config_options {
-                        if opt["id"] == "mode" || opt["category"] == "mode" {
+                        let listed = opt["options"]
+                            .as_array()
+                            .is_some_and(|values| values.iter().any(|v| v["value"] == mode_id));
+                        if (opt["id"] == "mode" || opt["category"] == "mode") && listed {
                             opt["currentValue"] = json!(mode_id);
                         }
                     }
@@ -568,26 +598,46 @@ impl Translator {
         }
     }
 
+    /// ACP's command list holds the CLI's built-in commands and, after
+    /// them, every skill the CLI found, with nothing telling the two apart.
+    /// Each stays a `/` command, as the CLI runs it, and each that is not
+    /// built in is also a skill for `$` references.
     fn available_commands(&mut self, commands: &Value, effects: &mut Effects) {
         let Some(commands) = commands.as_array() else {
             return;
         };
+        let item = |kind, command: &Value| {
+            let name = command["name"].as_str()?;
+            composer::item(
+                kind,
+                name,
+                name,
+                command["description"].as_str(),
+                command["input"]["hint"].as_str(),
+                None,
+            )
+        };
         let items = commands
             .iter()
-            .filter_map(|command| {
-                let name = command["name"].as_str()?;
-                composer::item(
-                    AgentComposerKind::Command,
-                    name,
-                    name,
-                    command["description"].as_str(),
-                    command["input"]["hint"].as_str(),
-                    None,
-                )
+            .filter_map(|command| item(AgentComposerKind::Command, command))
+            .take(512)
+            .collect();
+        let skills = commands
+            .iter()
+            .filter(|command| {
+                command["name"]
+                    .as_str()
+                    .is_some_and(|name| !BUILT_IN_COMMANDS.contains(&name))
             })
+            .filter_map(|command| item(AgentComposerKind::Skill, command))
             .take(512)
             .collect();
         self.catalog.replace("commands", items);
+        self.catalog.replace("skills", skills);
+        self.report_catalog(effects);
+    }
+
+    fn report_catalog(&mut self, effects: &mut Effects) {
         if let Some(event) = self.catalog.event() {
             effects.event(event);
         }
@@ -837,18 +887,30 @@ impl Translator {
             .map(|s| head(s, MAX_COMMAND).to_string())
     }
 
+    /// Takes ACP's `configOptions` as Core's settings report checks them: at
+    /// most 16 distinct settings, each with 1 to 128 distinct values that
+    /// hold its current one. A setting Core would refuse is left out, so the
+    /// others are still shown. IDs and values go back to the CLI unchanged,
+    /// so one too long is left out, not cut.
     fn update_config_options_from_value(&mut self, value: &Value) {
         let Some(raw) = value["configOptions"].as_array() else {
             return;
         };
-        let mut mapped = Vec::new();
+        let fits = |text: &str| !text.is_empty() && text.len() <= MAX_LABEL;
+        let mut mapped: Vec<Value> = Vec::new();
         for opt in raw {
-            let Some(id) = opt["id"].as_str().filter(|s| !s.is_empty()) else {
+            if mapped.len() == MAX_CONFIG_OPTIONS {
+                break;
+            }
+            let Some(id) = opt["id"].as_str().filter(|id| fits(id)) else {
                 continue;
             };
-            let Some(current) = opt["currentValue"].as_str().filter(|s| !s.is_empty()) else {
+            let Some(current) = opt["currentValue"].as_str().filter(|value| fits(value)) else {
                 continue;
             };
+            if mapped.iter().any(|known| known["id"] == id) {
+                continue;
+            }
             let category = match opt["category"].as_str().unwrap_or(id) {
                 "model" => "model",
                 "thought_level" | "thoughtLevel" => "thoughtLevel",
@@ -859,30 +921,31 @@ impl Translator {
                 .as_str()
                 .and_then(|n| label(n, MAX_LABEL))
                 .unwrap_or_else(|| id.to_string());
-            let mut choices = Vec::new();
-            if let Some(opts) = opt["options"].as_array() {
-                for choice in opts {
-                    let Some(val) = choice["value"].as_str().filter(|s| !s.is_empty()) else {
-                        continue;
-                    };
-                    let cname = choice["name"]
-                        .as_str()
-                        .and_then(|n| label(n, MAX_LABEL))
-                        .unwrap_or_else(|| val.to_string());
-                    let mut obj = json!({
-                        "value": head(val, MAX_LABEL),
-                        "name": cname,
-                    });
-                    if let Some(desc) = choice["description"]
-                        .as_str()
-                        .and_then(|d| label(d, MAX_LABEL))
-                    {
-                        obj["description"] = json!(desc);
-                    }
-                    choices.push(obj);
+            let mut choices: Vec<Value> = Vec::new();
+            for choice in opt["options"].as_array().into_iter().flatten() {
+                let Some(val) = choice["value"].as_str().filter(|value| fits(value)) else {
+                    continue;
+                };
+                if choices.iter().any(|known| known["value"] == val) {
+                    continue;
                 }
+                if choices.len() == MAX_CONFIG_VALUES {
+                    break;
+                }
+                let cname = choice["name"]
+                    .as_str()
+                    .and_then(|n| label(n, MAX_LABEL))
+                    .unwrap_or_else(|| val.to_string());
+                let mut obj = json!({ "value": val, "name": cname });
+                if let Some(desc) = choice["description"]
+                    .as_str()
+                    .and_then(|d| label(d, MAX_LABEL))
+                {
+                    obj["description"] = json!(desc);
+                }
+                choices.push(obj);
             }
-            if choices.is_empty() {
+            if !choices.iter().any(|choice| choice["value"] == current) {
                 continue;
             }
             if category == "model" {
@@ -891,10 +954,10 @@ impl Translator {
                 self.current_effort = Some(current.to_string());
             }
             mapped.push(json!({
-                "id": head(id, MAX_LABEL),
+                "id": id,
                 "name": name,
                 "category": category,
-                "currentValue": head(current, MAX_LABEL),
+                "currentValue": current,
                 "options": choices,
             }));
         }
@@ -1135,6 +1198,7 @@ mod tests {
         translator.output(&[line(json!({ "id": 1, "result": { "protocolVersion": 1 } }))]);
         let update = json!({ "method": "session/update", "params": { "sessionId": "s1", "update": {
             "sessionUpdate": "available_commands_update", "availableCommands": [
+                { "name": "plan", "description": "Plan carefully" },
                 { "name": "review", "description": "Review code", "input": { "hint": "<files>" } },
                 { "name": "bad name", "description": "Invalid" }
             ]
@@ -1142,16 +1206,22 @@ mod tests {
         assert!(translator.output(&[line(update.clone())]).events.is_empty());
         let opened =
             translator.output(&[line(json!({ "id": 2, "result": { "sessionId": "s1" } }))]);
-        let catalog = opened
+        let catalogs: Vec<_> = opened
             .events
             .iter()
-            .find(|event| event["kind"] == "composerItems")
-            .unwrap();
-        assert_eq!(catalog["items"].as_array().unwrap().len(), 1);
+            .filter(|event| event["kind"] == "composerItems")
+            .collect();
+        assert_eq!(catalogs.len(), 1, "one report per change");
         assert_eq!(
-            catalog["items"][0],
-            json!({ "kind": "command", "id": "review", "name": "review",
-            "description": "Review code", "argumentHint": "<files>" })
+            catalogs[0]["items"],
+            json!([
+                { "kind": "command", "id": "plan", "name": "plan", "description": "Plan carefully" },
+                { "kind": "command", "id": "review", "name": "review",
+                  "description": "Review code", "argumentHint": "<files>" },
+                // Only what is not built into the CLI is a skill.
+                { "kind": "skill", "id": "review", "name": "review",
+                  "description": "Review code", "argumentHint": "<files>" }
+            ])
         );
         assert!(translator.output(&[line(update)]).events.is_empty());
         let foreign = translator.output(&[line(json!({ "method": "session/update", "params": {
@@ -1165,6 +1235,51 @@ mod tests {
             cleared.events,
             vec![json!({ "kind": "composerItems", "items": [] })]
         );
+    }
+
+    #[test]
+    fn composer_offers_the_cli_mcp_servers_from_the_session_start() {
+        let open = |translator: &mut Translator| {
+            translator.initialize();
+            translator.output(&[line(json!({ "id": 1, "result": { "protocolVersion": 1 } }))]);
+            translator.output(&[line(json!({ "id": 2, "result": { "sessionId": "s1" } }))])
+        };
+        let mut translator = Translator::new("/w", None)
+            .with_composer_items(true)
+            .with_mcp_servers(&["notion".into(), "bad name".into()]);
+        let opened = open(&mut translator);
+        assert_eq!(
+            opened
+                .events
+                .iter()
+                .filter(|event| event["kind"] == "composerItems")
+                .collect::<Vec<_>>(),
+            vec![&json!({ "kind": "composerItems", "items": [
+                { "kind": "mcp", "id": "notion", "name": "notion" }
+            ] })],
+            "reported when the session opens, before any command list"
+        );
+        let commands = translator.output(&[line(json!({ "method": "session/update", "params": {
+            "sessionId": "s1", "update": { "sessionUpdate": "available_commands_update",
+            "availableCommands": [{ "name": "goal", "description": "Run until done" }] }
+        } }))]);
+        assert_eq!(
+            commands.events[0]["items"],
+            json!([
+                { "kind": "command", "id": "goal", "name": "goal", "description": "Run until done" },
+                { "kind": "mcp", "id": "notion", "name": "notion" }
+            ]),
+            "a command list keeps the servers"
+        );
+
+        // Without servers nothing is reported, so Core keeps the library's list.
+        let mut translator = Translator::new("/w", None)
+            .with_composer_items(true)
+            .with_mcp_servers(&[]);
+        assert!(open(&mut translator)
+            .events
+            .iter()
+            .all(|event| event["kind"] != "composerItems"));
     }
 
     #[test]
@@ -1516,6 +1631,59 @@ mod tests {
         assert_eq!(refused.events[0]["kind"], "notice");
         assert_eq!(refused.events[0]["code"], "antigravity.permissionRefused");
         assert!(t.refused(&eff.events[0]).writes.is_empty());
+    }
+
+    #[test]
+    fn settings_reports_keep_to_cores_rules() {
+        let mut translator = Translator::new("/w", None);
+        translator.initialize();
+        translator.output(&[line(json!({ "id": 1, "result": { "protocolVersion": 1 } }))]);
+        let long = "x".repeat(MAX_LABEL + 1);
+        let mut options = vec![
+            json!({ "id": "model", "category": "model", "name": "Model", "currentValue": "b",
+                    "options": [{ "value": "a", "name": "A" }, { "value": "a", "name": "A again" },
+                                { "value": long, "name": "Too long" }, { "value": "b" }] }),
+            // Its current value is not one of its values.
+            json!({ "id": "thought_level", "category": "thought_level", "currentValue": "max",
+                    "options": [{ "value": "low", "name": "Low" }] }),
+            json!({ "id": "mode", "category": "mode", "name": "Mode", "currentValue": "default",
+                    "options": [{ "value": "default", "name": "Default" }, { "value": "plan", "name": "Plan" }] }),
+            json!({ "id": "mode", "category": "mode", "currentValue": "plan",
+                    "options": [{ "value": "plan", "name": "Plan" }] }),
+        ];
+        options.extend((0..20).map(|n| {
+            json!({ "id": format!("model-{n}"), "category": "model", "currentValue": "a",
+                    "options": [{ "value": "a", "name": "A" }] })
+        }));
+        let opened = translator.output(&[line(json!({ "id": 2, "result": {
+            "sessionId": "s1", "configOptions": options } }))]);
+        let report = opened
+            .events
+            .iter()
+            .find(|event| event["kind"] == "configOptions")
+            .expect("settings");
+        let settings = report["configOptions"].as_array().unwrap();
+        assert_eq!(settings.len(), MAX_CONFIG_OPTIONS);
+        assert_eq!(
+            settings[0],
+            json!({ "id": "model", "name": "Model", "category": "model", "currentValue": "b",
+                    "options": [{ "value": "a", "name": "A" }, { "value": "b", "name": "b" }] })
+        );
+        assert_eq!(
+            settings[1]["id"], "mode",
+            "the unlisted current value and the repeated ID go"
+        );
+        assert_eq!(settings[1]["currentValue"], "default");
+
+        let unknown = translator.output(&[line(json!({ "method": "session/update", "params": {
+            "sessionId": "s1", "update": { "sessionUpdate": "current_mode_update", "currentModeId": "yolo" } } }))]);
+        assert_eq!(
+            unknown.events[0]["configOptions"][1]["currentValue"],
+            "default"
+        );
+        let known = translator.output(&[line(json!({ "method": "session/update", "params": {
+            "sessionId": "s1", "update": { "sessionUpdate": "current_mode_update", "currentModeId": "plan" } } }))]);
+        assert_eq!(known.events[0]["configOptions"][1]["currentValue"], "plan");
     }
 
     #[test]

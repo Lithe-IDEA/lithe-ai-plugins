@@ -8,6 +8,7 @@ use lithe_plugin_sdk::{
     AgentSessionStart, Diagnostics, FunctionError, PluginError,
 };
 
+use crate::configuration;
 use crate::images::{self, Limits};
 use crate::launch::{self, AGENT};
 use crate::translate::{Effects, ImageBlock, Translator};
@@ -53,7 +54,14 @@ impl AntigravitySession {
             diagnostics,
             translator: Translator::new(&start.cwd, start.resume.as_deref())
                 .with_tool_commands(start.tool_commands)
-                .with_composer_items(start.composer_items),
+                .with_composer_items(start.composer_items)
+                .with_mcp_servers(&if start.composer_items {
+                    configuration::user_home()
+                        .map(|home| configuration::mcp_server_names(&home))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }),
             noted: HashSet::new(),
         };
         let init = session.translator.initialize();

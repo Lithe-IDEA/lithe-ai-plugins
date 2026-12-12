@@ -120,13 +120,17 @@
           ],
           "fields": [
             "environment",
-            "headers"
+            "headers",
+            "enabled"
           ]
         },
         "hooks": {
           "events": {
             "turn-end": {
               "event": "Stop"
+            },
+            "session-start": {
+              "event": "SessionStart"
             },
             "after-tool": {
               "event": "PostToolUse",
