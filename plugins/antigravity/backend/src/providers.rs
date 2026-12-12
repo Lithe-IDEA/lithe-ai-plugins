@@ -18,7 +18,7 @@ use lithe_plugin_sdk::{Credentials, FunctionError, PluginError};
 use serde_json::{json, Map, Value};
 
 use crate::configuration::{
-    check_agent, given_files, invalid_params, read_json_object, unknown_file, web_url,
+    check_agent, given_files, invalid_params, read_json_object, unknown_file, user_home, web_url,
     write_json_object, SETTINGS,
 };
 
@@ -89,11 +89,9 @@ fn active_key(keys: &dyn KeyStore) -> Option<String> {
 }
 
 fn default_settings_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)?;
     Some(
-        home.join(".gemini")
+        user_home()?
+            .join(".gemini")
             .join("antigravity-cli")
             .join("settings.json"),
     )
