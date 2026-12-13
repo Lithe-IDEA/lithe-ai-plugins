@@ -12,6 +12,7 @@ mod images;
 mod launch;
 mod probe;
 mod providers;
+mod questions;
 mod records;
 mod session;
 mod text;

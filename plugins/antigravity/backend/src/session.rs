@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::fs;
 
 use lithe_plugin_sdk::{
-    text_with_links, AgentAttachment, AgentReference, AgentSession, AgentSessionHandle,
-    AgentSessionStart, Diagnostics, FunctionError, PluginError,
+    text_with_links, AgentAttachment, AgentQuestionAnswer, AgentReference, AgentSession,
+    AgentSessionHandle, AgentSessionStart, Diagnostics, FunctionError, PluginError,
 };
 
 use crate::configuration;
@@ -116,6 +116,33 @@ impl AntigravitySession {
         self.write(&cancellations)
     }
 
+    /// The prompt text with file links, and each attached image as ACP takes it.
+    fn content(
+        &mut self,
+        text: String,
+        attachments: Vec<AgentAttachment>,
+    ) -> (String, Vec<ImageBlock>) {
+        let (image_attachments, files): (Vec<_>, Vec<_>) =
+            attachments.into_iter().partition(AgentAttachment::is_image);
+        let text = text_with_links(&text, &files);
+        let limits = Limits::of(image_attachments.len());
+        let mut blocks = Vec::new();
+        for attachment in image_attachments {
+            let media_type = attachment.mime_type.as_deref().unwrap_or("image/png");
+            match fs::read(&attachment.path)
+                .ok()
+                .and_then(|bytes| images::prepare(&bytes, media_type, limits).ok())
+            {
+                Some(prepared) => blocks.push(ImageBlock {
+                    media_type: prepared.media_type,
+                    data: prepared.data,
+                }),
+                None => self.note("session.imageSkipped"),
+            }
+        }
+        (text, blocks)
+    }
+
     fn send_prompt(&mut self, effects: Effects) -> Result<(), FunctionError> {
         let sent = self.apply(effects);
         if sent.is_err() {
@@ -146,8 +173,42 @@ impl AgentSession for AntigravitySession {
         references: Vec<AgentReference>,
     ) -> Result<(), FunctionError> {
         let text = crate::composer::prompt_text(&text, &references);
-        // ACP v1 has no running-turn prompt method. Keep SDK recovery intact.
         self.steer(turn, input, text, attachments)
+    }
+
+    fn steer(
+        &mut self,
+        turn: u64,
+        input: String,
+        text: String,
+        attachments: Vec<AgentAttachment>,
+    ) -> Result<(), FunctionError> {
+        let (text, blocks) = self.content(text, attachments);
+        // The SDK restores the input when this fails; a turn that already
+        // ended is no fault, so it reads as cancelled.
+        let effects = self
+            .translator
+            .steer(turn, &input, &text, blocks)
+            .map_err(|_| FunctionError::Cancelled)?;
+        let sent = self.apply(effects);
+        if sent.is_err() {
+            self.translator.abandon_steer();
+        }
+        sent
+    }
+
+    fn answer_question(
+        &mut self,
+        _turn: u64,
+        request: String,
+        answers: Vec<AgentQuestionAnswer>,
+        cancelled: bool,
+    ) -> Result<(), FunctionError> {
+        let effects = self
+            .translator
+            .answer_question(&request, &answers, cancelled)
+            .map_err(|message| PluginError::new("antigravity.question.invalidAnswer", message))?;
+        self.apply(effects)
     }
 
     fn output(&mut self, lines: Vec<String>) -> Result<(), FunctionError> {
@@ -166,24 +227,7 @@ impl AgentSession for AntigravitySession {
         text: String,
         attachments: Vec<AgentAttachment>,
     ) -> Result<(), FunctionError> {
-        let (image_attachments, files): (Vec<_>, Vec<_>) =
-            attachments.into_iter().partition(AgentAttachment::is_image);
-        let text = text_with_links(&text, &files);
-        let limits = Limits::of(image_attachments.len());
-        let mut blocks = Vec::new();
-        for attachment in image_attachments {
-            let media_type = attachment.mime_type.as_deref().unwrap_or("image/png");
-            match fs::read(&attachment.path)
-                .ok()
-                .and_then(|bytes| images::prepare(&bytes, media_type, limits).ok())
-            {
-                Some(prepared) => blocks.push(ImageBlock {
-                    media_type: prepared.media_type,
-                    data: prepared.data,
-                }),
-                None => self.note("session.imageSkipped"),
-            }
-        }
+        let (text, blocks) = self.content(text, attachments);
         let effects = self.translator.prompt(turn, &text, blocks);
         self.send_prompt(effects)
     }
