@@ -292,7 +292,14 @@ fn snapshot(root: &Map<String, Value>, keys: Option<&dyn KeyStore>) -> Value {
     answer.insert("providers".into(), Value::Array(providers));
     answer.insert(
         "presets".into(),
-        json!([{ "id": "google-generative-ai", "name": "Gemini API" }]),
+        // `wire` is Lithe's base protocol name: a provider in Lithe's global
+        // provider library that speaks Gemini shows in this agent's model
+        // picker by it.
+        json!([{
+            "id": "google-generative-ai",
+            "name": "Gemini API",
+            "wire": "geminiGenerateContent",
+        }]),
     );
     answer.insert("profiles".into(), json!([]));
     if let Some(custom) = &custom {
@@ -808,8 +815,10 @@ pub(crate) mod tests {
                     "keyOptional",
                     "headerNames",
                     "keysUrl",
+                    "wire",
                 ],
             );
+            assert_eq!(preset["wire"], "geminiGenerateContent");
             // Lithe keeps the list, so a preset names no key variable.
             assert!(preset["keyVariable"].is_null());
         }

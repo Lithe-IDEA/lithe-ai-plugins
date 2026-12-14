@@ -187,7 +187,7 @@ stream-json 不支持 steer，仍交由 SDK 拒绝并恢复输入。
   - 换模型写 `model`；模型写在 `env` 块的 `ANTHROPIC_MODEL` 里时，Core 不让单独改模型（它会盖过 `model`）。
   
   Claude Code 只有一种协议，保存的供应商的 `protocol` 不写进配置。`settings.json` 解析不了时只显示，不修改。改文件前 Core 会备份，`settings.json` 的备份里可能有密钥，只留在本机的 Lithe 资源库目录。
-- 预设（`presets`）只有协议预设，不列厂商或中转站：Claude Code 只说 Anthropic Messages，所以只有一个 `anthropic-messages`，不带地址和密钥变量，由用户填。
+- 预设（`presets`）只有协议预设，不列厂商或中转站：Claude Code 只说 Anthropic Messages，所以只有一个 `anthropic-messages`，不带地址和密钥变量，由用户填。预设带 Lithe 的基础协议名 `wire: "anthropicMessages"`，Lithe 全局供应商清单里说 Anthropic Messages 的供应商据此出现在本插件的模型选择里（[Lithe-core-rust#355](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/355)）。
 - 探测（`claude.providers.probe`，清单的 `probe` 和 `probes`）：只在用户点了“获取模型”或“测试连接”时运行，按 Claude Code 用的 Anthropic SDK 的做法发一个请求，
   都带 `anthropic-version: 2023-06-01`。获取模型是 `GET <地址>/v1/models?limit=1000`，读 `data` 里的 `id`、`display_name`；测试连接是 `POST <地址>/v1/messages`，
   内容是 `{model, max_tokens: 1, messages: [{role: "user", content: "ping"}]}`，模型用这次给的，没给时只有 `env.ANTHROPIC_BASE_URL` 这个接口才用 `env.ANTHROPIC_MODEL`。
