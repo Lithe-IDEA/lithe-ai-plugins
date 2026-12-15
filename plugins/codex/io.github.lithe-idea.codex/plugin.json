@@ -121,6 +121,13 @@
               "${env:CODEX_HOME}/hooks.json",
               "${userHome}/.codex/hooks.json"
             ]
+          },
+          {
+            "id": "catalog",
+            "roots": [
+              "${env:CODEX_HOME}/lithe-models.json",
+              "${userHome}/.codex/lithe-models.json"
+            ]
           }
         ],
         "read": "codex.configuration.read",
@@ -178,7 +185,8 @@
             "setModel",
             "setEffort",
             "setSpeed",
-            "setProvider"
+            "setProvider",
+            "setProviderModels"
           ],
           "editsHeaders": true,
           "probe": "codex.providers.probe",

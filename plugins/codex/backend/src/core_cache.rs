@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use lithe_agent_sessions::stats::{rank_speed, SpeedRanker};
+use lithe_agent_sessions::stats::SpeedRanker;
 use lithe_agent_sessions::{
     discover, CallFilter, ScanChunk, ScanOutput, SessionFilter, SessionParser, SessionSource,
     SessionStore, SyncReport, MAX_SESSIONS_PAGE,
@@ -335,7 +335,11 @@ fn a_turn_completed_after_a_sync_times_its_call_in_cores_cache() {
     assert_eq!(calls[0].duration_ms, Some(4000));
     assert_eq!(calls[0].first_token_ms, Some(1500));
     assert_eq!(calls[0].tokens.output, Some(600));
-    let ranks = rank_speed(&calls);
+    let mut ranker = SpeedRanker::default();
+    for call in &calls {
+        ranker.add(call);
+    }
+    let ranks = ranker.finish();
     assert_eq!(ranks.len(), 1);
     assert_eq!(ranks[0].model, "gpt-5.5");
     assert!((ranks[0].median_tokens_per_second - 240.0).abs() < 1e-9);

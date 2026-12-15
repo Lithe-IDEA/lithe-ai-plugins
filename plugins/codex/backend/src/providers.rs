@@ -54,9 +54,9 @@ use serde_json::{json, Map, Value};
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike};
 
 use crate::configuration::{
-    check_agent, display_name, given_files, implicit_table, invalid_file, invalid_params, name_ok,
-    read_text, refusal, toml_doc, unknown_file, unreadable_file, user_config, write_failed,
-    Failure, Places, CONFIG, HOOKS, MAX_FILE,
+    check_agent, display_name, given_files, given_named, implicit_table, invalid_file,
+    invalid_params, name_ok, read_text, refusal, toml_doc, unknown_file, unreadable_file,
+    user_config, write_failed, Failure, Places, CATALOG, CONFIG, HOOKS, MAX_FILE,
 };
 use crate::models::{level_id, Catalog};
 
@@ -65,7 +65,7 @@ pub const EDIT: &str = "codex.providers.edit";
 
 /// 清单里声明的修改，也是 `edit` 接受的全部修改；测试用它核对清单。
 #[cfg(test)]
-pub const OPERATIONS: [&str; 7] = [
+pub const OPERATIONS: [&str; 8] = [
     "addProvider",
     "updateProvider",
     "removeProvider",
@@ -73,7 +73,11 @@ pub const OPERATIONS: [&str; 7] = [
     "setEffort",
     "setSpeed",
     "setProvider",
+    "setProviderModels",
 ];
+
+/// The catalog file named by `model_catalog_json` beside `config.toml`.
+const CATALOG_FILE: &str = "lithe-models.json";
 
 /// 推理强度和速度在 `config.toml` 里的键。
 const EFFORT: &str = "model_reasoning_effort";
@@ -456,6 +460,8 @@ fn profiles(codex: &Path) -> Vec<Value> {
 pub fn read(params: &Value, places: &Places) -> Result<Value, FunctionError> {
     check_agent(params)?;
     let (config_file, _) = given_files(params)?;
+    let catalog_file = given_named(params, CATALOG)?;
+    let provider_models = catalog_provider_models(catalog_file.as_ref());
     let config = match &config_file {
         Some(file) if file.exists => user_config(&file.path)?,
         _ => Value::Object(Map::new()),
@@ -504,7 +510,11 @@ pub fn read(params: &Value, places: &Places) -> Result<Value, FunctionError> {
             continue;
         }
         let name = user_provider_name(id, entry);
-        providers.push(provider_answer(id, &name, entry, false, &mut environment));
+        let mut answer = provider_answer(id, &name, entry, false, &mut environment);
+        if let Some(models) = provider_models.get(id) {
+            answer["models"] = models.clone();
+        }
+        providers.push(answer);
     }
 
     let mut answer = Map::new();
@@ -581,6 +591,9 @@ pub fn read(params: &Value, places: &Places) -> Result<Value, FunctionError> {
         for kind in ["providers", "model", "provider"] {
             targets.insert(kind.into(), CONFIG.into());
         }
+    }
+    if catalog_file.is_some() {
+        targets.insert("modelCatalog".into(), CATALOG.into());
     }
     answer.insert("targets".into(), Value::Object(targets));
     Ok(Value::Object(answer))
@@ -718,6 +731,11 @@ enum Change {
     Effort(String),
     Speed(String),
     Use(String),
+    /// The whole list of models a provider lists in the catalog file.
+    Models {
+        id: String,
+        models: Vec<Value>,
+    },
 }
 
 impl Change {
@@ -804,6 +822,49 @@ impl Change {
                 only(&["id"])?;
                 id().map(Self::Use)
             }
+            Some("setProviderModels") => {
+                only(&["id", "models"])?;
+                let id = id()?;
+                let models = change["models"].as_array().ok_or_else(invalid_params)?;
+                if models.len() > 512 {
+                    return Err(invalid_params());
+                }
+                let mut seen = BTreeSet::new();
+                for model in models {
+                    let object = model.as_object().ok_or_else(invalid_params)?;
+                    if object
+                        .keys()
+                        .any(|key| !["id", "name", "contextWindow"].contains(&key.as_str()))
+                    {
+                        return Err(invalid_params());
+                    }
+                    let model_id = model["id"]
+                        .as_str()
+                        .filter(|id| model_id_ok(id))
+                        .ok_or_else(invalid_params)?;
+                    if !seen.insert(model_id.to_string()) {
+                        return Err(invalid_params());
+                    }
+                    if let Some(name) = model.get("name") {
+                        if !name.is_null() && !name.as_str().is_some_and(name_ok) {
+                            return Err(invalid_params());
+                        }
+                    }
+                    if let Some(window) = model.get("contextWindow") {
+                        if !window.is_null()
+                            && !window
+                                .as_u64()
+                                .is_some_and(|window| (1..=1_000_000_000).contains(&window))
+                        {
+                            return Err(invalid_params());
+                        }
+                    }
+                }
+                Ok(Self::Models {
+                    id,
+                    models: models.clone(),
+                })
+            }
             Some("setProviderEnabled" | "setProfile") => Err(unsupported_change()),
             _ => Err(invalid_params()),
         }
@@ -812,7 +873,7 @@ impl Change {
 
 /// 回答 `{agentID, file: {id, staging, exists}, change}`：改暂存副本，
 /// 已经是要的样子时不动它。
-pub fn edit(params: &Value) -> Result<Value, FunctionError> {
+pub fn edit(params: &Value, places: &Places) -> Result<Value, FunctionError> {
     check_agent(params)?;
     let file = &params["file"];
     let (Some(id), Some(staging), Some(exists)) = (
@@ -823,7 +884,7 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
         return Err(invalid_params());
     };
     match id {
-        CONFIG => {}
+        CONFIG | CATALOG => {}
         HOOKS => return Err(wrong_file()),
         _ => return Err(unknown_file()),
     }
@@ -841,7 +902,19 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
     } else {
         String::new()
     };
-    let edited = apply(&text, &change)?;
+    let edited = match id {
+        CATALOG => match &change {
+            Change::Models { id, models } => apply_catalog(&text, id, models)?,
+            _ => return Err(invalid_params()),
+        },
+        _ => {
+            let catalog_exists = places
+                .codex
+                .as_ref()
+                .is_some_and(|dir| dir.join(CATALOG_FILE).is_file());
+            apply(&text, &change, catalog_exists)?
+        }
+    };
     let changed = edited != text;
     if changed {
         fs::write(&staging, edited).map_err(|_| write_failed())?;
@@ -850,7 +923,7 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
 }
 
 /// `text` 改过之后的样子。
-fn apply(text: &str, change: &Change) -> Result<String, FunctionError> {
+fn apply(text: &str, change: &Change, catalog_exists: bool) -> Result<String, FunctionError> {
     let mut doc = toml_doc(text)?;
     match change {
         Change::Add(provider, key, headers) => {
@@ -864,6 +937,12 @@ fn apply(text: &str, change: &Change) -> Result<String, FunctionError> {
                 write_headers(&mut entry, headers)?;
             }
             providers.insert(&provider.id, Item::Table(entry));
+            if catalog_exists
+                && doc.get("model_provider").and_then(Item::as_str) == Some(provider.id.as_str())
+                && !is_builtin(&provider.id)
+            {
+                set(doc.as_table_mut(), CATALOG_KEY, CATALOG_FILE);
+            }
         }
         Change::Update(provider, key, headers) => {
             let entry = providers_mut(&mut doc)?
@@ -873,6 +952,12 @@ fn apply(text: &str, change: &Change) -> Result<String, FunctionError> {
             fill(entry, provider, key)?;
             if let Some(headers) = headers {
                 write_headers(entry, headers)?;
+            }
+            if catalog_exists
+                && doc.get("model_provider").and_then(Item::as_str) == Some(provider.id.as_str())
+                && !is_builtin(&provider.id)
+            {
+                set(doc.as_table_mut(), CATALOG_KEY, CATALOG_FILE);
             }
         }
         Change::Remove(id) => {
@@ -906,9 +991,146 @@ fn apply(text: &str, change: &Change) -> Result<String, FunctionError> {
             if !(current.is_none() && id == DEFAULT_PROVIDER) {
                 set(doc.as_table_mut(), "model_provider", id);
             }
+            let ours = doc.get(CATALOG_KEY).and_then(Item::as_str) == Some(CATALOG_FILE);
+            if is_builtin(id) || !catalog_exists {
+                if ours {
+                    doc.as_table_mut().remove(CATALOG_KEY);
+                }
+            } else {
+                set(doc.as_table_mut(), CATALOG_KEY, CATALOG_FILE);
+            }
         }
+        Change::Models { .. } => return Err(invalid_params()),
     }
     Ok(doc.to_string())
+}
+
+const CATALOG_KEY: &str = "model_catalog_json";
+
+fn model_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.chars().any(char::is_whitespace)
+        && !id.chars().any(char::is_control)
+}
+
+fn is_builtin(id: &str) -> bool {
+    BUILT_IN.iter().any(|(built_in, ..)| *built_in == id)
+}
+
+/// The per-provider model lists in the catalog file: `providers` maps a
+/// provider ID to the models `setProviderModels` last gave it.
+fn catalog_provider_models(file: Option<&crate::configuration::Given>) -> Map<String, Value> {
+    let Some(file) = file.filter(|file| file.exists) else {
+        return Map::new();
+    };
+    let Ok(text) = fs::read_to_string(&file.path) else {
+        return Map::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return Map::new();
+    };
+    let Some(providers) = value.get("providers").and_then(Value::as_object) else {
+        return Map::new();
+    };
+    let mut out = Map::new();
+    for (id, models) in providers {
+        let Some(items) = models.as_array() else {
+            continue;
+        };
+        let ids: Vec<Value> = items
+            .iter()
+            .filter_map(|model| model.get("id").and_then(Value::as_str))
+            .map(|id| Value::String(id.to_string()))
+            .collect();
+        out.insert(id.clone(), Value::Array(ids));
+    }
+    out
+}
+
+/// Rewrites the catalog file from the per-provider lists; Codex reads the
+/// top-level `models` array through `model_catalog_json`.
+fn apply_catalog(text: &str, id: &str, models: &[Value]) -> Result<String, FunctionError> {
+    let mut root = if text.trim().is_empty() {
+        Map::new()
+    } else {
+        match serde_json::from_str::<Value>(text) {
+            Ok(Value::Object(root)) => root,
+            _ => return Err(invalid_file()),
+        }
+    };
+    let mut providers = root
+        .remove("providers")
+        .and_then(|value| match value {
+            Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .unwrap_or_default();
+    providers.insert(id.to_string(), Value::Array(models.to_vec()));
+    let mut entries = Vec::new();
+    for (provider_id, models) in &providers {
+        let Some(models) = models.as_array() else {
+            continue;
+        };
+        for model in models {
+            let Some(model_id) = model.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let name = model
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(model_id);
+            let mut entry = Map::new();
+            entry.insert("slug".into(), model_id.into());
+            entry.insert("display_name".into(), name.into());
+            entry.insert(
+                "description".into(),
+                format!("{name} · {provider_id} via Lithe").into(),
+            );
+            entry.insert(
+                "base_instructions".into(),
+                "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Be precise, safe, and helpful.".into(),
+            );
+            entry.insert("default_reasoning_level".into(), "medium".into());
+            entry.insert(
+                "supported_reasoning_levels".into(),
+                json!([
+                    { "effort": "low", "description": "" },
+                    { "effort": "medium", "description": "" },
+                    { "effort": "high", "description": "" },
+                ]),
+            );
+            entry.insert("shell_type".into(), "unified_exec".into());
+            entry.insert("visibility".into(), "list".into());
+            entry.insert("supported_in_api".into(), true.into());
+            entry.insert("priority".into(), (entries.len() + 1).into());
+            entry.insert("support_verbosity".into(), false.into());
+            entry.insert("apply_patch_tool_type".into(), "freeform".into());
+            entry.insert(
+                "truncation_policy".into(),
+                json!({ "mode": "tokens", "limit": 10000 }),
+            );
+            entry.insert("experimental_supported_tools".into(), json!([]));
+            entry.insert("input_modalities".into(), json!(["text"]));
+            if let Some(window) = model.get("contextWindow").and_then(Value::as_u64) {
+                entry.insert("context_window".into(), window.into());
+                entry.insert(
+                    "auto_compact_token_limit".into(),
+                    (window * 95 / 100).into(),
+                );
+            }
+            entry.insert("effective_context_window_percent".into(), 95.into());
+            entry.insert("service_tiers".into(), json!([]));
+            entry.insert("supports_search_tool".into(), true.into());
+            entry.insert("supports_parallel_tool_calls".into(), true.into());
+            entry.insert("supports_reasoning_summaries".into(), true.into());
+            entries.push(Value::Object(entry));
+        }
+    }
+    providers.insert(id.to_string(), Value::Array(models.to_vec()));
+    root.insert("providers".into(), Value::Object(providers));
+    root.insert("models".into(), Value::Array(entries));
+    serde_json::to_string(&Value::Object(root)).map_err(|_| invalid_file())
 }
 
 /// `[model_providers]`，没有就加一张不显示表头的表。
@@ -1126,6 +1348,7 @@ mod tests {
                 &json!({ "agentID": "codex", "files": [
                     { "id": CONFIG, "path": self.config(), "exists": self.config().exists() },
                     { "id": HOOKS, "path": self.0.join("codex").join("hooks.json"), "exists": false },
+                    { "id": CATALOG, "path": self.catalog(), "exists": self.catalog().exists() },
                 ] }),
                 &Places {
                     codex: Some(self.0.join("codex")),
@@ -1136,13 +1359,27 @@ mod tests {
             answer
         }
 
+        fn catalog(&self) -> PathBuf {
+            self.0.join("codex").join(CATALOG_FILE)
+        }
+
         /// 像 Core 那样改：先改暂存副本（这里就是文件本身），再读回来看
         /// 修改是否显示出来。
         fn edit(&self, change: Value) -> Result<bool, String> {
-            let changed = edit(&json!({ "agentID": "codex",
-                "file": { "id": CONFIG, "staging": self.config(),
-                          "exists": self.config().exists() },
-                "change": change.clone() }))
+            let (file, path) = if change["op"] == "setProviderModels" {
+                (CATALOG, self.catalog())
+            } else {
+                (CONFIG, self.config())
+            };
+            let changed = edit(
+                &json!({ "agentID": "codex",
+                    "file": { "id": file, "staging": path,
+                              "exists": path.exists() },
+                    "change": change.clone() }),
+                &Places {
+                    codex: Some(self.0.join("codex")),
+                },
+            )
             .map(|answer| {
                 assert_eq!(answer["format"], "litheAgentProvidersEdit");
                 answer["changed"] == true
@@ -1226,7 +1463,7 @@ mod tests {
     /// Core `ProvidersSnapshot::check` 的主要规则：字段齐全、没有未知字段、
     /// 名字和地址合乎规则、来源的组合合法、目标是声明的文件。
     fn check_snapshot(answer: &Value) {
-        let files = [CONFIG, HOOKS];
+        let files = [CONFIG, HOOKS, CATALOG];
         let known = |value: &Value, keys: &[&str]| {
             for key in value.as_object().expect("object").keys() {
                 assert!(keys.contains(&key.as_str()), "unknown field {key}");
@@ -1301,6 +1538,7 @@ mod tests {
                     "headers",
                     "queryParameterNames",
                     "enabled",
+                    "models",
                     "builtIn",
                     "source",
                 ],
@@ -1358,7 +1596,14 @@ mod tests {
         }
         known(
             &answer["targets"],
-            &["providers", "model", "provider", "profile", "modelMenu"],
+            &[
+                "providers",
+                "model",
+                "provider",
+                "profile",
+                "modelMenu",
+                "modelCatalog",
+            ],
         );
         for (_, file) in answer["targets"].as_object().expect("targets") {
             assert!(files.contains(&file.as_str().expect("file")));
@@ -1483,6 +1728,23 @@ mod tests {
             "setEffort" => answer["effort"]["id"] == change["effort"],
             "setSpeed" => answer["speed"]["id"] == change["speed"],
             "setProvider" => answer["provider"]["id"] == change["id"],
+            "setProviderModels" => {
+                find(answer, change["id"].as_str().expect("id")).is_some_and(|found| {
+                    let want: BTreeSet<&str> = change["models"]
+                        .as_array()
+                        .expect("models")
+                        .iter()
+                        .map(|model| model["id"].as_str().expect("id"))
+                        .collect();
+                    let got: BTreeSet<&str> = found["models"]
+                        .as_array()
+                        .expect("models")
+                        .iter()
+                        .map(|model| model.as_str().expect("id"))
+                        .collect();
+                    want == got
+                })
+            }
             op => panic!("{op}"),
         }
     }
@@ -1582,7 +1844,7 @@ base_url = "https://bedrock.example.test/v1"
         assert!(answer.get("profile").is_none());
         assert_eq!(
             answer["targets"],
-            json!({ "providers": "config", "model": "config", "provider": "config" })
+            json!({ "providers": "config", "model": "config", "provider": "config", "modelCatalog": "catalog" })
         );
         let text = answer.to_string();
         for secret in [
@@ -1693,9 +1955,14 @@ base_url = "https://bedrock.example.test/v1"
             "model_provider = \"team\"\n[model_providers.team]\nname = \"Team\"\n",
         );
         let refused = |change: Value| {
-            edit(&json!({ "agentID": "codex",
-                "file": { "id": CONFIG, "staging": scratch.config(), "exists": true },
-                "change": change }))
+            edit(
+                &json!({ "agentID": "codex",
+                    "file": { "id": CONFIG, "staging": scratch.config(), "exists": true },
+                    "change": change }),
+                &Places {
+                    codex: Some(scratch.0.join("codex")),
+                },
+            )
             .map(|_| ())
             .map_err(|error| code(&error))
         };
@@ -1738,9 +2005,14 @@ base_url = "https://bedrock.example.test/v1"
             refused(json!({ "op": "setModel", "model": "m", "extra": 1 })),
             Err("codex.configuration.invalidParams".into())
         );
-        let wrong = edit(&json!({ "agentID": "codex",
-            "file": { "id": HOOKS, "staging": scratch.config(), "exists": true },
-            "change": { "op": "setModel", "model": "m" } }));
+        let wrong = edit(
+            &json!({ "agentID": "codex",
+                "file": { "id": HOOKS, "staging": scratch.config(), "exists": true },
+                "change": { "op": "setModel", "model": "m" } }),
+            &Places {
+                codex: Some(scratch.0.join("codex")),
+            },
+        );
         assert_eq!(
             wrong.map(|_| ()).map_err(|error| code(&error)),
             Err("codex.providers.wrongFile".into())
@@ -1893,9 +2165,14 @@ env_http_headers = { "X-Org" = "GATEWAY_ORG", "X-Moved" = "GATEWAY_MOVED" }
 
         let before = scratch.text();
         let refused = |change: Value| {
-            edit(&json!({ "agentID": "codex",
-                "file": { "id": CONFIG, "staging": scratch.config(), "exists": true },
-                "change": change }))
+            edit(
+                &json!({ "agentID": "codex",
+                    "file": { "id": CONFIG, "staging": scratch.config(), "exists": true },
+                    "change": change }),
+                &Places {
+                    codex: Some(scratch.0.join("codex")),
+                },
+            )
             .map(|answer| assert!(!answer.to_string().contains(KEY)))
             .map_err(|error| {
                 assert!(!format!("{error:?}").contains(KEY), "the key leaked");
@@ -1944,10 +2221,48 @@ env_http_headers = { "X-Org" = "GATEWAY_ORG", "X-Moved" = "GATEWAY_MOVED" }
                 }
                 "setEffort" => json!({ "op": op, "effort": "low" }),
                 "setSpeed" => json!({ "op": op, "speed": "priority" }),
+                "setProviderModels" => json!({ "op": op, "id": "a", "models": [{ "id": "m" }] }),
                 _ => panic!("{op}"),
             };
             assert!(Change::of(&change).is_ok(), "{op}");
         }
+    }
+
+    #[test]
+    fn provider_models_write_the_codex_catalog_and_show_on_the_provider() {
+        let scratch = Scratch::new();
+        scratch
+            .edit(json!({
+                "op": "addProvider",
+                "provider": { "id": "g", "name": "Global", "baseUrl": "https://g.test/v1", "protocol": "responses" }
+            }))
+            .expect("add");
+        scratch
+            .edit(json!({
+                "op": "setProviderModels",
+                "id": "g",
+                "models": [{ "id": "m1", "name": "Model One", "contextWindow": 128000 }]
+            }))
+            .expect("models");
+        scratch
+            .edit(json!({ "op": "setProvider", "id": "g" }))
+            .expect("switch");
+        assert!(scratch
+            .text()
+            .contains("model_catalog_json = \"lithe-models.json\""));
+        let answer = scratch.read();
+        assert_eq!(find(&answer, "g").expect("g")["models"], json!(["m1"]));
+        let catalog: Value =
+            serde_json::from_str(&fs::read_to_string(scratch.catalog()).expect("catalog"))
+                .expect("json");
+        assert_eq!(catalog["models"][0]["slug"], "m1");
+        assert_eq!(catalog["models"][0]["context_window"], 128000);
+        assert_eq!(catalog["providers"]["g"][0]["id"], "m1");
+        scratch
+            .edit(json!({ "op": "setProviderModels", "id": "g", "models": [] }))
+            .expect("empty");
+        assert_eq!(find(&scratch.read(), "g").expect("g")["models"], json!([]));
+        assert!(scratch.catalog().exists());
     }
 
     #[test]
@@ -2056,9 +2371,14 @@ env_http_headers = { "X-Org" = "GATEWAY_ORG", "X-Moved" = "GATEWAY_MOVED" }
 
         let before = scratch.text();
         let refused = |change: Value| {
-            edit(&json!({ "agentID": "codex",
-                "file": { "id": CONFIG, "staging": scratch.config(), "exists": true },
-                "change": change }))
+            edit(
+                &json!({ "agentID": "codex",
+                    "file": { "id": CONFIG, "staging": scratch.config(), "exists": true },
+                    "change": change }),
+                &Places {
+                    codex: Some(scratch.0.join("codex")),
+                },
+            )
             .map(|_| ())
             .map_err(|error| code(&error))
         };

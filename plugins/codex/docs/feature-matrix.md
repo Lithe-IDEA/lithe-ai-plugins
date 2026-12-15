@@ -342,7 +342,8 @@ Core 传 `toolCalls: true` 时（历史分页），工具消息带上实时 `too
   （`codex.providers.keyNotAllowed`）。用户自己已同时写了两者时，不涉及密钥的修改不拒。
 - 密钥明文写在 `config.toml`，插件不改文件权限；Core 改文件前的备份也会含密钥。
 - 模型清单只在用 OpenAI 自己的接口时列出；用别的供应商或换了 `openai_base_url` 时不列，Lithe 不限制设哪个模型。
-- 不读 `model_catalog_json` 指向的自定义清单；`models_cache.json` 比快照旧时不用。Codex 升级后要用 `scripts/model-catalog.mjs` 更新快照。
+- `models_cache.json` 比快照旧时不用。Codex 升级后要用 `scripts/model-catalog.mjs` 更新快照。
+- 激活全局供应商模型时按 magpie 的格式写 `$CODEX_HOME/lithe-models.json`（`providers` 保存每个供应商的模型，顶层 `models` 是 Codex 读的清单），并用自定义供应商时把 `config.toml` 的 `model_catalog_json` 设为 `lithe-models.json`。
 - Codex 没有能配置的模型菜单，不声明 `setModelMenu`；Lithe 里隐藏模型只影响 Lithe 自己的选择器。
 
 **最近验证**：2026-12-04，macOS（Apple Silicon），未发布工作区，固定 Core `53649830`。`cargo test --locked`、
