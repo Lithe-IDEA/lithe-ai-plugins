@@ -433,10 +433,16 @@ fn read_with_extras(params: &Value) -> Result<(Value, Option<Vec<models::Extra>>
     answer.insert("providers".into(), providers.into());
     // 预设只有协议预设，不列厂商或中转站。Claude Code 只说 Anthropic Messages，
     // 也不给协议起名字，所以只有这一个，不带协议、地址：由用户填端点，密钥
-    // 存进本插件的凭据（`listKeptBy: "lithe"` 的供应商不带密钥变量）。
+    // 存进本插件的凭据（`listKeptBy: "lithe"` 的供应商不带密钥变量）。`wire`
+    // 是 Lithe 的基础协议名，Lithe 全局供应商清单里说这个协议的供应商据此
+    // 出现在本插件的模型选择里。
     answer.insert(
         "presets".into(),
-        json!([{ "id": "anthropic-messages", "name": "Anthropic Messages" }]),
+        json!([{
+            "id": "anthropic-messages",
+            "name": "Anthropic Messages",
+            "wire": "anthropicMessages",
+        }]),
     );
     answer.insert("profiles".into(), json!([]));
     if signed_in {
@@ -1217,8 +1223,9 @@ mod tests {
         for preset in answer["presets"].as_array().map_or(&[][..], Vec::as_slice) {
             known(
                 preset,
-                &["id", "name", "baseUrl", "model", "keysUrl", "kind"],
+                &["id", "name", "baseUrl", "model", "keysUrl", "kind", "wire"],
             );
+            assert_eq!(preset["wire"], "anthropicMessages");
             let id = preset["id"].as_str().expect("id");
             assert!(provider_id(id) && preset_ids.insert(id.to_string()), "{id}");
             assert!(name_ok(preset["name"].as_str().expect("name")));
@@ -1444,7 +1451,11 @@ mod tests {
         // 只有 Anthropic Messages 这一个协议预设。
         assert_eq!(
             answer["presets"],
-            json!([{ "id": "anthropic-messages", "name": "Anthropic Messages" }])
+            json!([{
+                "id": "anthropic-messages",
+                "name": "Anthropic Messages",
+                "wire": "anthropicMessages",
+            }])
         );
         let text = answer.to_string();
         for secret in [

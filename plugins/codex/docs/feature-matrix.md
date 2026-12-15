@@ -308,7 +308,7 @@ Core 传 `toolCalls: true` 时（历史分页），工具消息带上实时 `too
 - 每个非内置供应商回答 `keySet`（`experimental_bearer_token` 非空）；
 - 请求头（`editsHeaders`）：读取回答 `headers`（写了值的标 `valueSet`，取自环境变量的带 `variable`）；加、改供应商带上 `headers` 时，
   给了值的写进 `http_headers`、同名的 `env_http_headers` 去掉，没给值的留着，没列出的删掉，没有这个请求头时拒绝（`codex.providers.unknownHeader`）；
-- 预设 `presets` 只有一个协议预设 `openai-responses`（Codex 只说 Responses），不列厂商或中转站；
+- 预设 `presets` 只有一个协议预设 `openai-responses`（Codex 只说 Responses），不列厂商或中转站；带基础协议名 `wire: "responses"`，全局供应商据此匹配（Lithe-core-rust#355）；
 - `codex.providers.probe`（`probes`：`fetchModels`、`testConnection`）：用户要求时 `GET <base_url>/models` 或向 `<base_url>/responses`
   发 `{model, input: "ping", max_output_tokens: 16, store: false}`，密钥按 Codex 的次序找，不跟随重定向，按状态码归类，只回答分类、状态码、
   服务器的错误代码和耗时；`openai` 没填密钥、Bedrock、Vertex AI 和别的协议回答 `unsupported`，要变量里的密钥而变量没设回答 `noKey`，都不发请求；

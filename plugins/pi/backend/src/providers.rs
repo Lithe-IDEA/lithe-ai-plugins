@@ -141,16 +141,30 @@ pub(crate) fn identifier(name: &str) -> bool {
 
 /// The presets Lithe offers when the user adds a provider: one for each basic
 /// protocol Pi speaks, by pi-ai 1.8.0's `KnownApi` names, without an address
-/// or a key, which the user gives. No vendor or relay is listed.
+/// or a key, which the user gives. No vendor or relay is listed. `wire` is
+/// Lithe's base protocol name: a provider in Lithe's global provider library
+/// that speaks one of them shows in this agent's model picker by it.
 fn presets() -> Vec<Value> {
     [
-        ("openai-completions", "OpenAI Chat Completions"),
-        ("openai-responses", "OpenAI Responses"),
-        ("anthropic-messages", "Anthropic Messages"),
-        ("google-generative-ai", "Google Gemini"),
+        (
+            "openai-completions",
+            "OpenAI Chat Completions",
+            "chatCompletions",
+        ),
+        ("openai-responses", "OpenAI Responses", "responses"),
+        (
+            "anthropic-messages",
+            "Anthropic Messages",
+            "anthropicMessages",
+        ),
+        (
+            "google-generative-ai",
+            "Google Gemini",
+            "geminiGenerateContent",
+        ),
     ]
     .into_iter()
-    .map(|(api, name)| json!({ "id": api, "name": name, "protocol": api }))
+    .map(|(api, name, wire)| json!({ "id": api, "name": name, "protocol": api, "wire": wire }))
     .collect()
 }
 
@@ -958,7 +972,14 @@ mod tests {
         // provider ID rule, unique, a name, and a protocol Pi takes.
         let mut preset_ids = std::collections::BTreeSet::new();
         for preset in answer["presets"].as_array().map_or(&[][..], Vec::as_slice) {
-            known(preset, &["id", "name", "protocol"]);
+            known(preset, &["id", "name", "protocol", "wire"]);
+            assert!([
+                "chatCompletions",
+                "responses",
+                "anthropicMessages",
+                "geminiGenerateContent"
+            ]
+            .contains(&preset["wire"].as_str().expect("wire")));
             let id = preset["id"].as_str().expect("id");
             assert!(identifier(id) && preset_ids.insert(id.to_string()), "{id}");
             assert!(!preset["name"].as_str().expect("name").is_empty());

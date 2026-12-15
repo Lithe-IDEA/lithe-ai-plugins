@@ -377,9 +377,16 @@ fn header_answers(entry: &Value) -> Vec<Value> {
 }
 
 /// 预设：Codex 只说 OpenAI Responses 协议，所以只有这一个协议预设，不带
-/// 地址，由用户填自己的端点。不列厂商或中转站。
+/// 地址，由用户填自己的端点。不列厂商或中转站。`wire` 是 Lithe 的基础协议
+/// 名，Lithe 全局供应商清单里说 Responses 的供应商据此出现在本插件的模型
+/// 选择里。
 pub(crate) fn presets() -> Vec<Value> {
-    vec![json!({ "id": "openai-responses", "name": "OpenAI Responses", "protocol": RESPONSES })]
+    vec![json!({
+        "id": "openai-responses",
+        "name": "OpenAI Responses",
+        "protocol": RESPONSES,
+        "wire": "responses",
+    })]
 }
 
 /// 用户配置的供应商显示的名字：`name`，没写或不合规则时用 ID。
@@ -1181,6 +1188,7 @@ mod tests {
             "keyOptional",
             "headerNames",
             "keysUrl",
+            "wire",
         ];
         let optional = |key: &str, valid: &dyn Fn(&str) -> bool| match &preset[key] {
             Value::Null => true,
@@ -1345,6 +1353,7 @@ mod tests {
         let mut preset_ids = BTreeSet::new();
         for preset in presets {
             assert!(preset_ok(preset), "{preset}");
+            assert_eq!(preset["wire"], "responses");
             assert!(preset_ids.insert(preset["id"].as_str().expect("id").to_string()));
         }
         known(
@@ -1835,7 +1844,12 @@ env_http_headers = { "X-Org" = "GATEWAY_ORG", "X-Moved" = "GATEWAY_MOVED" }
         // 读回答带上 Codex 唯一的协议预设。
         assert_eq!(
             scratch.read()["presets"],
-            json!([{ "id": "openai-responses", "name": "OpenAI Responses", "protocol": "responses" }])
+            json!([{
+                "id": "openai-responses",
+                "name": "OpenAI Responses",
+                "protocol": "responses",
+                "wire": "responses",
+            }])
         );
     }
 
