@@ -40,6 +40,9 @@ pub const EDIT: &str = "codex.configuration.edit";
 pub const CONFIG: &str = "config";
 /// The file ID of `hooks.json`.
 pub const HOOKS: &str = "hooks";
+/// The file ID of the model catalog Lithe writes for Codex's
+/// `model_catalog_json`.
+pub const CATALOG: &str = "catalog";
 
 /// The events Codex runs hooks for, as its hook files name them.
 pub const EVENTS: [&str; 14] = [
@@ -293,6 +296,29 @@ pub(crate) fn check_agent(params: &Value) -> Result<(), FunctionError> {
     }
 }
 
+/// The declared file with `id` among `{files: [{id, path, exists}]}`.
+pub(crate) fn given_named(params: &Value, wanted: &str) -> Result<Option<Given>, FunctionError> {
+    let files = params["files"].as_array().ok_or_else(invalid_params)?;
+    let mut found = None;
+    for file in files {
+        let (Some(id), Some(path), Some(exists)) = (
+            file["id"].as_str(),
+            file["path"].as_str(),
+            file["exists"].as_bool(),
+        ) else {
+            return Err(invalid_params());
+        };
+        let path = PathBuf::from(path);
+        if !path.is_absolute() {
+            return Err(invalid_params());
+        }
+        if id == wanted && found.replace(Given { path, exists }).is_some() {
+            return Err(invalid_params());
+        }
+    }
+    Ok(found)
+}
+
 /// `config` and `hooks` of `{files: [{id, path, exists}]}`.
 pub(crate) fn given_files(params: &Value) -> Result<(Option<Given>, Option<Given>), FunctionError> {
     let files = params["files"].as_array().ok_or_else(invalid_params)?;
@@ -312,6 +338,7 @@ pub(crate) fn given_files(params: &Value) -> Result<(Option<Given>, Option<Given
         let slot = match id {
             CONFIG => &mut config,
             HOOKS => &mut hooks,
+            CATALOG => continue,
             _ => return Err(unknown_file()),
         };
         if slot.replace(Given { path, exists }).is_some() {

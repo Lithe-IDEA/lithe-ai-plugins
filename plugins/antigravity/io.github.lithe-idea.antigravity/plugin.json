@@ -156,7 +156,8 @@
             "updateProvider",
             "removeProvider",
             "setProvider",
-            "setModel"
+            "setModel",
+            "setProviderModels"
           ],
           "listKeptBy": "lithe",
           "probe": "antigravity.providers.probe",

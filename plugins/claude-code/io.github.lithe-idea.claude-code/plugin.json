@@ -177,7 +177,8 @@
             "setModel",
             "setEffort",
             "setSpeed",
-            "setModelMenu"
+            "setModelMenu",
+            "setProviderModels"
           ],
           "listKeptBy": "lithe",
           "probe": "claude.providers.probe",

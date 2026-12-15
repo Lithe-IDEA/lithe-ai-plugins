@@ -74,7 +74,9 @@ fn backend() -> Result<Backend, SdkError> {
         .function(providers::READ, |params, _| {
             providers::read(&params, &configuration::Places::of_this_user())
         })?
-        .function(providers::EDIT, |params, _| providers::edit(&params))?
+        .function(providers::EDIT, |params, _| {
+            providers::edit(&params, &configuration::Places::of_this_user())
+        })?
         // Core calls it only when the user asks to list models or test a
         // provider; nothing of the request or the answer is logged.
         .function(probe::FUNCTION, |params, context| {
@@ -164,7 +166,14 @@ mod tests {
             .iter()
             .map(|file| file["id"].as_str().expect("file ID"))
             .collect();
-        assert_eq!(files, [configuration::CONFIG, configuration::HOOKS]);
+        assert_eq!(
+            files,
+            [
+                configuration::CONFIG,
+                configuration::HOOKS,
+                configuration::CATALOG
+            ]
+        );
         assert_eq!(library["read"], configuration::READ);
         assert_eq!(library["edit"], configuration::EDIT);
         // 模型与供应商的函数和修改也是后端处理的那些。

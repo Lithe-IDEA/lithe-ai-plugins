@@ -10,3 +10,4 @@
 | 资源库（指令、技能、MCP `url`/`serverUrl` 与开关、命名分组 Hooks，读写按 Core `litheAgentConfiguration` 契约） | 已实现 | 已实现（未在 VM 实测） | `backend/src/configuration.rs`；按本机 `agy 1.5.29` 内置文档与真实 `mcp_config.json`/`hooks.json` 核对 | 2026-12-12 |
 | 输入框补全（`/` 命令；`$`/`¥` 技能与 MCP 服务器） | 已实现 | 已实现（未在 VM 实测） | `backend/src/translate.rs`, `backend/src/composer.rs`, `backend/src/configuration.rs` | 2026-12-12 |
 | 模型与自定义 Gemini 兼容供应商管理及探测 | 已实现 | 已实现（未在 VM 实测） | `backend/src/providers.rs`, `backend/src/probe.rs` | 2026-12-06 |
+| 全局供应商（Gemini 协议） | 已实现 | 已实现（未在 VM 实测） | `backend/src/providers.rs`（协议预设带 `wire: "geminiGenerateContent"`，`read` 的 `presets` 报告它）；Lithe 全局供应商清单里 Gemini 协议的供应商据此出现在本 Agent 的模型选择里，选中时由 Core 调 `addProvider`/`updateProvider`、`setProvider`、`setModel` 写入 `customModelsConfig`（`customModels` 对象，激活的模型各一条 `lithe/<模型>`，保留用户自己的条目）、密钥和模型；声明 `setProviderModels` 接收激活清单 | 2026-12-15 |

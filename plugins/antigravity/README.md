@@ -4,9 +4,16 @@
 在 Lithe 里通过官方 `agy acp`（Agent Client Protocol v1）流式对话、审批工具调用、切换模型/推理强度/模式和查看计划；
 在终端里运行 `agy` 与继续会话；把本机 `transcript.jsonl`（并用只读方式从 `conversation_summaries.db` 补全标题、工作目录与父子线程）交给 Lithe 统计用量、历史与全文搜索；
 在 Lithe 资源库读写 `~/.gemini/config/mcp_config.json`（`serverUrl`）和 `~/.gemini/config/hooks.json`；
-在 AI 管理窗口管理自定义 Gemini 兼容端点（`modelProvider: "gemini"` + `customModelsConfig`）。
+在 AI 管理窗口管理自定义 Gemini 兼容端点（`modelProvider: "gemini"` + `customModelsConfig`）；全局供应商激活的模型按 magpie 写进 `customModelsConfig.customModels` 对象（键 `lithe/<模型 ID>`，值为 `apiProvider: "API_PROVIDER_GOOGLE_GEMINI"` 和 `modelName: "gemini-api://<地址>/models/<模型>"`，用户自己的条目保留），当前模型写对应的 `lithe/` 键，读回时去掉前缀报告模型 ID；清单支持 `setProviderModels`；
+协议预设带 Lithe 的基础协议名 `wire: "geminiGenerateContent"`，Lithe 全局供应商清单里说 Gemini 协议的供应商据此出现在本 Agent 的模型选择里（[Lithe-core-rust#355](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/355)）。
 
 插件不携带 `agy` 本体，直接调用用户本机已安装的 `agy`。
+
+## 供应商菜单的写入与核对
+
+- Core 维护激活清单，插件只把它投影到 `settings.json`。正在用的供应商收到 `updateProvider` 时，省略 `provider.models` 保留原菜单（地址变化时只改托管行的端点），显式 `[]` 删除托管行。`setProviderModels` 接受 `{id}` 行。同步菜单不覆盖当前模型，也不自动选择首项或默认模型；显式 `setModel` 选择托管模型时写对应的 `lithe/` 键。
+- `antigravity.providers.read` 每次从实际 `customModelsConfig.customModels` 读取。`providers` 中与 `provider.id` 匹配的行以 `models` 返回当前端点的 `lithe/<ID>` 字符串 ID 列表（去掉 `lithe/`，没有时为 `[]`）。只算键和 Gemini `modelName` 一致的托管项；顶层 `models` 仍可包含用户标签。清空后若没有自定义端点可读，当前行是内置 Gemini API，不虚构自定义地址或模型。
+- 保留用户条目和同级设置。旧数组仍可读取，不会被对象覆盖；无法安全投影非空清单时拒绝修改。
 
 ## 隐私与账号安全
 

@@ -14,6 +14,10 @@
 //! are not listed. Keys are write-only: a read reports only `keySet`, and
 //! `auth.json`, where Pi keeps signed-in credentials, is never opened.
 //!
+//! Each provider reports the IDs its `models` lists, and `setProviderModels`
+//! makes that list exactly the models Core gives: the global models the user
+//! activated for Pi, which Pi's own model switch then offers.
+//!
 //! The models of a custom provider in use, the thinking levels Pi offers and
 //! the one it starts with are reported, and the level set in
 //! `settings.json`, as `models.rs` describes.
@@ -41,10 +45,11 @@ pub const EDIT: &str = "pi.providers.edit";
 /// The changes the manifest declares; the tests check the manifest lists
 /// exactly these.
 #[cfg(test)]
-pub const OPERATIONS: [&str; 6] = [
+pub const OPERATIONS: [&str; 7] = [
     "addProvider",
     "updateProvider",
     "removeProvider",
+    "setProviderModels",
     "setModel",
     "setEffort",
     "setProvider",
@@ -53,6 +58,10 @@ pub const OPERATIONS: [&str; 6] = [
 /// Core's limits on the answer.
 const MAX_PROVIDERS: usize = 64;
 const MAX_NAMES: usize = 64;
+/// Core's limits on the models listed under a provider and on a context
+/// window.
+const MAX_LISTED: usize = 512;
+const MAX_CONTEXT_WINDOW: u64 = 1_000_000_000;
 /// Core's limits on a key and a model name.
 const MAX_KEY: usize = 1024;
 const MAX_MODEL: usize = 128;
@@ -322,6 +331,24 @@ fn provider_answer(id: &str, entry: &Map<String, Value>) -> Value {
     if !headers.is_empty() {
         provider.insert("headerNames".into(), headers.into());
     }
+    // The IDs `models` lists, each once in the order first listed, so Core
+    // can tell which of its models the entry offers.
+    if let Some(definitions) = entry.get("models").and_then(Value::as_array) {
+        let mut ids: Vec<Value> = Vec::new();
+        for id in definitions
+            .iter()
+            .filter_map(|definition| definition.get("id").and_then(Value::as_str))
+            .filter(|id| model_name(id))
+        {
+            if ids.len() == MAX_LISTED {
+                break;
+            }
+            if !ids.iter().any(|known| known == id) {
+                ids.push(id.into());
+            }
+        }
+        provider.insert("models".into(), ids.into());
+    }
     provider.insert("source".into(), json!({ "layer": "user", "file": MODELS }));
     Value::Object(provider)
 }
@@ -418,7 +445,7 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
     let change = &params["change"];
     let op = change["op"].as_str().ok_or_else(invalid_change)?;
     let target = match op {
-        "addProvider" | "updateProvider" | "removeProvider" => MODELS,
+        "addProvider" | "updateProvider" | "removeProvider" | "setProviderModels" => MODELS,
         "setModel" | "setEffort" | "setProvider" => SETTINGS,
         _ => return Err(invalid_change()),
     };
@@ -437,6 +464,7 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
         "addProvider" => add_provider(&mut root, change)?,
         "updateProvider" => update_provider(&mut root, change)?,
         "removeProvider" => remove_provider(&mut root, change)?,
+        "setProviderModels" => set_provider_models(&mut root, change)?,
         "setModel" => {
             let model = change["model"]
                 .as_str()
@@ -637,6 +665,102 @@ fn update_provider(root: &mut Map<String, Value>, change: &Value) -> Result<bool
     set_key(entry, change, provider)?;
     set_model(entry, provider)?;
     Ok(*entry != before)
+}
+
+/// One model a `setProviderModels` lists: its ID, and the name and context
+/// window to give it when the change has them.
+fn listed_model(model: &Value) -> Result<(&str, Option<&str>, Option<u64>), FunctionError> {
+    let model = model.as_object().ok_or_else(invalid_change)?;
+    if model
+        .keys()
+        .any(|key| !matches!(key.as_str(), "id" | "name" | "contextWindow"))
+    {
+        return Err(invalid_change());
+    }
+    let id = model
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| model_name(id))
+        .ok_or_else(invalid_change)?;
+    let name = match model.get("name") {
+        None => None,
+        Some(Value::String(name)) if model_name(name) => Some(name.as_str()),
+        Some(_) => return Err(invalid_change()),
+    };
+    let window = match model.get("contextWindow") {
+        None => None,
+        Some(tokens) => Some(
+            tokens
+                .as_u64()
+                .filter(|tokens| (1..=MAX_CONTEXT_WINDOW).contains(tokens))
+                .ok_or_else(invalid_change)?,
+        ),
+    };
+    Ok((id, name, window))
+}
+
+/// Makes a provider's `models` exactly the models the change lists, in its
+/// order. A model already listed keeps its other fields, the definition Pi
+/// uses where the ID is listed twice; one no longer listed is removed.
+fn set_provider_models(
+    root: &mut Map<String, Value>,
+    change: &Value,
+) -> Result<bool, FunctionError> {
+    let id = change["id"]
+        .as_str()
+        .filter(|id| identifier(id))
+        .ok_or_else(invalid_change)?;
+    let wanted = change["models"].as_array().ok_or_else(invalid_change)?;
+    if wanted.len() > MAX_LISTED {
+        return Err(invalid_change());
+    }
+    let mut models = Vec::with_capacity(wanted.len());
+    for model in wanted {
+        let model = listed_model(model)?;
+        if models.iter().any(|(known, _, _)| *known == model.0) {
+            return Err(invalid_change());
+        }
+        models.push(model);
+    }
+    let entry = providers_mut(root)?
+        .get_mut(id)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(unknown_provider)?;
+    let before = entry.get("models").cloned();
+    let kept = match &before {
+        None => Vec::new(),
+        Some(Value::Array(kept)) => kept.clone(),
+        Some(_) => return Err(invalid_file()),
+    };
+    let list: Vec<Value> = models
+        .into_iter()
+        .map(|(id, name, window)| {
+            let mut definition = kept
+                .iter()
+                .rev()
+                .filter_map(Value::as_object)
+                .find(|definition| definition.get("id").and_then(Value::as_str) == Some(id))
+                .cloned()
+                .unwrap_or_else(|| {
+                    let mut definition = Map::new();
+                    definition.insert("id".into(), id.into());
+                    definition
+                });
+            if let Some(name) = name {
+                definition.insert("name".into(), name.into());
+            }
+            if let Some(window) = window {
+                definition.insert("contextWindow".into(), window.into());
+            }
+            Value::Object(definition)
+        })
+        .collect();
+    let list = Value::Array(list);
+    if before.as_ref() == Some(&list) {
+        return Ok(false);
+    }
+    entry.insert("models".into(), list);
+    Ok(true)
 }
 
 fn remove_provider(root: &mut Map<String, Value>, change: &Value) -> Result<bool, FunctionError> {
@@ -997,6 +1121,18 @@ mod tests {
             let id = provider["id"].as_str().expect("provider ID");
             assert!(identifier(id) && !providers.contains(&id), "{id}");
             providers.push(id);
+            if let Some(listed) = provider.get("models") {
+                let listed: Vec<&str> = listed
+                    .as_array()
+                    .expect("provider models")
+                    .iter()
+                    .map(|model| model.as_str().expect("provider model"))
+                    .collect();
+                assert!(listed.len() <= 512);
+                for (index, model) in listed.iter().enumerate() {
+                    assert!(model_name(model) && !listed[..index].contains(model));
+                }
+            }
         }
         let efforts: Vec<&str> = answer["efforts"]
             .as_array()
@@ -1431,6 +1567,143 @@ mod tests {
             fs::read_to_string(scratch.models()).expect("models"),
             "{\n  \"providers\": {\n    \"b\": {},\n    \"c\": {}\n  }\n}\n"
         );
+    }
+
+    #[test]
+    fn a_provider_lists_exactly_the_models_a_change_gives_in_its_order() {
+        let scratch = Scratch::new();
+        fs::write(
+            scratch.models(),
+            r#"{"providers":{
+                "lab":{"baseUrl":"https://lab.example.test/v1","api":"openai-completions",
+                       "models":[{"id":"old"},{"id":"keep","reasoning":true,"name":"Mine"},
+                                 {"id":"keep","reasoning":true,"name":"Used","maxTokens":8}]},
+                "other":{"models":[{"id":"x"}]}
+            }}"#,
+        )
+        .expect("models");
+        let set = |models: Value| {
+            scratch
+                .edit(
+                    MODELS,
+                    &scratch.models(),
+                    json!({ "op": "setProviderModels", "id": "lab", "models": models }),
+                )
+                .expect("models")["changed"]
+                == true
+        };
+        assert!(set(json!([
+            { "id": "new", "name": "New", "contextWindow": 200000 },
+            { "id": "keep", "contextWindow": 64000 },
+        ])));
+        let file = text(&scratch.models());
+        // The definition Pi uses for a twice-listed ID keeps its fields; the
+        // name the change gives replaces the old one only where given.
+        assert_eq!(
+            file["providers"]["lab"]["models"],
+            json!([
+                { "id": "new", "name": "New", "contextWindow": 200000 },
+                { "id": "keep", "reasoning": true, "name": "Used", "maxTokens": 8,
+                  "contextWindow": 64000 },
+            ])
+        );
+        assert_eq!(file["providers"]["other"]["models"], json!([{ "id": "x" }]));
+        let answer = read(&scratch.params()).expect("read");
+        check_snapshot(&answer);
+        assert_eq!(provider(&answer, "lab")["models"], json!(["new", "keep"]));
+        assert_eq!(provider(&answer, "other")["models"], json!(["x"]));
+
+        // The same list again changes nothing.
+        assert!(!set(json!([
+            { "id": "new", "name": "New", "contextWindow": 200000 },
+            { "id": "keep", "contextWindow": 64000 },
+        ])));
+        // An empty list keeps the provider, which Pi accepts with no models.
+        assert!(set(json!([])));
+        let file = text(&scratch.models());
+        assert_eq!(file["providers"]["lab"]["models"], json!([]));
+        assert_eq!(file["providers"]["lab"]["api"], "openai-completions");
+        let answer = read(&scratch.params()).expect("read");
+        assert_eq!(provider(&answer, "lab")["models"], json!([]));
+    }
+
+    #[test]
+    fn a_provider_without_models_reports_none_and_twice_listed_ids_once() {
+        let scratch = Scratch::new();
+        fs::write(
+            scratch.models(),
+            r#"{"providers":{
+                "bare":{"baseUrl":"https://bare.example.test/v1"},
+                "twice":{"models":[{"id":"a"},{"id":"b"},{"id":"a"},{"id":" bad"},{"name":"x"}]}
+            }}"#,
+        )
+        .expect("models");
+        let answer = read(&scratch.params()).expect("read");
+        check_snapshot(&answer);
+        assert!(provider(&answer, "bare").get("models").is_none());
+        assert_eq!(provider(&answer, "twice")["models"], json!(["a", "b"]));
+    }
+
+    #[test]
+    fn a_wrong_list_of_provider_models_is_refused_and_nothing_is_written() {
+        let scratch = Scratch::new();
+        let original = r#"{"providers":{"lab":{"models":[{"id":"a"}]},"odd":{"models":{}}}}"#;
+        fs::write(scratch.models(), original).expect("models");
+        let refused = |change: Value| error_code(scratch.edit(MODELS, &scratch.models(), change));
+        let models =
+            |models: Value| json!({ "op": "setProviderModels", "id": "lab", "models": models });
+        for wrong in [
+            json!([{ "id": "a" }, { "id": "a" }]),
+            json!([{ "id": "" }]),
+            json!([{ "id": "a", "contextWindow": 0 }]),
+            json!([{ "id": "a", "contextWindow": 1_000_000_001u64 }]),
+            json!([{ "id": "a", "name": " padded" }]),
+            json!([{ "id": "a", "reasoning": true }]),
+            json!(["a"]),
+            json!({}),
+        ] {
+            assert_eq!(
+                refused(models(wrong.clone())),
+                "pi.providers.invalidChange",
+                "{wrong}"
+            );
+        }
+        assert_eq!(
+            refused(json!({ "op": "setProviderModels", "id": "none", "models": [] })),
+            "pi.providers.unknownProvider"
+        );
+        assert_eq!(
+            refused(json!({ "op": "setProviderModels", "id": "odd", "models": [] })),
+            "pi.providers.invalidFile"
+        );
+        assert_eq!(
+            error_code(scratch.edit(SETTINGS, &scratch.settings(), models(json!([])))),
+            "pi.providers.wrongFile"
+        );
+        assert_eq!(
+            fs::read_to_string(scratch.models()).expect("models"),
+            original
+        );
+    }
+
+    #[test]
+    fn provider_models_set_in_a_commented_models_json_keep_its_comments() {
+        let scratch = Scratch::new();
+        fs::write(scratch.models(), COMMENTED).expect("models");
+        scratch
+            .edit(
+                MODELS,
+                &scratch.models(),
+                json!({ "op": "setProviderModels", "id": "lab",
+                        "models": [{ "id": "thinker" }, { "id": "g1", "name": "G1" }] }),
+            )
+            .expect("models");
+        let written = fs::read_to_string(scratch.models()).expect("models");
+        assert!(written.contains("// Providers I run myself."), "{written}");
+        assert!(written.contains("// the lab proxy"), "{written}");
+        assert!(written.contains("// retired soon"), "{written}");
+        let answer = read(&scratch.params()).expect("read");
+        assert_eq!(provider(&answer, "lab")["models"], json!(["thinker", "g1"]));
     }
 
     /// Reads this computer's Pi configuration and prints only counts: the

@@ -34,7 +34,7 @@ Core 启动和回收进程，用户自己的提示、对话框回答和设置选
 | 回合中补充输入 | 支持 | 回合进行中发送的内容交给 Pi 的 `steer`；Pi 接受后才显示为已接受 |
 | 执行命令 | 支持 | Core 支持时，`bash`、`powershell`、`shell` 等执行类工具的命令行随工具调用显示 |
 | 模型与思考等级 | 支持 | 模型列表来自 `get_available_models`，思考等级来自 `get_available_thinking_levels` |
-| 模型与供应商 | 支持 | 读写 `models.json` 里的自定义供应商，以及 `settings.json` 里的默认模型和默认供应商；密钥只写入，不回显。`models.json` 的 `//` 注释和尾逗号照 Pi 的规则读取，修改时保留（见“配置文件的写法”）。加供应商时有四个协议预设：OpenAI Chat Completions（`openai-completions`）、OpenAI Responses（`openai-responses`）、Anthropic Messages（`anthropic-messages`）、Google Gemini（`google-generative-ai`），地址和密钥由用户填；不列厂商或中转站。每个预设带 Lithe 的基础协议名 `wire`（`chatCompletions`、`responses`、`anthropicMessages`、`geminiGenerateContent`），Lithe 全局供应商清单里说同一协议的供应商据此出现在本插件的模型选择里（Lithe-core-rust#355）。用户要求时，插件替他列出供应商提供的模型，或按供应商的协议发一个最小的请求试连接，只回答结果分类、状态码和服务器的错误代码（见“已知限制”） |
+| 模型与供应商 | 支持 | 读写 `models.json` 里的自定义供应商，以及 `settings.json` 里的默认模型和默认供应商；密钥只写入，不回显。`models.json` 的 `//` 注释和尾逗号照 Pi 的规则读取，修改时保留（见“配置文件的写法”）。加供应商时有四个协议预设：OpenAI Chat Completions（`openai-completions`）、OpenAI Responses（`openai-responses`）、Anthropic Messages（`anthropic-messages`）、Google Gemini（`google-generative-ai`），地址和密钥由用户填；不列厂商或中转站。每个预设带 Lithe 的基础协议名 `wire`（`chatCompletions`、`responses`、`anthropicMessages`、`geminiGenerateContent`），Lithe 全局供应商清单里说同一协议的供应商据此出现在本插件的模型选择里（Lithe-core-rust#355）。用户在 Lithe 里为 Pi 激活全局供应商的模型时，Core 先加上或更新该供应商在 `models.json` 里的条目，再用 `setProviderModels` 把条目的 `models` 改成激活的那些模型（按激活顺序；已有模型保留它的其他字段，没激活的删掉；全部取消时留下空的 `models` 和条目本身），Pi 自己的模型切换也就只列这些；读取时每个供应商报告它 `models` 里的模型 ID（Lithe-core-rust#356）。用户要求时，插件替他列出供应商提供的模型，或按供应商的协议发一个最小的请求试连接，只回答结果分类、状态码和服务器的错误代码（见“已知限制”） |
 | 模型列表 | 部分 | 默认供应商是 `models.json` 里的自定义供应商时，列出它的模型、各自可用的思考等级和上下文长度；内置供应商不列（见“已知限制”） |
 | 默认思考等级 | 支持 | 读写 `settings.json` 的 `defaultThinkingLevel`，模型有自己的 `modelThinkingLevels` 条目时读写该条目 |
 | 速度 | 不适用 | Pi 没有速度设置 |
@@ -174,7 +174,8 @@ Lithe 读取服务器名、命令、参数、URL，以及 stdio 服务器 `env` 
 | `mcp.json` | 严格 JSON | 整体重写 |
 
 三个文件开头的 UTF-8 BOM 都被 Pi 忽略，插件读取时同样跳过，写回时保留。整体重写沿用原文件空格缩进的
-宽度、换行符（`\n` 或 `\r\n`）、有无末尾换行和键的顺序。
+宽度、换行符（`\n` 或 `\r\n`）、有无末尾换行和键的顺序。字符串里不必转义的 `\uXXXX`（如别的工具写的 `\u0026`）
+写回为字符本身，Pi 读到的值不变。
 
 带注释或尾逗号的 `models.json` 这样修改：
 
@@ -183,6 +184,8 @@ Lithe 读取服务器名、命令、参数、URL，以及 stdio 服务器 `env` 
   其他注释原样保留。
 - 设置供应商的模型会把新模型插到 `models` 最前面；紧跟在 `[` 后面同一行的注释会落到新模型之后，
   文字不变。
+- 激活的模型写进 `models` 时，留下的模型保持原位，去掉的模型连同写在它里面和它那一行末尾的注释一起删除，
+  新模型插到它在激活顺序里的位置；留下的模型换了先后次序时整个列表重写，里面的注释保不住，于是拒绝。
 - 改完后插件按 Pi 的方式重新解析：结果与这次修改不完全一致（例如文件里有重复的键，Pi 只认最后一个），
   或别处的注释会丢失时，不写文件，返回 `pi.providers.commentsNotKept`。
 
@@ -196,6 +199,9 @@ Lithe 读取服务器名、命令、参数、URL，以及 stdio 服务器 `env` 
   （[#267](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/267)、[#276](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/276)）、回答 CLI 最新版本的 `latestVersion`
   和安装说明页 `install.url`（[#268](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/268)；Pi 问 `https://pi.dev/api/latest-version`，设了 `PI_OFFLINE` 时不问），以及斜杠命令
   （[#273](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/273)）。以上能力均已包含在 Lithe 桌面端 `desktop-v0.8.27` 及更新版本中（`0.8.27` 固定 Core `ea8bf0d7`）；较早的桌面端会拒绝 0.0.2 的清单。
+- 清单声明 `setProviderModels`（`agents` 0 内的补充），后端改为固定 Core 提交
+  `1ff89f87c32d2a09d4cacc83a0b156098246ce27`（[#356](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/356)，合入后换成合入提交）；
+  不认识这个操作的旧版 Core 会拒绝清单，需要搭配含 #356 的 Lithe 桌面端。
 - Pi 1.7.0 的 RPC 协议。插件使用 `get_state`、`get_available_models`、`set_model`、
   `get_available_thinking_levels`、`set_thinking_level`、`prompt`、`steer`、`abort` 和扩展 UI 响应。
 - Pi 1.8.0 的 `models.json` 和 `settings.json`：模型列表、思考等级的取值和优先级、内置供应商 ID
