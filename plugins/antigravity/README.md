@@ -9,6 +9,12 @@
 
 插件不携带 `agy` 本体，直接调用用户本机已安装的 `agy`。
 
+## 供应商菜单的写入与核对
+
+- Core 维护激活清单，插件只把它投影到 `settings.json`。正在用的供应商收到 `updateProvider` 时，省略 `provider.models` 保留原菜单（地址变化时只改托管行的端点），显式 `[]` 删除托管行。`setProviderModels` 接受 `{id}` 行。同步菜单不覆盖当前模型，也不自动选择首项或默认模型；显式 `setModel` 选择托管模型时写对应的 `lithe/` 键。
+- `antigravity.providers.read` 每次从实际 `customModelsConfig.customModels` 读取。`providers` 中与 `provider.id` 匹配的行以 `models` 返回当前端点的 `lithe/<ID>` 字符串 ID 列表（去掉 `lithe/`，没有时为 `[]`）。只算键和 Gemini `modelName` 一致的托管项；顶层 `models` 仍可包含用户标签。清空后若没有自定义端点可读，当前行是内置 Gemini API，不虚构自定义地址或模型。
+- 保留用户条目和同级设置。旧数组仍可读取，不会被对象覆盖；无法安全投影非空清单时拒绝修改。
+
 ## 隐私与账号安全
 
 - **绝不接触谷歌账号凭据**：不读取、不修改、不拷贝 `~/.gemini/antigravity-cli/antigravity-oauth-token`、`~/.gemini/oauth_creds.json`、`~/.gemini/google_accounts.json` 或系统钥匙串中的 Google 登录条目；不自动执行 `--login`；不调用任何未公开的 Google 内部接口。

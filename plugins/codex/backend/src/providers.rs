@@ -461,11 +461,18 @@ pub fn read(params: &Value, places: &Places) -> Result<Value, FunctionError> {
     check_agent(params)?;
     let (config_file, _) = given_files(params)?;
     let catalog_file = given_named(params, CATALOG)?;
-    let provider_models = catalog_provider_models(catalog_file.as_ref());
     let config = match &config_file {
         Some(file) if file.exists => user_config(&file.path)?,
         _ => Value::Object(Map::new()),
     };
+    // Core may pass a staged catalog for read-back. Do not report a stale
+    // nonempty projection as usable when another catalog takes precedence.
+    let projection = catalog_file
+        .as_ref()
+        .filter(|file| file.exists)
+        .and_then(|file| read_catalog(&file.path).ok().flatten())
+        .unwrap_or_default();
+    let foreign = config.get(CATALOG_KEY).is_some_and(|v| v != CATALOG_FILE);
     let configured = config["model_providers"].as_object();
     let user = json!({ "layer": "user", "file": CONFIG });
     let mut environment = BTreeSet::new();
@@ -511,8 +518,10 @@ pub fn read(params: &Value, places: &Places) -> Result<Value, FunctionError> {
         }
         let name = user_provider_name(id, entry);
         let mut answer = provider_answer(id, &name, entry, false, &mut environment);
-        if let Some(models) = provider_models.get(id) {
-            answer["models"] = models.clone();
+        if let Some(models) = projection["providers"][id].as_array() {
+            if !foreign || models.is_empty() {
+                answer["models"] = models.iter().map(|model| model["id"].clone()).collect();
+            }
         }
         providers.push(answer);
     }
@@ -825,44 +834,10 @@ impl Change {
             Some("setProviderModels") => {
                 only(&["id", "models"])?;
                 let id = id()?;
-                let models = change["models"].as_array().ok_or_else(invalid_params)?;
-                if models.len() > 512 {
-                    return Err(invalid_params());
-                }
-                let mut seen = BTreeSet::new();
-                for model in models {
-                    let object = model.as_object().ok_or_else(invalid_params)?;
-                    if object
-                        .keys()
-                        .any(|key| !["id", "name", "contextWindow"].contains(&key.as_str()))
-                    {
-                        return Err(invalid_params());
-                    }
-                    let model_id = model["id"]
-                        .as_str()
-                        .filter(|id| model_id_ok(id))
-                        .ok_or_else(invalid_params)?;
-                    if !seen.insert(model_id.to_string()) {
-                        return Err(invalid_params());
-                    }
-                    if let Some(name) = model.get("name") {
-                        if !name.is_null() && !name.as_str().is_some_and(name_ok) {
-                            return Err(invalid_params());
-                        }
-                    }
-                    if let Some(window) = model.get("contextWindow") {
-                        if !window.is_null()
-                            && !window
-                                .as_u64()
-                                .is_some_and(|window| (1..=1_000_000_000).contains(&window))
-                        {
-                            return Err(invalid_params());
-                        }
-                    }
-                }
+                let models = model_list(&change["models"]).ok_or_else(invalid_params)?;
                 Ok(Self::Models {
                     id,
-                    models: models.clone(),
+                    models: models.to_vec(),
                 })
             }
             Some("setProviderEnabled" | "setProfile") => Err(unsupported_change()),
@@ -902,18 +877,14 @@ pub fn edit(params: &Value, places: &Places) -> Result<Value, FunctionError> {
     } else {
         String::new()
     };
-    let edited = match id {
-        CATALOG => match &change {
-            Change::Models { id, models } => apply_catalog(&text, id, models)?,
-            _ => return Err(invalid_params()),
-        },
-        _ => {
-            let catalog_exists = places
-                .codex
-                .as_ref()
-                .is_some_and(|dir| dir.join(CATALOG_FILE).is_file());
-            apply(&text, &change, catalog_exists)?
+    let edited = match (id, &change) {
+        (CATALOG, Change::Models { id, models }) => {
+            let home = places.codex.as_deref().ok_or_else(unreadable_file)?;
+            let config = user_config(&home.join("config.toml"))?;
+            apply_catalog(exists.then_some(text.as_str()), &config, id, models)?
         }
+        (CONFIG, _) => apply(&text, &change, places)?,
+        _ => return Err(invalid_params()),
     };
     let changed = edited != text;
     if changed {
@@ -923,7 +894,7 @@ pub fn edit(params: &Value, places: &Places) -> Result<Value, FunctionError> {
 }
 
 /// `text` 改过之后的样子。
-fn apply(text: &str, change: &Change, catalog_exists: bool) -> Result<String, FunctionError> {
+fn apply(text: &str, change: &Change, places: &Places) -> Result<String, FunctionError> {
     let mut doc = toml_doc(text)?;
     match change {
         Change::Add(provider, key, headers) => {
@@ -937,12 +908,6 @@ fn apply(text: &str, change: &Change, catalog_exists: bool) -> Result<String, Fu
                 write_headers(&mut entry, headers)?;
             }
             providers.insert(&provider.id, Item::Table(entry));
-            if catalog_exists
-                && doc.get("model_provider").and_then(Item::as_str) == Some(provider.id.as_str())
-                && !is_builtin(&provider.id)
-            {
-                set(doc.as_table_mut(), CATALOG_KEY, CATALOG_FILE);
-            }
         }
         Change::Update(provider, key, headers) => {
             let entry = providers_mut(&mut doc)?
@@ -952,12 +917,6 @@ fn apply(text: &str, change: &Change, catalog_exists: bool) -> Result<String, Fu
             fill(entry, provider, key)?;
             if let Some(headers) = headers {
                 write_headers(entry, headers)?;
-            }
-            if catalog_exists
-                && doc.get("model_provider").and_then(Item::as_str) == Some(provider.id.as_str())
-                && !is_builtin(&provider.id)
-            {
-                set(doc.as_table_mut(), CATALOG_KEY, CATALOG_FILE);
             }
         }
         Change::Remove(id) => {
@@ -991,13 +950,29 @@ fn apply(text: &str, change: &Change, catalog_exists: bool) -> Result<String, Fu
             if !(current.is_none() && id == DEFAULT_PROVIDER) {
                 set(doc.as_table_mut(), "model_provider", id);
             }
-            let ours = doc.get(CATALOG_KEY).and_then(Item::as_str) == Some(CATALOG_FILE);
-            if is_builtin(id) || !catalog_exists {
-                if ours {
-                    doc.as_table_mut().remove(CATALOG_KEY);
-                }
+            // Only setProvider owns the pointer. Core commits the catalog
+            // before the first activation, and refreshes it after a switch.
+            let named = doc.get(CATALOG_KEY).and_then(Item::as_str) == Some(CATALOG_FILE);
+            // A matching filename alone does not make a user's catalog ours.
+            // Before detaching, check the file too (a dangling pointer can go).
+            let catalog = if named || !is_builtin(id) {
+                let home = places.codex.as_deref().ok_or_else(unreadable_file)?;
+                read_catalog(&home.join(CATALOG_FILE))?
             } else {
+                None
+            };
+            let attach = catalog.is_some_and(|root| {
+                root["providers"][id]
+                    .as_array()
+                    .is_some_and(|list| !list.is_empty())
+            });
+            if attach {
+                if doc.contains_key(CATALOG_KEY) && !named {
+                    return Err(catalog_conflict());
+                }
                 set(doc.as_table_mut(), CATALOG_KEY, CATALOG_FILE);
+            } else if named {
+                doc.as_table_mut().remove(CATALOG_KEY);
             }
         }
         Change::Models { .. } => return Err(invalid_params()),
@@ -1018,119 +993,150 @@ fn is_builtin(id: &str) -> bool {
     BUILT_IN.iter().any(|(built_in, ..)| *built_in == id)
 }
 
-/// The per-provider model lists in the catalog file: `providers` maps a
-/// provider ID to the models `setProviderModels` last gave it.
-fn catalog_provider_models(file: Option<&crate::configuration::Given>) -> Map<String, Value> {
-    let Some(file) = file.filter(|file| file.exists) else {
-        return Map::new();
-    };
-    let Ok(text) = fs::read_to_string(&file.path) else {
-        return Map::new();
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return Map::new();
-    };
-    let Some(providers) = value.get("providers").and_then(Value::as_object) else {
-        return Map::new();
-    };
-    let mut out = Map::new();
-    for (id, models) in providers {
-        let Some(items) = models.as_array() else {
-            continue;
-        };
-        let ids: Vec<Value> = items
-            .iter()
-            .filter_map(|model| model.get("id").and_then(Value::as_str))
-            .map(|id| Value::String(id.to_string()))
-            .collect();
-        out.insert(id.clone(), Value::Array(ids));
-    }
-    out
+fn catalog_conflict() -> FunctionError {
+    refusal(
+        "codex.providers.catalogConflict",
+        "Codex already uses a custom model catalog. Lithe will not replace it.",
+    )
 }
 
-/// Rewrites the catalog file from the per-provider lists; Codex reads the
-/// top-level `models` array through `model_catalog_json`.
-fn apply_catalog(text: &str, id: &str, models: &[Value]) -> Result<String, FunctionError> {
-    let mut root = if text.trim().is_empty() {
-        Map::new()
-    } else {
-        match serde_json::from_str::<Value>(text) {
-            Ok(Value::Object(root)) => root,
-            _ => return Err(invalid_file()),
-        }
-    };
-    let mut providers = root
-        .remove("providers")
-        .and_then(|value| match value {
-            Value::Object(map) => Some(map),
-            _ => None,
-        })
-        .unwrap_or_default();
-    providers.insert(id.to_string(), Value::Array(models.to_vec()));
-    let mut entries = Vec::new();
-    for (provider_id, models) in &providers {
-        let Some(models) = models.as_array() else {
-            continue;
-        };
-        for model in models {
-            let Some(model_id) = model.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            let name = model
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(model_id);
-            let mut entry = Map::new();
-            entry.insert("slug".into(), model_id.into());
-            entry.insert("display_name".into(), name.into());
-            entry.insert(
-                "description".into(),
-                format!("{name} · {provider_id} via Lithe").into(),
-            );
-            entry.insert(
-                "base_instructions".into(),
-                "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Be precise, safe, and helpful.".into(),
-            );
-            entry.insert("default_reasoning_level".into(), "medium".into());
-            entry.insert(
-                "supported_reasoning_levels".into(),
-                json!([
-                    { "effort": "low", "description": "" },
-                    { "effort": "medium", "description": "" },
-                    { "effort": "high", "description": "" },
-                ]),
-            );
-            entry.insert("shell_type".into(), "unified_exec".into());
-            entry.insert("visibility".into(), "list".into());
-            entry.insert("supported_in_api".into(), true.into());
-            entry.insert("priority".into(), (entries.len() + 1).into());
-            entry.insert("support_verbosity".into(), false.into());
-            entry.insert("apply_patch_tool_type".into(), "freeform".into());
-            entry.insert(
-                "truncation_policy".into(),
-                json!({ "mode": "tokens", "limit": 10000 }),
-            );
-            entry.insert("experimental_supported_tools".into(), json!([]));
-            entry.insert("input_modalities".into(), json!(["text"]));
-            if let Some(window) = model.get("contextWindow").and_then(Value::as_u64) {
-                entry.insert("context_window".into(), window.into());
-                entry.insert(
-                    "auto_compact_token_limit".into(),
-                    (window * 95 / 100).into(),
-                );
-            }
-            entry.insert("effective_context_window_percent".into(), 95.into());
-            entry.insert("service_tiers".into(), json!([]));
-            entry.insert("supports_search_tool".into(), true.into());
-            entry.insert("supports_parallel_tool_calls".into(), true.into());
-            entry.insert("supports_reasoning_summaries".into(), true.into());
-            entries.push(Value::Object(entry));
+/// Check cached lists as strictly as the complete replacement sent by Core.
+fn model_list(value: &Value) -> Option<&[Value]> {
+    let models = value.as_array()?;
+    if models.len() > 512 {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    for model in models {
+        let id = model["id"].as_str()?;
+        if !model_id_ok(id)
+            || !seen.insert(id)
+            || model
+                .as_object()?
+                .keys()
+                .any(|key| !["id", "name", "contextWindow"].contains(&key.as_str()))
+            || (!model["name"].is_null() && !name_ok(model["name"].as_str()?))
+            || (!model["contextWindow"].is_null()
+                && !(1..=1_000_000_000).contains(&model["contextWindow"].as_u64()?))
+        {
+            return None;
         }
     }
-    providers.insert(id.to_string(), Value::Array(models.to_vec()));
-    root.insert("providers".into(), Value::Object(providers));
-    root.insert("models".into(), Value::Array(entries));
-    serde_json::to_string(&Value::Object(root)).map_err(|_| invalid_file())
+    Some(models)
+}
+
+/// A Codex catalog with only a models array is not ours, even if it happens
+/// to be named lithe-models.json. Keep other root fields on a managed file.
+fn parse_catalog(text: &str) -> Result<Value, FunctionError> {
+    let root: Value = serde_json::from_str(text).map_err(|_| invalid_file())?;
+    let providers = root["providers"].as_object().ok_or_else(catalog_conflict)?;
+    if !root["models"].is_array()
+        || providers
+            .iter()
+            .any(|(id, models)| !provider_id(id) || is_builtin(id) || model_list(models).is_none())
+    {
+        return Err(invalid_file());
+    }
+    Ok(root)
+}
+
+fn read_catalog(path: &Path) -> Result<Option<Value>, FunctionError> {
+    match read_text(path, MAX_FILE) {
+        Ok(text) => text.as_deref().map(parse_catalog).transpose(),
+        Err(Failure::Invalid) => Err(invalid_file()),
+        Err(Failure::TooLarge | Failure::Unreadable) => Err(unreadable_file()),
+    }
+}
+
+/// Replace one projection, including an explicit empty list for read-back.
+/// Never combine providers or infer the selection from the edit's target:
+/// Core may resend an identical list after changing model_provider.
+fn apply_catalog(
+    text: Option<&str>,
+    config: &Value,
+    id: &str,
+    models: &[Value],
+) -> Result<String, FunctionError> {
+    if !models.is_empty() && config.get(CATALOG_KEY).is_some_and(|v| v != CATALOG_FILE) {
+        return Err(catalog_conflict());
+    }
+    if is_builtin(id) || !config["model_providers"][id].is_object() {
+        return Err(not_found());
+    }
+    let current = match config.get("model_provider") {
+        None => DEFAULT_PROVIDER,
+        Some(value) => value
+            .as_str()
+            .filter(|id| provider_id(id))
+            .ok_or_else(invalid_file)?,
+    };
+    let mut root = match text {
+        Some(text) => parse_catalog(text)?,
+        None => json!({ "providers": {} }),
+    };
+    root["providers"][id] = Value::Array(models.to_vec());
+    let selected = root["providers"][current]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    root["models"] = Value::Array(codex_models(current, selected));
+    serde_json::to_string(&root).map_err(|_| invalid_file())
+}
+
+fn codex_models(provider_id: &str, models: &[Value]) -> Vec<Value> {
+    let mut entries = Vec::with_capacity(models.len());
+    for model in models {
+        let model_id = model["id"].as_str().expect("validated model ID");
+        let name = model
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(model_id);
+        let mut entry = Map::new();
+        entry.insert("slug".into(), model_id.into());
+        entry.insert("display_name".into(), name.into());
+        entry.insert(
+            "description".into(),
+            format!("{name} · {provider_id} via Lithe").into(),
+        );
+        entry.insert(
+            "base_instructions".into(),
+            "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Be precise, safe, and helpful.".into(),
+        );
+        entry.insert("default_reasoning_level".into(), "medium".into());
+        entry.insert(
+            "supported_reasoning_levels".into(),
+            json!([
+                { "effort": "low", "description": "" },
+                { "effort": "medium", "description": "" },
+                { "effort": "high", "description": "" },
+            ]),
+        );
+        entry.insert("shell_type".into(), "unified_exec".into());
+        entry.insert("visibility".into(), "list".into());
+        entry.insert("supported_in_api".into(), true.into());
+        entry.insert("priority".into(), (entries.len() + 1).into());
+        entry.insert("support_verbosity".into(), false.into());
+        entry.insert("apply_patch_tool_type".into(), "freeform".into());
+        entry.insert(
+            "truncation_policy".into(),
+            json!({ "mode": "tokens", "limit": 10000 }),
+        );
+        entry.insert("experimental_supported_tools".into(), json!([]));
+        entry.insert("input_modalities".into(), json!(["text"]));
+        if let Some(window) = model.get("contextWindow").and_then(Value::as_u64) {
+            entry.insert("context_window".into(), window.into());
+            entry.insert(
+                "auto_compact_token_limit".into(),
+                (window * 95 / 100).into(),
+            );
+        }
+        entry.insert("effective_context_window_percent".into(), 95.into());
+        entry.insert("service_tiers".into(), json!([]));
+        entry.insert("supports_search_tool".into(), true.into());
+        entry.insert("supports_parallel_tool_calls".into(), true.into());
+        entry.insert("supports_reasoning_summaries".into(), true.into());
+        entries.push(Value::Object(entry));
+    }
+    entries
 }
 
 /// `[model_providers]`，没有就加一张不显示表头的表。
@@ -1344,11 +1350,15 @@ mod tests {
         }
 
         fn read(&self) -> Value {
+            self.snapshot(&self.config(), &self.catalog())
+        }
+
+        fn snapshot(&self, config: &Path, catalog: &Path) -> Value {
             let answer = read(
                 &json!({ "agentID": "codex", "files": [
-                    { "id": CONFIG, "path": self.config(), "exists": self.config().exists() },
+                    { "id": CONFIG, "path": config, "exists": config.exists() },
                     { "id": HOOKS, "path": self.0.join("codex").join("hooks.json"), "exists": false },
-                    { "id": CATALOG, "path": self.catalog(), "exists": self.catalog().exists() },
+                    { "id": CATALOG, "path": catalog, "exists": catalog.exists() },
                 ] }),
                 &Places {
                     codex: Some(self.0.join("codex")),
@@ -1363,29 +1373,55 @@ mod tests {
             self.0.join("codex").join(CATALOG_FILE)
         }
 
-        /// 像 Core 那样改：先改暂存副本（这里就是文件本身），再读回来看
-        /// 修改是否显示出来。
+        fn catalog_json(&self) -> Value {
+            serde_json::from_str(&fs::read_to_string(self.catalog()).expect("catalog"))
+                .expect("json")
+        }
+
+        /// 像 Core 那样只把目标文件的副本交给 edit，读回核对后才替换原件。
         fn edit(&self, change: Value) -> Result<bool, String> {
             let (file, path) = if change["op"] == "setProviderModels" {
                 (CATALOG, self.catalog())
             } else {
                 (CONFIG, self.config())
             };
-            let changed = edit(
+            let original = |path| match fs::read(path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("{error}"),
+            };
+            let config = original(self.config());
+            let catalog = original(self.catalog());
+            let staging = self.0.join("staging");
+            let before = original(path.clone()).unwrap_or_default();
+            fs::write(&staging, &before).expect("stage");
+            let result = edit(
                 &json!({ "agentID": "codex",
-                    "file": { "id": file, "staging": path,
-                              "exists": path.exists() },
-                    "change": change.clone() }),
+                    "file": { "id": file, "staging": staging, "exists": path.exists() },
+                    "change": change }),
                 &Places {
                     codex: Some(self.0.join("codex")),
                 },
-            )
-            .map(|answer| {
-                assert_eq!(answer["format"], "litheAgentProvidersEdit");
-                answer["changed"] == true
-            })
-            .map_err(|error| code(&error))?;
-            assert!(shows(&change, &self.read()), "{change} does not show");
+            );
+            assert_eq!(original(self.config()), config);
+            assert_eq!(original(self.catalog()), catalog);
+            let edited = fs::read(&staging).expect("staged");
+            let answer = result.map_err(|error| {
+                assert_eq!(edited, before);
+                code(&error)
+            })?;
+            assert_eq!(answer["format"], "litheAgentProvidersEdit");
+            let changed = answer["changed"] == true;
+            assert_eq!(changed, edited != before);
+            let snapshot = if file == CATALOG {
+                self.snapshot(&self.config(), &staging)
+            } else {
+                self.snapshot(&staging, &self.catalog())
+            };
+            assert!(shows(&change, &snapshot), "{change} does not show");
+            if changed {
+                fs::copy(staging, path).expect("commit staged copy");
+            }
             Ok(changed)
         }
     }
@@ -2237,24 +2273,28 @@ env_http_headers = { "X-Org" = "GATEWAY_ORG", "X-Moved" = "GATEWAY_MOVED" }
                 "provider": { "id": "g", "name": "Global", "baseUrl": "https://g.test/v1", "protocol": "responses" }
             }))
             .expect("add");
-        scratch
-            .edit(json!({
-                "op": "setProviderModels",
-                "id": "g",
-                "models": [{ "id": "m1", "name": "Model One", "contextWindow": 128000 }]
-            }))
-            .expect("models");
+        let change = json!({
+            "op": "setProviderModels",
+            "id": "g",
+            "models": [{ "id": "m1", "name": "Model One", "contextWindow": 128000 }]
+        });
+        let before = scratch.text();
+        assert_eq!(scratch.edit(change.clone()), Ok(true));
+        assert_eq!(scratch.text(), before);
+        assert_eq!(scratch.catalog_json()["models"], json!([]));
+        let cached = scratch.catalog_json();
         scratch
             .edit(json!({ "op": "setProvider", "id": "g" }))
             .expect("switch");
+        assert_eq!(scratch.catalog_json(), cached);
+        assert_eq!(scratch.edit(change.clone()), Ok(true));
+        assert_eq!(scratch.edit(change), Ok(false));
         assert!(scratch
             .text()
             .contains("model_catalog_json = \"lithe-models.json\""));
         let answer = scratch.read();
         assert_eq!(find(&answer, "g").expect("g")["models"], json!(["m1"]));
-        let catalog: Value =
-            serde_json::from_str(&fs::read_to_string(scratch.catalog()).expect("catalog"))
-                .expect("json");
+        let catalog = scratch.catalog_json();
         assert_eq!(catalog["models"][0]["slug"], "m1");
         assert_eq!(catalog["models"][0]["context_window"], 128000);
         assert_eq!(catalog["providers"]["g"][0]["id"], "m1");
@@ -2262,7 +2302,198 @@ env_http_headers = { "X-Org" = "GATEWAY_ORG", "X-Moved" = "GATEWAY_MOVED" }
             .edit(json!({ "op": "setProviderModels", "id": "g", "models": [] }))
             .expect("empty");
         assert_eq!(find(&scratch.read(), "g").expect("g")["models"], json!([]));
-        assert!(scratch.catalog().exists());
+        assert_eq!(scratch.catalog_json()["models"], json!([]));
+        assert_eq!(scratch.catalog_json()["providers"]["g"], json!([]));
+        assert!(scratch.text().contains(CATALOG_KEY));
+        assert_eq!(
+            scratch.edit(json!({ "op": "setProvider", "id": "g" })),
+            Ok(true)
+        );
+        assert!(!scratch.text().contains(CATALOG_KEY));
+    }
+
+    const TWO_PROVIDERS: &str =
+        "model_provider = 'a'\n[model_providers.a]\nname = 'A'\n[model_providers.b]\nname = 'B'\n";
+
+    #[test]
+    fn catalog_projects_only_the_current_provider_even_for_shared_ids() {
+        let scratch = Scratch::new();
+        scratch.write("config.toml", TWO_PROVIDERS);
+        // A staging directory is not CODEX_HOME.
+        fs::write(scratch.0.join("config.toml"), "model_provider = 'b'\n").unwrap();
+        let a = json!({ "op": "setProviderModels", "id": "a", "models": [
+            { "id": "shared", "name": "A model", "contextWindow": 1000 }, { "id": "only-a" }
+        ] });
+        let b = json!({ "op": "setProviderModels", "id": "b", "models": [
+            { "id": "shared", "name": "B model", "contextWindow": 2000 }
+        ] });
+        let switch = |id: &str| scratch.edit(json!({ "op": "setProvider", "id": id }));
+        let clear =
+            |id: &str| scratch.edit(json!({ "op": "setProviderModels", "id": id, "models": [] }));
+        // First activation while already on a: setProvider must attach even
+        // when there is no change to model_provider.
+        assert_eq!(scratch.edit(a.clone()), Ok(true));
+        assert_eq!(scratch.text(), TWO_PROVIDERS);
+        let first = scratch.catalog_json()["models"].clone();
+        assert_eq!(first.as_array().unwrap().len(), 2);
+        assert_eq!(first[0]["display_name"], "A model");
+        assert_eq!(first[1]["slug"], "only-a");
+        assert_eq!(switch("a"), Ok(true));
+        assert!(scratch.text().contains(CATALOG_FILE));
+        assert_eq!(switch("a"), Ok(false));
+        assert_eq!(scratch.edit(b.clone()), Ok(true));
+        assert_eq!(scratch.catalog_json()["models"], first);
+        assert_eq!(clear("b"), Ok(true));
+        assert_eq!(scratch.catalog_json()["models"], first);
+        assert_eq!(scratch.edit(b.clone()), Ok(true));
+        assert_eq!(switch("b"), Ok(true));
+        assert_eq!(scratch.edit(b.clone()), Ok(true));
+        let second = scratch.catalog_json()["models"].clone();
+        assert_eq!(second.as_array().unwrap().len(), 1);
+        assert_eq!(second[0]["display_name"], "B model");
+        assert_eq!(second[0]["context_window"], 2000);
+        assert_eq!(second[0]["priority"], 1);
+        let snapshot = scratch.read();
+        assert_eq!(
+            find(&snapshot, "a").unwrap()["models"],
+            json!(["shared", "only-a"])
+        );
+        assert_eq!(find(&snapshot, "b").unwrap()["models"], json!(["shared"]));
+        assert_eq!(clear("b"), Ok(true));
+        assert_eq!(clear("b"), Ok(false));
+        assert_eq!(scratch.catalog_json()["models"], json!([]));
+        assert_eq!(switch("b"), Ok(true));
+        assert!(!scratch.text().contains(CATALOG_KEY));
+        assert_eq!(switch("a"), Ok(true));
+        assert_eq!(scratch.edit(a.clone()), Ok(true));
+        assert_eq!(scratch.catalog_json()["models"], first);
+        assert_eq!(switch("openai"), Ok(true));
+        assert!(!scratch.text().contains(CATALOG_KEY));
+        assert_eq!(scratch.edit(a), Ok(true));
+        assert_eq!(scratch.catalog_json()["models"], json!([]));
+    }
+
+    #[test]
+    fn adding_the_current_provider_does_not_claim_an_unrelated_catalog() {
+        let scratch = Scratch::new();
+        scratch.write("config.toml", "model_provider = 'a'\n");
+        scratch.write(
+            CATALOG_FILE,
+            r#"{"providers":{"b":[{"id":"m"}]},"models":[]}"#,
+        );
+        assert_eq!(
+            scratch.edit(json!({ "op": "addProvider", "provider": { "id": "a", "name": "A" } })),
+            Ok(true)
+        );
+        assert!(!scratch.text().contains(CATALOG_KEY));
+        assert_eq!(
+            scratch.edit(json!({ "op": "setProvider", "id": "a" })),
+            Ok(false)
+        );
+        let empty = json!({ "op": "setProviderModels", "id": "a", "models": [] });
+        assert_eq!(scratch.edit(empty.clone()), Ok(true));
+        assert_eq!(scratch.edit(empty), Ok(false));
+        assert_eq!(scratch.catalog_json()["models"], json!([]));
+        assert_eq!(
+            scratch.catalog_json()["providers"]["b"],
+            json!([{ "id": "m" }])
+        );
+    }
+
+    #[test]
+    fn legacy_mixed_catalog_is_rebuilt_on_replay_without_changing_other_lists() {
+        let scratch = Scratch::new();
+        scratch.write("config.toml", TWO_PROVIDERS);
+        let legacy = json!({
+            "providers": { "a": [{ "id": "one" }], "b": [{ "id": "two" }] },
+            "models": [{ "slug": "one" }, { "slug": "two" }],
+            "other": "keep"
+        });
+        scratch.write(CATALOG_FILE, &legacy.to_string());
+        let replay = json!({ "op": "setProviderModels", "id": "b", "models": [{ "id": "two" }] });
+        assert_eq!(scratch.edit(replay.clone()), Ok(true));
+        let updated = scratch.catalog_json();
+        assert_eq!(updated["providers"], legacy["providers"]);
+        assert_eq!(updated["other"], "keep");
+        assert_eq!(updated["models"].as_array().unwrap().len(), 1);
+        assert_eq!(updated["models"][0]["slug"], "one");
+        assert_eq!(scratch.edit(replay.clone()), Ok(false));
+        scratch.write("config.toml", "model_provider = [");
+        assert_eq!(
+            scratch.edit(replay),
+            Err("codex.configuration.invalidFile".into())
+        );
+    }
+
+    #[test]
+    fn foreign_catalog_is_not_overwritten_or_reported_as_synced() {
+        let scratch = Scratch::new();
+        scratch.write("config.toml", TWO_PROVIDERS);
+        let activate = json!({ "op": "setProviderModels", "id": "a", "models": [{ "id": "m" }] });
+        assert_eq!(scratch.edit(activate.clone()), Ok(true));
+        let pointer = "model_catalog_json = 'custom.json' # keep\n";
+        scratch.write("config.toml", &format!("{pointer}{TWO_PROVIDERS}"));
+        scratch.write("custom.json", "user data");
+        let conflict = Err("codex.providers.catalogConflict".into());
+        assert!(find(&scratch.read(), "a").unwrap().get("models").is_none());
+        assert_eq!(scratch.edit(activate), conflict);
+        assert_eq!(
+            scratch.edit(json!({ "op": "setProvider", "id": "a" })),
+            conflict
+        );
+        assert_eq!(
+            scratch
+                .edit(json!({ "op": "updateProvider", "provider": { "id": "a", "name": "New" } })),
+            Ok(true)
+        );
+        assert!(scratch.text().starts_with(pointer));
+        assert_eq!(
+            scratch.edit(json!({ "op": "setProvider", "id": "b" })),
+            Ok(true)
+        );
+        assert!(scratch.text().starts_with(pointer));
+        assert_eq!(
+            scratch.edit(json!({ "op": "setProvider", "id": "openai" })),
+            Ok(true)
+        );
+        assert!(scratch.text().starts_with(pointer));
+        // Deactivation may still clear our cache; the user's file is unrelated.
+        assert_eq!(
+            scratch.edit(json!({ "op": "setProviderModels", "id": "a", "models": [] })),
+            Ok(true)
+        );
+        assert!(scratch.text().starts_with(pointer));
+        assert_eq!(
+            fs::read_to_string(scratch.0.join("codex/custom.json")).unwrap(),
+            "user data"
+        );
+    }
+
+    #[test]
+    fn unmanaged_or_invalid_catalog_is_not_adopted() {
+        let scratch = Scratch::new();
+        scratch.write(
+            "config.toml",
+            &format!("model_catalog_json = '{CATALOG_FILE}'\n{TWO_PROVIDERS}"),
+        );
+        for existing in [
+            r#"{"models":[{"slug":"user"}]}"#,
+            r#"{"providers":{"b":[{"id":"m","contextWindow":18446744073709551615}]},"models":[]}"#,
+            r#"{"providers":{"b":[{"id":"m"},{"id":"m"}]},"models":[]}"#,
+            "not json",
+        ] {
+            scratch.write(CATALOG_FILE, existing);
+            assert!(scratch
+                .edit(json!({ "op": "setProviderModels", "id": "a", "models": [{ "id": "m" }] }))
+                .is_err());
+            assert!(scratch
+                .edit(json!({ "op": "setProvider", "id": "a" }))
+                .is_err());
+            assert!(scratch
+                .edit(json!({ "op": "setProvider", "id": "openai" }))
+                .is_err());
+            assert!(find(&scratch.read(), "b").unwrap().get("models").is_none());
+        }
     }
 
     #[test]

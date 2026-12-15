@@ -182,8 +182,10 @@ stream-json 不支持 steer，仍交由 SDK 拒绝并恢复输入。
   清单声明 `listKeptBy: "lithe"`，修改按[官方环境变量文档](https://code.claude.com/docs/en/env-vars)写：
   - 加、删保存的供应商只存、删凭据，不改文件（回答 `changed: false`）；不在用的供应商改密钥也一样。
   - 切换到保存的供应商：写 `env.ANTHROPIC_BASE_URL`（地址）和 `env.ANTHROPIC_AUTH_TOKEN`（存了密钥时；Claude Code 把它加上 `Bearer ` 作为 `Authorization` 请求头），同时删掉 `env.ANTHROPIC_API_KEY`（它作为 `X-Api-Key` 发送），免得别的密钥发到这个地址；没存密钥时两个密钥变量都删掉，照样切换，读回 `keySet: false`。供应商带模型时一起写：`env` 块里有 `ANTHROPIC_MODEL` 时写它（它优先于 `model`），否则写 `model`。`env` 块里打开了某个 `CLAUDE_CODE_USE_*` 时不切换（`claude.providers.cloudProviderOn`），因为 Claude Code 会先用云服务商。
-  - 改正在用的供应商：地址、密钥（换新或清掉）和模型同时写进 `settings.json`；先改凭据再写文件，写文件失败时把凭据改回原样。
-  - 切回 Anthropic（`firstParty`）：只删 `env.ANTHROPIC_BASE_URL` 和 `env.ANTHROPIC_AUTH_TOKEN`，别的都不动。切到别的内置供应商要打开它的 `CLAUDE_CODE_USE_*`，插件不做。
+  - 改正在用的供应商：更新地址和指定的密钥；`updateProvider` 不用保存时的 `provider.model` 覆盖 CLI 当前模型。先改凭据再写文件，写文件失败时把凭据改回原样。
+  - 激活清单由 Core 维护，插件只投影到 `/model`。`updateProvider` 省略 `provider.models` 时保留原菜单，显式 `[]` 清掉托管行。`setProviderModels` 接受 `{id}` 行，不选模型。已有纯用户菜单不接管，混合菜单只替换带 `via Lithe` 标记的行，保留用户行和其他设置。
+  - `claude.providers.read` 每次从 `settings.json` 的 `modelPicker.options` 提取托管行的 `model`，按菜单顺序去重。`providers` 中与 `provider.id` 匹配的行以 `models` 返回这些字符串 ID（没有时为 `[]`），供 Core 核对；不是顶层 `models` 目录、当前模型或上次写入请求。
+  - 切回 Anthropic（`firstParty`）：删掉 `env.ANTHROPIC_BASE_URL`、`env.ANTHROPIC_AUTH_TOKEN` 和托管菜单行。切到别的内置供应商要打开它的 `CLAUDE_CODE_USE_*`，插件不做。
   - 换模型写 `model`；模型写在 `env` 块的 `ANTHROPIC_MODEL` 里时，Core 不让单独改模型（它会盖过 `model`）。
   
   Claude Code 只有一种协议，保存的供应商的 `protocol` 不写进配置。`settings.json` 解析不了时只显示，不修改。改文件前 Core 会备份，`settings.json` 的备份里可能有密钥，只留在本机的 Lithe 资源库目录。

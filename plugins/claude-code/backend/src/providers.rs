@@ -393,8 +393,11 @@ fn read_with_extras(params: &Value) -> Result<(Value, Option<Vec<models::Extra>>
         }
     }
     if let Some(url) = variable(&env, BASE_URL) {
+        // setProvider directly edits this settings.json field. Reporting an
+        // environment override would prevent Core from switching away again.
+        let source = json!({ "layer": "user", "file": SETTINGS });
         let mut provider = json!({ "id": CUSTOM, "name": CUSTOM_NAME, "builtIn": false,
-            "keySet": key_set(&env), "source": from_env(BASE_URL) });
+            "keySet": key_set(&env), "source": source });
         if endpoint(url) {
             provider["baseUrl"] = url.into();
             shown.push(BASE_URL);
@@ -404,7 +407,7 @@ fn read_with_extras(params: &Value) -> Result<(Value, Option<Vec<models::Extra>>
             provider["headerNames"] = headers.into();
         }
         if current.is_none() {
-            current = Some(json!({ "id": CUSTOM, "source": from_env(BASE_URL) }));
+            current = Some(json!({ "id": CUSTOM, "source": source }));
             // 在用的自定义接口配的就是 CLI 当前的模型；Lithe 保存的供应商
             // 在用时据此显示它的模型。
             if let Some(model) = &model {
@@ -415,6 +418,9 @@ fn read_with_extras(params: &Value) -> Result<(Value, Option<Vec<models::Extra>>
     }
     let current =
         current.unwrap_or_else(|| json!({ "id": FIRST_PARTY, "source": { "layer": "default" } }));
+    if let Some(provider) = providers.iter_mut().find(|row| row["id"] == current["id"]) {
+        provider["models"] = models::provider_menu(&settings).into();
+    }
     let first_party = first_party(&env);
     let model_id = model
         .as_ref()
@@ -854,10 +860,18 @@ fn edit(
                     Key::Clear => write_key(env, None),
                     Key::Keep => {}
                 }
-                if let Some(model) = &provider.model {
-                    write_model(&mut root, model)?;
+                // 同步时 Core 可能带着保存时的模型。只在新建配置且显式
+                // 指定了菜单中的模型时初始化，不覆盖用户当前的选择。
+                if let Some(models) = &provider.models {
+                    models::set_provider_menu(&mut root, models)?;
+                    if !exists {
+                        if let Some(model) =
+                            provider.model.as_ref().filter(|id| models.contains(id))
+                        {
+                            write_model(&mut root, model)?;
+                        }
+                    }
                 }
-                models::set_provider_menu(&mut root, provider.models.as_deref().unwrap_or(&[]))?;
             }
             match key {
                 Key::Keep => None,
@@ -1313,6 +1327,7 @@ mod tests {
                     "keyVariable",
                     "keySet",
                     "model",
+                    "models",
                     "headerNames",
                     "queryParameterNames",
                     "enabled",
@@ -1332,6 +1347,15 @@ mod tests {
             assert!(provider["keySet"].is_null() || provider["keySet"].is_boolean());
             if let Some(model) = provider["model"].as_str() {
                 assert!(name_ok(model));
+            }
+            if answer["provider"]["id"] == id {
+                let models = provider["models"].as_array().expect("provider models");
+                let mut seen = BTreeSet::new();
+                assert!(models.len() <= MAX_MENU);
+                for model in models {
+                    let model = model.as_str().expect("model ID");
+                    assert!(name_ok(model) && seen.insert(model));
+                }
             }
             for name in provider["headerNames"].as_array().into_iter().flatten() {
                 assert!(provider_id(name.as_str().expect("name")));
@@ -1488,6 +1512,7 @@ mod tests {
             settings["modelPicker"]["options"],
             json!([{ "model": "mine", "label": "Mine" }])
         );
+        assert_eq!(find(&scratch.read(), CUSTOM)["models"], json!([]));
         // Leaving for the first-party endpoint removes Lithe's picker rows.
         fs::write(
             scratch.settings(),
@@ -1502,6 +1527,55 @@ mod tests {
             .expect("use first party");
         let settings: Value = serde_json::from_str(&scratch.text()).expect("settings");
         assert!(settings.get("modelPicker").is_none());
+    }
+
+    #[test]
+    fn active_updates_distinguish_missing_and_empty_models_without_selecting_one() {
+        let scratch = Scratch::new();
+        fs::write(
+            scratch.settings(),
+            r#"{"model":"opus","env":{"ANTHROPIC_MODEL":"current"}}"#,
+        )
+        .expect("settings");
+        let mut update = json!({"op":"updateProvider", "provider":gateway(), "active":true});
+        let mut activate = update.clone();
+        activate["provider"]["models"] = json!(["z", "a"]);
+        assert_eq!(scratch.edit(activate), Ok(true));
+        assert_eq!(find(&scratch.read(), CUSTOM)["models"], json!(["z", "a"]));
+        let before = scratch.text();
+        assert_eq!(scratch.edit(update.clone()), Ok(false));
+        assert_eq!(scratch.text(), before);
+        update["provider"]["models"] = json!([]);
+        assert_eq!(scratch.edit(update.clone()), Ok(true));
+        assert_eq!(scratch.edit(update), Ok(false));
+        assert_eq!(find(&scratch.read(), CUSTOM)["models"], json!([]));
+        let root: Value = serde_json::from_str(&scratch.text()).expect("settings");
+        assert!(root.get("modelPicker").is_none());
+        assert_eq!(root["env"][MODEL], "current");
+        assert_eq!(root["model"], "opus");
+    }
+
+    #[test]
+    fn mixed_picker_reports_disk_ids_and_only_changes_managed_rows() {
+        let scratch = Scratch::new();
+        let user = json!({"model":"mine", "behavesAs":"opus"});
+        let root = json!({"env":{BASE_URL:"https://relay.example"}, "model":"mine",
+            "modelPicker":{"options":[user, {"model":"disk", "description":"via Lithe"},
+                {"model":"disk", "description":"via Lithe"}], "replaceBuiltInOptions":false, "extra":42}});
+        fs::write(scratch.settings(), root.to_string()).expect("settings");
+        assert_eq!(find(&scratch.read(), CUSTOM)["models"], json!(["disk"]));
+        let mut change = json!({"op":"setProviderModels", "id":"custom", "models":[{"id":"new"}]});
+        assert_eq!(scratch.call(&change, &scratch.1), Ok(true));
+        assert_eq!(find(&scratch.read(), CUSTOM)["models"], json!(["new"]));
+        change["models"] = json!([]);
+        assert_eq!(scratch.call(&change, &scratch.1), Ok(true));
+        assert_eq!(find(&scratch.read(), CUSTOM)["models"], json!([]));
+        let mut expected = root;
+        expected["modelPicker"]["options"] = json!([user]);
+        assert_eq!(
+            serde_json::from_str::<Value>(&scratch.text()).unwrap(),
+            expected
+        );
     }
 
     #[test]
@@ -1534,9 +1608,12 @@ mod tests {
             find(&answer, "custom"),
             &json!({ "id": "custom", "name": "ANTHROPIC_BASE_URL",
                 "baseUrl": "https://gateway.example.test/anthropic", "keySet": true,
-                "model": "glm-5", "headerNames": ["X-Team", "X-Trace"],
-                "builtIn": false, "source":
-                { "layer": "environment", "variable": "ANTHROPIC_BASE_URL", "file": "settings" } })
+                "model": "glm-5", "models": [], "headerNames": ["X-Team", "X-Trace"],
+                "builtIn": false, "source": { "layer": "user", "file": "settings" } })
+        );
+        assert_eq!(
+            answer["provider"]["source"],
+            find(&answer, CUSTOM)["source"]
         );
         assert_eq!(
             answer["environmentNames"],

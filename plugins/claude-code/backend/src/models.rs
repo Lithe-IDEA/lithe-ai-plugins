@@ -604,14 +604,12 @@ fn plain_row_name<'a>(model: &str, extras: &'a [Extra]) -> Option<Option<&'a str
 /// 行是不是 Lithe 写的那种：模型是别名或知道的额外模型，只有 `model`，
 /// 或再加上它的名字。
 fn plain_row(row: &Value, extras: &[Extra]) -> bool {
+    if lithe_row(row) {
+        return true;
+    }
     let Some(row) = row.as_object() else {
         return false;
     };
-    if row.get("description").and_then(Value::as_str) == Some(VIA_LITHE) {
-        return row
-            .keys()
-            .all(|key| ["model", "label", "description"].contains(&key.as_str()));
-    }
     let Some(name) = row
         .get("model")
         .and_then(Value::as_str)
@@ -627,46 +625,62 @@ fn plain_row(row: &Value, extras: &[Extra]) -> bool {
 }
 
 fn lithe_row(row: &Value) -> bool {
-    row.as_object().is_some_and(|row| {
-        row.get("description").and_then(Value::as_str) == Some(VIA_LITHE)
-            && row
-                .iter()
-                .all(|(key, _)| ["model", "label", "description"].contains(&key.as_str()))
-    })
+    row_model(row).is_some()
+        && row.as_object().is_some_and(|row| {
+            row.get("description").and_then(Value::as_str) == Some(VIA_LITHE)
+                && row
+                    .iter()
+                    .all(|(key, _)| ["model", "label", "description"].contains(&key.as_str()))
+        })
 }
 
-/// 把 Lithe 的全局供应商激活的模型写进 `/model` 菜单，像 magpie 那样：菜单
-/// 不存在或全是 Lithe 写的行时由这里重写，`replaceBuiltInOptions` 藏掉内置
-/// 阵容；用户自己写过行就原样留着。没有模型时只删 Lithe 写的菜单。
+/// 供应商的菜单只认带标记的行，不能用顶层模型目录或当前模型推断。
+pub fn provider_menu(settings: &Map<String, Value>) -> Vec<&str> {
+    let mut seen = std::collections::BTreeSet::new();
+    rows(settings)
+        .filter(|row| lithe_row(row))
+        .filter_map(row_model)
+        .filter(|id| seen.insert(*id))
+        .take(MAX_MODELS)
+        .collect()
+}
+
+/// 用户自己的菜单不接管；混合菜单只更新带标记的行，不改其他行和设置。
 pub fn set_provider_menu(
     root: &mut Map<String, Value>,
     models: &[String],
 ) -> Result<(), FunctionError> {
-    let old: Vec<Value> = picker(root)
-        .and_then(|picker| picker[OPTIONS].as_array())
-        .cloned()
-        .unwrap_or_default();
-    let owns = picker(root).is_some() && !old.is_empty() && old.iter().all(lithe_row);
-    if picker(root).is_some() && !owns {
-        return Ok(());
-    }
-    if models.is_empty() {
-        if owns {
-            root.shift_remove(PICKER);
+    let options = models
+        .iter()
+        .map(|model| json!({ "model": model, "label": model, "description": VIA_LITHE }));
+    let Some(picker) = root.get_mut(PICKER) else {
+        if !models.is_empty() {
+            root.insert(
+                PICKER.into(),
+                json!({ OPTIONS: options.collect::<Vec<_>>(), REPLACE: true }),
+            );
         }
         return Ok(());
+    };
+    let picker = picker.as_object_mut().ok_or_else(invalid_file)?;
+    let Some(options_value) = picker.get_mut(OPTIONS) else {
+        return Ok(());
+    };
+    let rows = options_value.as_array_mut().ok_or_else(invalid_file)?;
+    if !rows.iter().any(lithe_row) {
+        return Ok(());
     }
-    let options: Vec<Value> = models
-        .iter()
-        .map(|model| {
-            json!({
-                "model": model,
-                "label": model,
-                "description": VIA_LITHE,
-            })
-        })
-        .collect();
-    root.insert(PICKER.into(), json!({ OPTIONS: options, REPLACE: true }));
+    rows.retain(|row| !lithe_row(row));
+    rows.extend(options);
+    if rows.is_empty() {
+        picker.shift_remove(OPTIONS);
+        if picker.get(REPLACE) == Some(&Value::Bool(true)) {
+            picker.shift_remove(REPLACE);
+        }
+        if picker.is_empty() {
+            root.shift_remove(PICKER);
+        }
+    }
     Ok(())
 }
 
