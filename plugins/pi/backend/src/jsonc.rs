@@ -22,7 +22,7 @@
 //! that is not exactly the changed file, or another comment went missing,
 //! nothing is written.
 
-use jsonc_parser::cst::{CstInputValue, CstObject, CstObjectProp, CstRootNode};
+use jsonc_parser::cst::{CstInputValue, CstNode, CstObject, CstRootNode};
 use jsonc_parser::ParseOptions;
 use serde_json::{Map, Value};
 
@@ -272,8 +272,9 @@ fn pi_options() -> ParseOptions {
 /// Changes the properties of `object` from `before` to `after`, noting in
 /// `dropped` the comments a removed property takes with it. Values that
 /// differ are replaced, objects changed property by property, and an array
-/// that gained items in front gets just those. `None` when the tree has no
-/// property Pi read.
+/// whose items it keeps stay in their order loses the items it drops, with
+/// their comments, and gets the new ones where they stand. `None` when the
+/// tree has no property or item Pi read.
 fn patch(
     object: &CstObject,
     before: &Map<String, Value>,
@@ -282,7 +283,7 @@ fn patch(
 ) -> Option<()> {
     for key in before.keys().filter(|key| !after.contains_key(*key)) {
         let property = object.get(key)?;
-        dropped.extend(own_comments(&property));
+        dropped.extend(own_comments(property.to_string(), property.next_siblings()));
         property.remove();
     }
     for (key, new) in after {
@@ -298,10 +299,22 @@ fn patch(
             (Value::Object(old), Value::Object(new)) => {
                 patch(&property.object_value()?, old, new, dropped)?;
             }
-            (Value::Array(old), Value::Array(new)) if new.ends_with(old) => {
+            (Value::Array(old), Value::Array(new)) if keeps_order(old, new) => {
                 let array = property.array_value()?;
-                for (index, item) in new[..new.len() - old.len()].iter().enumerate() {
-                    array.insert(index, input(item));
+                let elements = array.elements();
+                if elements.len() != old.len() {
+                    return None;
+                }
+                for (element, item) in elements.into_iter().zip(old).rev() {
+                    if !new.contains(item) {
+                        dropped.extend(own_comments(element.to_string(), element.next_siblings()));
+                        element.remove();
+                    }
+                }
+                for (index, item) in new.iter().enumerate() {
+                    if !old.contains(item) {
+                        array.insert(index, input(item));
+                    }
                 }
             }
             _ => property.set_value(input(new)),
@@ -310,15 +323,23 @@ fn patch(
     Some(())
 }
 
-/// The comments that go with a removed property: those inside it and those
-/// after it on its last line.
-fn own_comments(property: &CstObjectProp) -> Vec<String> {
-    let mut comments: Vec<String> = line_comments(&property.to_string())
+/// Whether the items `old` and `new` share stand in the same order in both,
+/// so `old` becomes `new` by removing and inserting items alone.
+fn keeps_order(old: &[Value], new: &[Value]) -> bool {
+    let kept = old.iter().filter(|item| new.contains(item));
+    let stays = new.iter().filter(|item| old.contains(item));
+    kept.eq(stays)
+}
+
+/// The comments that go with a removed property or array item: those inside
+/// it and those after it on its last line.
+fn own_comments(text: String, next: impl Iterator<Item = CstNode>) -> Vec<String> {
+    let mut comments: Vec<String> = line_comments(&text)
         .1
         .into_iter()
         .map(str::to_string)
         .collect();
-    for sibling in property.next_siblings() {
+    for sibling in next {
         if sibling.is_newline() {
             break;
         }
@@ -491,6 +512,25 @@ mod tests {
                 "{\n  // providers\n  \"a\": 10, // about a\n  \"d\": [\"w\", \"x\",], // d\n  \"e\": {\n    \"f\": \"g\",\n  },\n}\n"
             )
         );
+    }
+
+    #[test]
+    fn array_items_are_removed_and_inserted_keeping_the_other_comments() {
+        let text = "{\n  \"m\": [\n    // first\n    { \"id\": \"a\" },\n    { \"id\": \"b\" }, // about b\n    { \"id\": \"c\" },\n  ],\n}\n";
+        let before = object_of(models(text).expect("read"));
+        let mut after = before.clone();
+        after.insert(
+            "m".into(),
+            json!([{ "id": "a" }, { "id": "n" }, { "id": "c" }, { "id": "z" }]),
+        );
+        let written = models_text(text, &before, after.clone()).expect("written");
+        assert_eq!(models(&written), Some(Value::Object(after)));
+        assert!(written.contains("// first"), "{written}");
+        assert!(!written.contains("// about b"), "{written}");
+        // Items that change places cannot keep their comments in place.
+        let mut swapped = before.clone();
+        swapped.insert("m".into(), json!([{ "id": "c" }, { "id": "a" }]));
+        assert_eq!(models_text(text, &before, swapped), None);
     }
 
     #[test]

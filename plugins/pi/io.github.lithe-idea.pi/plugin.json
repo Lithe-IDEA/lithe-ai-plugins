@@ -139,6 +139,7 @@
             "addProvider",
             "updateProvider",
             "removeProvider",
+            "setProviderModels",
             "setModel",
             "setEffort",
             "setProvider"
