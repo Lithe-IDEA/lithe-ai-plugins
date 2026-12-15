@@ -107,6 +107,8 @@ const MODEL_SETTINGS: &str = "modelSettings";
 const EFFORT_LEVEL: &str = "effortLevel";
 const FAST_MODE: &str = "fastMode";
 const PICKER: &str = "modelPicker";
+/// Description Lithe gives every `/model` row it writes.
+const VIA_LITHE: &str = "via Lithe";
 const OPTIONS: &str = "options";
 const REPLACE: &str = "replaceBuiltInOptions";
 /// `.claude.json` 里订阅带来的额外模型。
@@ -605,6 +607,11 @@ fn plain_row(row: &Value, extras: &[Extra]) -> bool {
     let Some(row) = row.as_object() else {
         return false;
     };
+    if row.get("description").and_then(Value::as_str) == Some(VIA_LITHE) {
+        return row
+            .keys()
+            .all(|key| ["model", "label", "description"].contains(&key.as_str()));
+    }
     let Some(name) = row
         .get("model")
         .and_then(Value::as_str)
@@ -617,6 +624,50 @@ fn plain_row(row: &Value, extras: &[Extra]) -> bool {
         "label" => name.is_some_and(|name| value == name),
         _ => false,
     })
+}
+
+fn lithe_row(row: &Value) -> bool {
+    row.as_object().is_some_and(|row| {
+        row.get("description").and_then(Value::as_str) == Some(VIA_LITHE)
+            && row
+                .iter()
+                .all(|(key, _)| ["model", "label", "description"].contains(&key.as_str()))
+    })
+}
+
+/// 把 Lithe 的全局供应商激活的模型写进 `/model` 菜单，像 magpie 那样：菜单
+/// 不存在或全是 Lithe 写的行时由这里重写，`replaceBuiltInOptions` 藏掉内置
+/// 阵容；用户自己写过行就原样留着。没有模型时只删 Lithe 写的菜单。
+pub fn set_provider_menu(
+    root: &mut Map<String, Value>,
+    models: &[String],
+) -> Result<(), FunctionError> {
+    let old: Vec<Value> = picker(root)
+        .and_then(|picker| picker[OPTIONS].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let owns = picker(root).is_some() && !old.is_empty() && old.iter().all(lithe_row);
+    if picker(root).is_some() && !owns {
+        return Ok(());
+    }
+    if models.is_empty() {
+        if owns {
+            root.shift_remove(PICKER);
+        }
+        return Ok(());
+    }
+    let options: Vec<Value> = models
+        .iter()
+        .map(|model| {
+            json!({
+                "model": model,
+                "label": model,
+                "description": VIA_LITHE,
+            })
+        })
+        .collect();
+    root.insert(PICKER.into(), json!({ OPTIONS: options, REPLACE: true }));
+    Ok(())
 }
 
 /// 让 CLI 的菜单只显示 `shown`（Core 按列出的先后给）。内置阵容和额外模型

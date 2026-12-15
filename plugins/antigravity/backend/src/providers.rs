@@ -12,6 +12,7 @@
 //! stored write-only in this plugin's own host credential namespace
 //! (`provider:<id>`), completely isolated from Google account credentials.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use lithe_plugin_sdk::{Credentials, FunctionError, PluginError};
@@ -26,12 +27,13 @@ pub const READ: &str = "antigravity.providers.read";
 pub const EDIT: &str = "antigravity.providers.edit";
 
 #[cfg(test)]
-pub const OPERATIONS: [&str; 5] = [
+pub const OPERATIONS: [&str; 6] = [
     "addProvider",
     "updateProvider",
     "removeProvider",
     "setProvider",
     "setModel",
+    "setProviderModels",
 ];
 
 pub(crate) const GOOGLE_ACCOUNT: &str = "googleAccount";
@@ -41,6 +43,9 @@ pub(crate) const GEMINI_DEFAULT_BASE_URL: &str = "https://generativelanguage.goo
 
 const CREDENTIAL_PREFIX: &str = "provider:";
 const ACTIVE_PROVIDER_KEY: &str = "active:provider";
+/// Keys of the custom models Lithe writes; user entries keep their names.
+const LITHE_MODEL_PREFIX: &str = "lithe/";
+const GOOGLE_GEMINI_PROVIDER: &str = "API_PROVIDER_GOOGLE_GEMINI";
 const MAX_CREDENTIAL_KEY: usize = 128;
 pub(crate) const MAX_KEY_BYTES: usize = 1024;
 const MAX_URL_BYTES: usize = 2048;
@@ -188,31 +193,61 @@ struct CustomEndpoint {
 fn custom_endpoint(root: &Map<String, Value>) -> Option<CustomEndpoint> {
     let entries = root
         .get("customModelsConfig")
-        .and_then(|config| config.get("customModels"))
-        .and_then(Value::as_array)?;
+        .and_then(|config| config.get("customModels"))?;
     let mut endpoint: Option<CustomEndpoint> = None;
-    for entry in entries {
-        let Some((base_url, model)) = entry
-            .get("modelName")
-            .and_then(Value::as_str)
-            .and_then(parse_custom_model_name)
-        else {
-            continue;
+    let mut add = |base_url: String, model: String, label: String| {
+        let label = label.trim();
+        let label = if label.is_empty() {
+            model.as_str()
+        } else {
+            label
         };
-        let label = entry
-            .get("label")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|label| !label.is_empty())
-            .unwrap_or(&model)
-            .to_string();
         let endpoint = endpoint.get_or_insert_with(|| CustomEndpoint {
             base_url: base_url.clone(),
             models: Vec::new(),
         });
-        if endpoint.base_url == base_url && model_ok(&label) && !endpoint.models.contains(&label) {
-            endpoint.models.push(label);
+        if endpoint.base_url == base_url
+            && model_ok(label)
+            && !endpoint.models.contains(&label.to_string())
+        {
+            endpoint.models.push(label.to_string());
         }
+    };
+    match entries {
+        Value::Array(entries) => {
+            for entry in entries {
+                let Some((base_url, model)) = entry
+                    .get("modelName")
+                    .and_then(Value::as_str)
+                    .and_then(parse_custom_model_name)
+                else {
+                    continue;
+                };
+                let label = entry
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&model)
+                    .to_string();
+                add(base_url, model, label);
+            }
+        }
+        Value::Object(entries) => {
+            for (key, entry) in entries {
+                let Some((base_url, model)) = entry
+                    .get("modelName")
+                    .and_then(Value::as_str)
+                    .and_then(parse_custom_model_name)
+                else {
+                    continue;
+                };
+                let label = key
+                    .strip_prefix(LITHE_MODEL_PREFIX)
+                    .unwrap_or(key)
+                    .to_string();
+                add(base_url, model, label);
+            }
+        }
+        _ => return None,
     }
     endpoint
 }
@@ -241,7 +276,8 @@ fn snapshot(root: &Map<String, Value>, keys: Option<&dyn KeyStore>) -> Value {
         .get("model")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|model| model_ok(model));
+        .filter(|model| model_ok(model))
+        .map(|model| model.strip_prefix(LITHE_MODEL_PREFIX).unwrap_or(model));
     let model_provider = root.get("modelProvider").and_then(Value::as_str);
     let custom = custom_endpoint(root);
     let key_set = keys.and_then(active_key).is_some();
@@ -324,15 +360,15 @@ struct Saved {
     id: String,
     base_url: String,
     model: Option<String>,
+    models: Option<Vec<String>>,
 }
 
 impl Saved {
     fn of(provider: &Value) -> Result<Self, FunctionError> {
         let object = provider.as_object().ok_or_else(invalid_params)?;
-        if object
-            .keys()
-            .any(|key| !["id", "name", "baseUrl", "protocol", "model"].contains(&key.as_str()))
-        {
+        if object.keys().any(|key| {
+            !["id", "name", "baseUrl", "protocol", "model", "models"].contains(&key.as_str())
+        }) {
             return Err(invalid_params());
         }
         let id = provider["id"]
@@ -352,13 +388,36 @@ impl Saved {
         }
         let model = match &provider["model"] {
             Value::Null => None,
-            Value::String(model) if model_ok(model) && !model.contains('/') => Some(model.clone()),
+            Value::String(model) if model_ok(model) => Some(model.clone()),
+            _ => return Err(invalid_params()),
+        };
+        let models = match &provider["models"] {
+            Value::Null => None,
+            Value::Array(items) => {
+                if items.len() > 512 {
+                    return Err(invalid_params());
+                }
+                let mut seen = BTreeSet::new();
+                let mut models = Vec::new();
+                for item in items {
+                    let model = item
+                        .as_str()
+                        .filter(|model| model_ok(model))
+                        .ok_or_else(invalid_params)?;
+                    if !seen.insert(model) {
+                        return Err(invalid_params());
+                    }
+                    models.push(model.to_string());
+                }
+                Some(models)
+            }
             _ => return Err(invalid_params()),
         };
         Ok(Self {
             id: id.to_string(),
             base_url: base_url.to_string(),
             model,
+            models,
         })
     }
 }
@@ -389,6 +448,8 @@ enum Change {
         saved: Option<Saved>,
     },
     SetModel(String),
+    /// The models the active custom endpoint lists, for `setProviderModels`.
+    Models(Vec<String>),
 }
 
 impl Change {
@@ -453,6 +514,30 @@ impl Change {
             Some("removeProvider") => {
                 only(&["id"])?;
                 id().map(Self::Remove)
+            }
+            Some("setProviderModels") => {
+                only(&["op", "id", "models"])?;
+                model_ok(change["id"].as_str().ok_or_else(invalid_params)?)
+                    .then_some(())
+                    .ok_or_else(invalid_params)?;
+                let items = change["models"].as_array().ok_or_else(invalid_params)?;
+                if items.len() > 512 {
+                    return Err(invalid_params());
+                }
+                let mut seen = BTreeSet::new();
+                let mut models = Vec::new();
+                for item in items {
+                    let id = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| model_ok(id))
+                        .ok_or_else(invalid_params)?;
+                    if !seen.insert(id) {
+                        return Err(invalid_params());
+                    }
+                    models.push(id.to_string());
+                }
+                Ok(Self::Models(models))
             }
             Some("setProvider") => {
                 only(&["id", "provider"])?;
@@ -563,6 +648,34 @@ pub fn edit(params: &Value, keys: Option<&dyn KeyStore>) -> Result<Value, Functi
         Change::SetModel(model) => {
             root.insert("model".into(), json!(model));
         }
+        Change::Models(models) => {
+            let base = custom_endpoint(&root).map(|endpoint| endpoint.base_url);
+            if let Some(base_url) = base {
+                let mut custom = root
+                    .get("customModelsConfig")
+                    .and_then(|config| config.get("customModels"))
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                custom.retain(|key, _| !key.starts_with(LITHE_MODEL_PREFIX));
+                for model in models {
+                    custom.insert(
+                        format!("{LITHE_MODEL_PREFIX}{model}"),
+                        json!({
+                            "apiProvider": GOOGLE_GEMINI_PROVIDER,
+                            "modelName": format_custom_model_name(&base_url, &model),
+                        }),
+                    );
+                }
+                let mut config = root
+                    .get("customModelsConfig")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                config.insert("customModels".into(), Value::Object(custom));
+                root.insert("customModelsConfig".into(), Value::Object(config));
+            }
+        }
     }
     let changed = root != before;
     if changed {
@@ -587,18 +700,49 @@ fn delete_key(keys: Option<&dyn KeyStore>, name: &str) -> Result<(), FunctionErr
 /// Points `settings.json` at a provider Lithe keeps: `modelProvider: "gemini"`
 /// with one custom model on its endpoint, which also becomes the model.
 fn use_custom_provider(root: &mut Map<String, Value>, provider: &Saved) {
-    let model = provider.model.as_deref().unwrap_or("gemini-2.5-pro");
-    root.insert("modelProvider".into(), json!(GEMINI_API));
-    root.insert(
-        "customModelsConfig".into(),
-        json!({
-            "customModels": [{
+    let listed: Vec<String> = match &provider.models {
+        Some(models) => models.clone(),
+        None => provider.model.iter().cloned().collect(),
+    };
+    let chosen = provider
+        .model
+        .clone()
+        .filter(|model| listed.iter().any(|listed| listed == model))
+        .or_else(|| listed.first().cloned())
+        .unwrap_or_else(|| "gemini-2.5-pro".to_string());
+    // Keep the user's own custom models; Lithe's entries are rewritten.
+    let mut custom = root
+        .get("customModelsConfig")
+        .and_then(|config| config.get("customModels"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    custom.retain(|key, _| !key.starts_with(LITHE_MODEL_PREFIX));
+    for model in &listed {
+        custom.insert(
+            format!("{LITHE_MODEL_PREFIX}{model}"),
+            json!({
+                "apiProvider": GOOGLE_GEMINI_PROVIDER,
                 "modelName": format_custom_model_name(&provider.base_url, model),
-                "label": model,
-            }]
-        }),
+            }),
+        );
+    }
+    root.insert("modelProvider".into(), json!(GEMINI_API));
+    if custom.is_empty() {
+        root.shift_remove("customModelsConfig");
+    } else {
+        let mut config = root
+            .get("customModelsConfig")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        config.insert("customModels".into(), Value::Object(custom));
+        root.insert("customModelsConfig".into(), Value::Object(config));
+    }
+    root.insert(
+        "model".into(),
+        json!(format!("{LITHE_MODEL_PREFIX}{chosen}")),
     );
-    root.insert("model".into(), json!(model));
 }
 
 /// The key a probe uses for a provider when the request gives none: the one
@@ -906,6 +1050,40 @@ pub(crate) mod tests {
             json!([
                 { "id": "Pro", "provider": "custom" },
                 { "id": "gemini-2.5-flash", "provider": "custom" }
+            ])
+        );
+    }
+
+    #[test]
+    fn activated_global_models_use_the_map_format_and_read_back_by_id() {
+        let dir = Scratch::new();
+        let settings = dir.settings();
+        let keys = Keys::default();
+        let saved = json!({ "id": "relay", "name": "Relay",
+            "baseUrl": "https://relay.example/v1beta", "model": "vendor/model-a",
+            "models": ["vendor/model-a", "vendor/model-b"] });
+        edit_now(
+            &settings,
+            &keys,
+            json!({ "op": "updateProvider", "provider": saved, "key": "sk-1", "active": true }),
+        );
+        let text = fs::read_to_string(&settings).expect("settings");
+        let root: Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(root["model"], "lithe/vendor/model-a");
+        assert_eq!(
+            root["customModelsConfig"]["customModels"]["lithe/vendor/model-b"],
+            json!({
+                "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
+                "modelName": "gemini-api://https://relay.example/v1beta/models/vendor/model-b"
+            })
+        );
+        let answer = read_now(&settings, &keys);
+        assert_eq!(answer["model"]["id"], "vendor/model-a");
+        assert_eq!(
+            answer["models"],
+            json!([
+                { "id": "vendor/model-a", "provider": "custom" },
+                { "id": "vendor/model-b", "provider": "custom" }
             ])
         );
     }

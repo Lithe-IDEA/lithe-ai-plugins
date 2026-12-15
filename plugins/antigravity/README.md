@@ -4,7 +4,7 @@
 在 Lithe 里通过官方 `agy acp`（Agent Client Protocol v1）流式对话、审批工具调用、切换模型/推理强度/模式和查看计划；
 在终端里运行 `agy` 与继续会话；把本机 `transcript.jsonl`（并用只读方式从 `conversation_summaries.db` 补全标题、工作目录与父子线程）交给 Lithe 统计用量、历史与全文搜索；
 在 Lithe 资源库读写 `~/.gemini/config/mcp_config.json`（`serverUrl`）和 `~/.gemini/config/hooks.json`；
-在 AI 管理窗口管理自定义 Gemini 兼容端点（`modelProvider: "gemini"` + `customModelsConfig`）；
+在 AI 管理窗口管理自定义 Gemini 兼容端点（`modelProvider: "gemini"` + `customModelsConfig`）；全局供应商激活的模型按 magpie 写进 `customModelsConfig.customModels` 对象（键 `lithe/<模型 ID>`，值为 `apiProvider: "API_PROVIDER_GOOGLE_GEMINI"` 和 `modelName: "gemini-api://<地址>/models/<模型>"`，用户自己的条目保留），当前模型写对应的 `lithe/` 键，读回时去掉前缀报告模型 ID；清单支持 `setProviderModels`；
 协议预设带 Lithe 的基础协议名 `wire: "geminiGenerateContent"`，Lithe 全局供应商清单里说 Gemini 协议的供应商据此出现在本 Agent 的模型选择里（[Lithe-core-rust#355](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/355)）。
 
 插件不携带 `agy` 本体，直接调用用户本机已安装的 `agy`。

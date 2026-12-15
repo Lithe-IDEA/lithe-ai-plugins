@@ -36,6 +36,7 @@
 //! 自己的进程环境：那不是 CLI 运行时的环境。密钥只写不读出：不进回答、错误
 //! 和日志，凭据服务里存的只是本插件自己的。
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
@@ -54,7 +55,7 @@ pub const EDIT: &str = "claude.providers.edit";
 
 /// 清单里声明的修改，也是 `edit` 接受的全部修改；测试用它核对清单。
 #[cfg(test)]
-pub const OPERATIONS: [&str; 8] = [
+pub const OPERATIONS: [&str; 9] = [
     "addProvider",
     "updateProvider",
     "removeProvider",
@@ -63,6 +64,7 @@ pub const OPERATIONS: [&str; 8] = [
     "setEffort",
     "setSpeed",
     "setModelMenu",
+    "setProviderModels",
 ];
 
 /// `env.ANTHROPIC_BASE_URL` 这个供应商的 ID 和显示名。CLI 不给它起名字，
@@ -546,15 +548,15 @@ struct Saved {
     id: String,
     base_url: String,
     model: Option<String>,
+    models: Option<Vec<String>>,
 }
 
 impl Saved {
     fn of(provider: &Value) -> Result<Self, FunctionError> {
         let object = provider.as_object().ok_or_else(invalid_params)?;
-        if object
-            .keys()
-            .any(|key| !["id", "name", "baseUrl", "protocol", "model"].contains(&key.as_str()))
-        {
+        if object.keys().any(|key| {
+            !["id", "name", "baseUrl", "protocol", "model", "models"].contains(&key.as_str())
+        }) {
             return Err(invalid_params());
         }
         let text = |key: &str, valid: fn(&str) -> bool| {
@@ -573,10 +575,33 @@ impl Saved {
             Value::Null => None,
             _ => Some(text("model", name_ok).ok_or_else(invalid_params)?),
         };
+        let models = match &provider["models"] {
+            Value::Null => None,
+            Value::Array(items) => {
+                if items.len() > 512 {
+                    return Err(invalid_params());
+                }
+                let mut seen = BTreeSet::new();
+                let mut models = Vec::new();
+                for item in items {
+                    let model = item
+                        .as_str()
+                        .filter(|model| name_ok(model))
+                        .ok_or_else(invalid_params)?;
+                    if !seen.insert(model) {
+                        return Err(invalid_params());
+                    }
+                    models.push(model.to_string());
+                }
+                Some(models)
+            }
+            _ => return Err(invalid_params()),
+        };
         Ok(Self {
             id,
             base_url,
             model,
+            models,
         })
     }
 }
@@ -614,6 +639,8 @@ enum Change {
     Speed(String),
     /// CLI 的 `/model` 菜单只显示这些模型。
     Menu(Vec<String>),
+    /// 全局供应商的模型清单，写成 `/model` 菜单的 Lithe 行。
+    ProviderModels(Vec<String>),
 }
 
 impl Change {
@@ -718,6 +745,28 @@ impl Change {
                 only(&["speed"])?;
                 level("speed")?.map(Self::Speed).ok_or_else(invalid_params)
             }
+            Some("setProviderModels") => {
+                only(&["id", "models"])?;
+                let _ = id()?;
+                let items = change["models"].as_array().ok_or_else(invalid_params)?;
+                if items.len() > 512 {
+                    return Err(invalid_params());
+                }
+                let mut seen = BTreeSet::new();
+                let mut models = Vec::new();
+                for item in items {
+                    let id = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| name_ok(id))
+                        .ok_or_else(invalid_params)?;
+                    if !seen.insert(id) {
+                        return Err(invalid_params());
+                    }
+                    models.push(id.to_string());
+                }
+                Ok(Self::ProviderModels(models))
+            }
             Some("setModelMenu") => {
                 only(&["models"])?;
                 let ids = change["models"].as_array().ok_or_else(invalid_params)?;
@@ -808,6 +857,7 @@ fn edit(
                 if let Some(model) = &provider.model {
                     write_model(&mut root, model)?;
                 }
+                models::set_provider_menu(&mut root, provider.models.as_deref().unwrap_or(&[]))?;
             }
             match key {
                 Key::Keep => None,
@@ -834,6 +884,7 @@ fn edit(
             if let Some(model) = &provider.model {
                 write_model(&mut root, model)?;
             }
+            models::set_provider_menu(&mut root, provider.models.as_deref().unwrap_or(&[]))?;
             None
         }
         Change::UseOther(id) => {
@@ -844,6 +895,7 @@ fn edit(
                         env.shift_remove(BASE_URL);
                         env.shift_remove(TOKEN);
                     }
+                    models::set_provider_menu(&mut root, &[])?;
                 }
                 // 配置里原有的自定义接口本来就在用，没什么可写。
                 CUSTOM => {}
@@ -881,6 +933,10 @@ fn edit(
         Change::Menu(shown) => {
             let first_party = first_party(&env_of(&root));
             models::set_menu(&mut root, extras, first_party, shown)?;
+            None
+        }
+        Change::ProviderModels(models) => {
+            models::set_provider_menu(&mut root, models)?;
             None
         }
     };
@@ -1399,6 +1455,56 @@ mod tests {
     const STATE_JSON: &str = r#"{"oauthAccount":{"emailAddress":"someone@example.test","accountUuid":"synthetic-uuid"},"projects":{}}"#;
 
     #[test]
+    fn activated_global_models_are_written_into_the_model_picker() {
+        let scratch = Scratch::new();
+        fs::write(scratch.state(), STATE_JSON).expect("state");
+        let provider = json!({ "id": "gateway", "name": "Team gateway",
+            "baseUrl": "https://gateway.example.test/anthropic", "model": "glm-5",
+            "models": ["glm-5", "glm-5-air"] });
+        let active = json!({ "op": "updateProvider", "provider": provider,
+            "key": "sk-global", "active": true });
+        assert!(scratch.call(&active, &scratch.1).expect("activate"));
+        let settings: Value = serde_json::from_str(&scratch.text()).expect("settings");
+        assert_eq!(
+            settings["modelPicker"]["replaceBuiltInOptions"],
+            json!(true)
+        );
+        assert_eq!(
+            settings["modelPicker"]["options"],
+            json!([
+                { "model": "glm-5", "label": "glm-5", "description": "via Lithe" },
+                { "model": "glm-5-air", "label": "glm-5-air", "description": "via Lithe" }
+            ])
+        );
+        // The user's own picker is not overwritten.
+        fs::write(
+            scratch.settings(),
+            r#"{"modelPicker":{"options":[{"model":"mine","label":"Mine"}]}}"#,
+        )
+        .expect("settings");
+        scratch.call(&active, &scratch.1).expect("activate again");
+        let settings: Value = serde_json::from_str(&scratch.text()).expect("settings");
+        assert_eq!(
+            settings["modelPicker"]["options"],
+            json!([{ "model": "mine", "label": "Mine" }])
+        );
+        // Leaving for the first-party endpoint removes Lithe's picker rows.
+        fs::write(
+            scratch.settings(),
+            r#"{"modelPicker":{"replaceBuiltInOptions":true,"options":[{"model":"glm-5","label":"glm-5","description":"via Lithe"}]}}"#,
+        )
+        .expect("settings");
+        scratch
+            .call(
+                &json!({ "op": "setProvider", "id": "firstParty" }),
+                &scratch.1,
+            )
+            .expect("use first party");
+        let settings: Value = serde_json::from_str(&scratch.text()).expect("settings");
+        assert!(settings.get("modelPicker").is_none());
+    }
+
+    #[test]
     fn a_custom_endpoint_reports_its_address_and_only_names() {
         let scratch = Scratch::new();
         fs::write(scratch.state(), STATE_JSON).expect("state");
@@ -1799,6 +1905,9 @@ mod tests {
                 "setEffort" => json!({ "op": op, "effort": "high" }),
                 "setSpeed" => json!({ "op": op, "speed": "standard" }),
                 "setModelMenu" => json!({ "op": op, "models": ["opus"] }),
+                "setProviderModels" => {
+                    json!({ "op": op, "id": "gateway", "models": [{ "id": "m" }] })
+                }
                 _ => panic!("{op}"),
             };
             assert!(Change::of(&change).is_ok(), "{op}");
