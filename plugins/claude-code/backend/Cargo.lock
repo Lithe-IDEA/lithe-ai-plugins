@@ -746,7 +746,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 [[package]]
 name = "lithe-agent-sessions"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "globset",
  "lithe-platform",
@@ -756,12 +756,13 @@ dependencies = [
  "serde_json",
  "sha2",
  "walkdir",
+ "winapi-util",
 ]
 
 [[package]]
 name = "lithe-build"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "base64 0.22.1",
  "lithe-debug",
@@ -783,9 +784,11 @@ dependencies = [
 [[package]]
 name = "lithe-core-rules"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
+ "lithe-document-uri",
  "lithe-platform",
+ "lithe-plugin-model",
  "serde",
  "serde_json",
  "unicode-normalization",
@@ -794,7 +797,7 @@ dependencies = [
 [[package]]
 name = "lithe-debug"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "base64 0.22.1",
  "lithe-diagnostics",
@@ -809,7 +812,7 @@ dependencies = [
 [[package]]
 name = "lithe-diagnostics"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "chrono",
  "lithe-platform",
@@ -823,7 +826,7 @@ dependencies = [
 [[package]]
 name = "lithe-document-uri"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "lithe-platform",
  "lithe-protocol",
@@ -835,7 +838,7 @@ dependencies = [
 [[package]]
 name = "lithe-execution"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "ignore",
  "lithe-core-rules",
@@ -854,7 +857,7 @@ dependencies = [
 [[package]]
 name = "lithe-git-host"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "libc",
  "lithe-platform",
@@ -868,7 +871,7 @@ dependencies = [
 [[package]]
 name = "lithe-platform"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "libc",
  "windows-sys",
@@ -877,7 +880,7 @@ dependencies = [
 [[package]]
 name = "lithe-plugin-agents"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "globset",
  "lithe-plugin-model",
@@ -888,7 +891,7 @@ dependencies = [
 [[package]]
 name = "lithe-plugin-backend"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "lithe-plugin-model",
  "serde",
@@ -898,7 +901,7 @@ dependencies = [
 [[package]]
 name = "lithe-plugin-functions"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "lithe-plugin-model",
  "serde",
@@ -907,7 +910,7 @@ dependencies = [
 [[package]]
 name = "lithe-plugin-grammar"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "lithe-plugin-model",
  "serde",
@@ -917,7 +920,7 @@ dependencies = [
 [[package]]
 name = "lithe-plugin-keymap-import"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "lithe-plugin-model",
  "lithe-protocol",
@@ -928,7 +931,7 @@ dependencies = [
 [[package]]
 name = "lithe-plugin-language-servers"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "lithe-plugin-model",
  "lithe-protocol",
@@ -939,7 +942,7 @@ dependencies = [
 [[package]]
 name = "lithe-plugin-manifest"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "lithe-build",
  "lithe-debug",
@@ -968,7 +971,7 @@ dependencies = [
 [[package]]
 name = "lithe-plugin-model"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "lithe-protocol",
  "regex",
@@ -979,7 +982,7 @@ dependencies = [
 [[package]]
 name = "lithe-plugin-output-links"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "lithe-document-uri",
  "lithe-platform",
@@ -994,7 +997,7 @@ dependencies = [
 [[package]]
 name = "lithe-plugin-rpc"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "lithe-platform",
  "lithe-plugin-keymap-import",
@@ -1009,7 +1012,7 @@ dependencies = [
 [[package]]
 name = "lithe-plugin-sdk"
 version = "0.4.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -1019,7 +1022,7 @@ dependencies = [
 [[package]]
 name = "lithe-plugin-ui"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "lithe-plugin-model",
  "serde_json",
@@ -1028,7 +1031,7 @@ dependencies = [
 [[package]]
 name = "lithe-project-generators"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "lithe-platform",
  "lithe-plugin-model",
@@ -1043,7 +1046,7 @@ dependencies = [
 [[package]]
 name = "lithe-protocol"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1052,7 +1055,7 @@ dependencies = [
 [[package]]
 name = "lithe-remote"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "base64 0.22.1",
  "rusqlite",
@@ -1064,7 +1067,7 @@ dependencies = [
 [[package]]
 name = "lithe-request-context"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "lithe-diagnostics",
  "regex",
@@ -1075,7 +1078,7 @@ dependencies = [
 [[package]]
 name = "lithe-terminal"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "base64 0.22.1",
  "encoding_rs",
@@ -1086,7 +1089,7 @@ dependencies = [
 [[package]]
 name = "lithe-toolchain"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "ignore",
  "lithe-platform",
@@ -1100,7 +1103,7 @@ dependencies = [
 [[package]]
 name = "lithe-vcs"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "lithe-core-rules",
  "lithe-platform",
@@ -1113,7 +1116,7 @@ dependencies = [
 [[package]]
 name = "lithe-workspace"
 version = "0.1.0"
-source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=c44c97671d414f34de684e40deca46acfac60586#c44c97671d414f34de684e40deca46acfac60586"
+source = "git+https://github.com/Lithe-IDEA/Lithe-core-rust?rev=87f021a61c65b7e6c3a1470bb29193bbbe8029f2#87f021a61c65b7e6c3a1470bb29193bbbe8029f2"
 dependencies = [
  "lithe-diagnostics",
  "lithe-git-host",
