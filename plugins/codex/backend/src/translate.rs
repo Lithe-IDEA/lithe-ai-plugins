@@ -28,6 +28,7 @@ use lithe_plugin_sdk::{AgentComposerKind, AgentReference};
 use serde_json::{json, Value};
 
 use crate::composer::{self, Catalog};
+use crate::models::version_number;
 use crate::settings::{self, Access, Model, Profile};
 use crate::text::{head, label, one_line, tail};
 use crate::usage::{self, Counts};
@@ -74,6 +75,7 @@ const OPT_OUT: &[&str] = &[
 pub struct Effects {
     pub writes: Vec<String>,
     pub events: Vec<Value>,
+    pub cli_update_required: bool,
 }
 
 impl Effects {
@@ -168,6 +170,7 @@ pub struct Translator {
     queued: Option<(u64, String, Vec<String>, Vec<AgentReference>)>,
     /// The turn Codex is working on.
     turn: Option<u64>,
+    turn_model: Option<String>,
     /// Codex's ID of that turn, once it named it.
     codex_turn: Option<String>,
     /// The user cancelled the turn.
@@ -263,6 +266,7 @@ impl Translator {
             broken: None,
             queued: None,
             turn: None,
+            turn_model: None,
             codex_turn: None,
             cancelling: false,
             interrupted: false,
@@ -372,6 +376,7 @@ impl Translator {
         let Some(thread) = self.thread.clone() else {
             return;
         };
+        self.turn_model = self.chosen_model.as_ref().or(self.model.as_ref()).cloned();
         // A prompt of images alone has no text item.
         let mut input = Vec::with_capacity(images.len() + 1);
         if !text.is_empty() || images.is_empty() {
@@ -713,6 +718,7 @@ impl Translator {
 
     fn end_turn(&mut self) {
         self.turn = None;
+        self.turn_model = None;
         self.queued = None;
         self.codex_turn = None;
         self.cancelling = false;
@@ -732,10 +738,47 @@ impl Translator {
             .map(|m| head(m.trim(), MAX_TEXT))
             .filter(|m| !m.is_empty())
         {
-            ended["message"] = message.into();
+            self.report_turn_failure(&mut ended, message, effects);
         }
         effects.event(ended);
         self.end_turn();
+    }
+
+    fn report_turn_failure(&self, ended: &mut Value, message: &str, effects: &mut Effects) {
+        if self.needs_cli_update(message) {
+            effects.cli_update_required = true;
+            effects.notice("warning", message, "agents.cliUpdateRequired");
+        } else {
+            ended["message"] = message.into();
+        }
+    }
+
+    fn needs_cli_update(&self, message: &str) -> bool {
+        let Some(model) = self.turn_model.as_deref() else {
+            return false;
+        };
+        // Codex first shipped these catalog entries in 0.171.0 (openai/codex#62106).
+        // A rejection on a version with the catalog can just be account access.
+        if self.model.as_deref() != Some(model)
+            || !matches!(model, "gpt-6.2-sol" | "gpt-6.2-astra")
+            || !self
+                .version
+                .as_deref()
+                .and_then(version_number)
+                .is_some_and(|version| version < (0, 171, 0))
+            || self
+                .models
+                .as_ref()
+                .is_some_and(|models| models.iter().any(|listed| listed.value == model))
+        {
+            return false;
+        }
+        let Ok(response) = serde_json::from_str::<Value>(message) else {
+            return false;
+        };
+        response["status"] == 400
+            && response["error"]["code"] == "model_not_found"
+            && response["error"]["subreason"] == "model_not_in_accessible_catalog"
     }
 
     /// Lines the server wrote to standard output. A line that is not a JSON
@@ -1273,7 +1316,11 @@ impl Translator {
                 .unwrap_or_default();
             let message = head(message.trim(), MAX_TEXT);
             if !message.is_empty() {
-                ended["message"] = message.into();
+                if reason == "failed" {
+                    self.report_turn_failure(&mut ended, &message, effects);
+                } else {
+                    ended["message"] = message.into();
+                }
             }
         }
         effects.event(ended);
@@ -2465,6 +2512,45 @@ mod tests {
             next.events[2],
             json!({ "kind": "turnEnded", "turn": 2, "reason": "maxTokens", "message": "context full" })
         );
+    }
+
+    #[test]
+    fn a_catalog_refusal_only_recommends_updating_a_known_incompatible_cli() {
+        let refusal = json!({"type":"error", "status":400, "error": {
+            "type":"invalid_request_error", "code":"model_not_found",
+            "subreason":"model_not_in_accessible_catalog", "message":"Model unavailable"
+        }})
+        .to_string();
+        for (version, model, should_update) in [
+            ("0.160.0", "gpt-6.2-sol", true),
+            ("0.175.0", "gpt-6.2-sol", false),
+            ("0.160.0", "gpt-6.1-sol", false),
+            ("unknown", "gpt-6.2-sol", false),
+        ] {
+            for message in [refusal.as_str(), "connection refused"] {
+                let mut translator = running();
+                translator.version = Some(version.into());
+                translator.model = Some(model.into());
+                let id = written(&translator.prompt(1, "check"))[0]["id"].clone();
+                let effects = translator.output(&lines(&[
+                    json!({"id":id,"result":{"turn":{"id":"t1"}}}),
+                    notify(
+                        "turn/completed",
+                        json!({"threadId":THREAD,"turn": {
+                            "id":"t1", "status":"failed", "error":{"message":message}
+                        }}),
+                    ),
+                ]));
+                assert_eq!(
+                    effects.events.iter().any(|event| event["kind"] == "notice"
+                        && event["code"] == "agents.cliUpdateRequired"),
+                    should_update && message == refusal,
+                    "{version} {model} {message}: {:?}",
+                    effects.events
+                );
+                assert_eq!(effects.events.last().unwrap()["reason"], "failed");
+            }
+        }
     }
 
     #[test]
