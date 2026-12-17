@@ -1,0 +1,28 @@
+[package]
+name = "magpie-backend"
+description = "Projects Magpie's local gateway ledger into Lithe session snapshots."
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.88"
+publish = false
+
+[[bin]]
+name = "backend"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
+lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "160380f93640aa7ddb3f543a644a8f8a0cb695a5" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "160380f93640aa7ddb3f543a644a8f8a0cb695a5" }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+opt-level = "s"

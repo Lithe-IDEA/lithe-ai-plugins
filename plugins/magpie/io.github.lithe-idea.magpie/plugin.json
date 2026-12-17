@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 0,
+  "id": "io.github.lithe-idea.magpie",
+  "displayName": "Magpie",
+  "version": "0.1.0",
+  "pluginAPIVersion": 0,
+  "requires": { "agents": 0, "backend": 0, "toolDefinitions": 0 },
+  "requiresTools": ["io.github.lithe-idea.magpie:magpie"],
+  "vendor": { "id": "io.github.lithe-idea", "displayName": "Lithe Community", "signatureRequirement": "none" },
+  "repository": "https://github.com/Lithe-IDEA/lithe-ai-plugins",
+  "permissions": ["agents.run", "agents.sessions.read", "backend.launch"],
+  "activationEvents": ["onAgent:magpie"],
+  "agents": [{
+    "id": "magpie",
+    "displayName": "Magpie",
+    "icon": { "path": "icons/magpie.svg", "darkPath": "icons/magpie-dark.svg", "mode": "original" },
+    "tool": "io.github.lithe-idea.magpie:magpie",
+    "terminal": { "arguments": ["tui"] },
+    "sessionSources": [{
+      "id": "usage",
+      "parserVersion": 1,
+      "roots": ["${env:XDG_CONFIG_HOME}/magpie", "${userHome}/.config/magpie"],
+      "include": ["usage.jsonl"],
+      "format": "jsonLines",
+      "paged": true,
+      "convert": "magpie.sessions.convert",
+      "scan": "magpie.sessions.scan",
+      "read": "magpie.sessions.read"
+    }]
+  }],
+  "toolDefinitions": [{
+    "id": "io.github.lithe-idea.magpie:magpie",
+    "displayName": "Magpie CLI",
+    "executableLayouts": [
+      { "path": "bin/magpie", "platforms": ["macos", "linux"] },
+      { "path": "bin/magpie.exe", "platforms": ["windows"] }
+    ],
+    "executables": [
+      { "id": "shell", "kind": "command", "command": "magpie" },
+      { "id": "detected", "kind": "toolchain", "scope": "installed" }
+    ],
+    "discovery": [{ "root": { "kind": "home" }, "pattern": ".local" }],
+    "version": { "arguments": ["--version"], "pattern": "(\\d+(?:\\.\\d+)+)" },
+    "commands": ["magpie"],
+    "launch": ["${executable}", "${arguments}"]
+  }],
+  "backend": { "launch": { "kind": "packaged", "path": "bin/backend" } }
+}
