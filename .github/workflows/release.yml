@@ -10,7 +10,7 @@ name: Release
 # changes.
 on:
   push:
-    tags: ["codex-v*", "claude-code-v*", "pi-v*", "antigravity-v*"]
+    tags: ["codex-v*", "claude-code-v*", "pi-v*", "antigravity-v*", "magpie-v*"]
 
 permissions:
   contents: read
@@ -36,6 +36,7 @@ jobs:
             claude-code-v*) directory=claude-code package=io.github.lithe-idea.claude-code name="Claude Code" min_desktop=desktop-v0.8.29 ;;
             pi-v*) directory=pi package=io.github.lithe-idea.pi name=Pi min_desktop=desktop-v0.8.27 ;;
             antigravity-v*) directory=antigravity package=io.github.lithe-idea.antigravity name=Antigravity min_desktop=desktop-v0.8.27 ;;
+            magpie-v*) directory=magpie package=io.github.lithe-idea.magpie name=Magpie min_desktop=desktop-v0.8.38 ;;
             *) echo "::error::$TAG names no plugin of this repository"; exit 1 ;;
           esac
           {
@@ -90,7 +91,11 @@ jobs:
           done
           notes="plugins/$DIRECTORY/docs/releases/v$VERSION.md"
           {
-            echo "兼容性：按插件契约 v0（schemaVersion 0、pluginAPIVersion 0）编写，需要 Lithe 桌面端 $MIN_DESKTOP 或更新版本；更早的桌面端会拒绝这个插件的清单。"
+            if [[ "$DIRECTORY" == magpie ]]; then
+              echo "兼容性：请使用 Lithe 桌面端 $MIN_DESKTOP 或更新版本，以支持历史用量刷新与跨来源去重。"
+            else
+              echo "兼容性：按插件契约 v0（schemaVersion 0、pluginAPIVersion 0）编写，需要 Lithe 桌面端 $MIN_DESKTOP 或更新版本；更早的桌面端会拒绝这个插件的清单。"
+            fi
             echo
             if [[ -s "$notes" ]]; then
               cat "$notes"
