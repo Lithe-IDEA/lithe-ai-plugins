@@ -1,0 +1,24 @@
+name: Magpie
+
+on:
+  pull_request:
+    paths:
+      - plugins/magpie/**
+      - .github/workflows/magpie.yml
+      - .github/workflows/plugin.yml
+  push:
+    branches: [main]
+    paths:
+      - plugins/magpie/**
+      - .github/workflows/magpie.yml
+      - .github/workflows/plugin.yml
+
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    uses: ./.github/workflows/plugin.yml
+    with:
+      directory: magpie
+      package: io.github.lithe-idea.magpie
