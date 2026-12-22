@@ -208,7 +208,10 @@ impl Catalog {
 
 /// 写清单的 Codex 的版本，`0.173.0` 这样的三段数字；预发布版只看数字。
 fn version(list: &Value) -> Option<(u64, u64, u64)> {
-    let text = list["client_version"].as_str()?;
+    version_number(list["client_version"].as_str()?)
+}
+
+pub(crate) fn version_number(text: &str) -> Option<(u64, u64, u64)> {
     let mut parts = text.split(['-', '+']).next()?.split('.');
     let mut number = || parts.next()?.parse::<u64>().ok();
     let version = (number()?, number()?, number()?);

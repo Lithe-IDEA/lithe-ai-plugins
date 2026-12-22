@@ -89,6 +89,9 @@ impl CodexSession {
 
     fn apply(&mut self, effects: Effects) -> Result<(), FunctionError> {
         self.write(&effects.writes)?;
+        if effects.cli_update_required {
+            self.note("session.cliUpdateRequired");
+        }
         let mut denials = Vec::new();
         for batch in effects.events.chunks(BATCH) {
             let Err(error) = self.handle.report(batch) else {
