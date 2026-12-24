@@ -59,8 +59,7 @@ for (const archive of archives) {
 
   test(`${archive.platform}: the agent's icons are in the archive, with their license`, () => {
     const names = new Set(entries(archive));
-    const icon = source.agents[0].icon;
-    for (const file of [icon.path, icon.darkPath, "icons/LICENSE.txt"]) {
+    for (const file of ["icons/codex.svg", "icons/codex-dark.svg", "icons/LICENSE.txt"]) {
       assert.ok(names.has(`${id}/${file}`), file);
     }
   });

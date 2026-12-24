@@ -12,6 +12,8 @@
 // and `SdkError` by value; their size is the SDK's to choose.
 #![allow(clippy::result_large_err)]
 
+#[path = "../../../../shared/agent_adapter.rs"]
+mod agent_adapter;
 mod composer;
 mod configuration;
 #[cfg(test)]
@@ -99,10 +101,7 @@ fn backend() -> Result<Backend, SdkError> {
 }
 
 fn main() {
-    match backend() {
-        Ok(backend) => std::process::exit(backend.listen()),
-        Err(_) => std::process::exit(1),
-    }
+    std::process::exit(agent_adapter::over_channels("codex", backend).listen())
 }
 
 #[cfg(test)]
@@ -121,9 +120,13 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../io.github.lithe-idea.codex/plugin.json"
         );
-        let manifest: Value =
+        let package: Value =
             serde_json::from_str(&std::fs::read_to_string(path).expect("plugin.json"))
                 .expect("JSON");
+        if let Err(rejection) = lithe_plugin_manifest::validate_manifest_value(package.clone()) {
+            panic!("{rejection:?}");
+        }
+        let manifest = agent_adapter::agents_manifest(&package);
         let mut unknown = manifest.clone();
         unknown["permissions"]
             .as_array_mut()
@@ -238,24 +241,22 @@ mod tests {
         let mut unnamed = manifest.clone();
         unnamed["agents"][0]["latestVersion"]["function"] = json!("Latest Version");
         assert!(lithe_plugin_manifest::validate_manifest_value(unnamed).is_err());
-        // The icon's files are in the package.
-        let package = concat!(env!("CARGO_MANIFEST_DIR"), "/../io.github.lithe-idea.codex");
-        for key in ["path", "darkPath"] {
-            let file = agent["icon"][key].as_str().expect("icon file");
-            assert!(std::path::Path::new(package).join(file).is_file(), "{file}");
-        }
-        // The installer provides the command of the agent's tool, and the
-        // npm package's entry, where an installed `codex` links, is a layout
-        // of that tool: a CLI installed below a prefix resolves to it.
+        // The declaration carries the icons, since the module cannot read
+        // the files of the package.
+        let icon = &package["pluginExtensions"]["extensions"][0]["data"]["agents"][0]["icon"];
+        let light = include_str!("../../io.github.lithe-idea.codex/icons/codex.svg");
+        let dark = include_str!("../../io.github.lithe-idea.codex/icons/codex-dark.svg");
+        assert_eq!(icon["svg"], light.trim());
+        assert_eq!(icon["darkSvg"], dark.trim());
+        // The npm package's entry, where an installed `codex` links, is a
+        // layout of the agent's tool: a CLI installed below a prefix
+        // resolves to it.
         let tool = manifest["toolDefinitions"]
             .as_array()
             .expect("tool definitions")
             .iter()
             .find(|definition| definition["id"] == launch::TOOL)
             .expect("the agent's tool");
-        let installer = &manifest["commandInstallers"][0];
-        assert_eq!(installer["commands"], tool["commands"]);
-        assert_eq!(installer["targets"]["managed"]["commandDirectory"], "bin");
         assert!(tool["executableLayouts"]
             .as_array()
             .expect("layouts")
