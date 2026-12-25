@@ -20,7 +20,7 @@ use lithe_plugin_sdk::AgentComposerKind;
 use serde_json::{json, Value};
 
 use crate::composer::{self, Catalog};
-
+use crate::outbox::Effects;
 use crate::settings::{self, Choice};
 use crate::text::{head, label, one_line, tail};
 use crate::usage::Counts;
@@ -41,23 +41,6 @@ const MAX_PENDING: usize = 16;
 const MAX_QUESTIONS: usize = 8;
 /// Longest command line an execute call carries (contract limit).
 const MAX_COMMAND: usize = 1024 * 1024;
-
-/// The lines to write and the events to report, in order.
-#[derive(Debug, Default, PartialEq)]
-pub struct Effects {
-    pub writes: Vec<String>,
-    pub events: Vec<Value>,
-}
-
-impl Effects {
-    fn write(&mut self, line: Value) {
-        self.writes.push(line.to_string());
-    }
-
-    fn event(&mut self, event: Value) {
-        self.events.push(event);
-    }
-}
 
 /// A tool call between its start and its end.
 #[derive(Debug, Default)]

@@ -13,31 +13,21 @@
 //! a rule has no description, only the `paths` it applies to.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::PathBuf;
 
 use lithe_plugin_sdk::FunctionError;
-use serde_json::{json, Map, Value};
-use serde_yaml_ng::Value as Yaml;
+use serde_json::{Map, Value};
+use serde_yaml_ng::{Mapping, Value as Yaml};
 
-use crate::configuration::{
-    check_agent, invalid_file, invalid_params, read_text, unreadable_file, write_failed, Failure,
+use crate::configuration::{check_agent, invalid_file, invalid_params};
+pub(crate) use crate::configuration::{refused, write_failed};
+use crate::library_documents::{
+    body_ok, document_name, entry, field_line, put_body, put_description, read_listed, rewrite,
+    some_text, MAX_REPORTED,
 };
+use crate::markdown::{self, blocks, yaml_scalar};
+use crate::staging::Staged;
 
-/// The largest document file Core reads.
-const MAX_FILE: u64 = 1024 * 1024;
-/// The most documents of a category a read reports.
-const MAX_REPORTED: usize = 512;
-/// The longest name of a library document, in bytes.
-const MAX_NAME_BYTES: usize = 64;
-/// The longest description listed, and the longest given whole.
-const MAX_LISTED_DESCRIPTION: usize = 1024;
-const MAX_DESCRIPTION: usize = 8192;
-/// The longest body, in bytes.
-const MAX_BODY_BYTES: usize = 128 * 1024;
-/// The longest text of a field, in characters, and the most entries of a
-/// list.
-const MAX_FIELD_CHARS: usize = 512;
+/// The most entries of a field's list.
 const MAX_FIELD_ENTRIES: usize = 64;
 
 /// A category of documents.
@@ -157,35 +147,6 @@ impl Kind {
     }
 }
 
-/// A library name: 1 to 64 bytes of lowercase ASCII letters, digits, `-`
-/// and `_`, starting and ending with a letter or digit, and no Windows
-/// device name, so it names the same file everywhere.
-pub(crate) fn document_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    let edge = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    let device = matches!(name, "con" | "prn" | "aux" | "nul")
-        || (name.len() == 4
-            && (name.starts_with("com") || name.starts_with("lpt"))
-            && matches!(bytes[3], b'1'..=b'9'));
-    !name.is_empty()
-        && name.len() <= MAX_NAME_BYTES
-        && bytes.first().is_some_and(edge)
-        && bytes.last().is_some_and(edge)
-        && bytes
-            .iter()
-            .all(|byte| edge(byte) || *byte == b'-' || *byte == b'_')
-        && !device
-}
-
-/// One line of a field: 1 to 512 characters without surrounding spaces or
-/// control characters.
-fn field_line(text: &str) -> bool {
-    !text.is_empty()
-        && text.trim() == text
-        && text.chars().count() <= MAX_FIELD_CHARS
-        && !text.chars().any(char::is_control)
-}
-
 // ---------------------------------------------------------------------------
 // Front matter.
 
@@ -225,16 +186,8 @@ fn split(text: &str) -> Split<'_> {
 /// The front matter's keys and values; `None` when it is not a YAML mapping.
 /// Like Claude Code, it takes a value such as `description: Use it: often`,
 /// which YAML refuses for its second colon, as the text after the key.
-fn mapping(front: &str) -> Option<serde_yaml_ng::Mapping> {
-    if front.trim().is_empty() {
-        return Some(serde_yaml_ng::Mapping::new());
-    }
-    let strict = |front: &str| match serde_yaml_ng::from_str::<Yaml>(front).ok()? {
-        Yaml::Mapping(mapping) => Some(mapping),
-        Yaml::Null => Some(serde_yaml_ng::Mapping::new()),
-        _ => None,
-    };
-    strict(front).or_else(|| strict(&quoted(front)))
+fn mapping(front: &str) -> Option<Mapping> {
+    markdown::mapping(front).or_else(|| markdown::mapping(&quoted(front)))
 }
 
 /// The front matter with each top-level plain value quoted.
@@ -300,23 +253,6 @@ fn field_value(field: &Field, value: &Yaml) -> Option<Value> {
     .then(|| entries.into())
 }
 
-/// The text of a YAML scalar as Claude Code reads it back: plain when YAML
-/// gives the same string back, otherwise double-quoted.
-fn yaml_scalar(text: &str) -> String {
-    let plain = !text.is_empty()
-        && !text.contains(['\n', '\r'])
-        && matches!(
-            serde_yaml_ng::from_str::<Yaml>(&format!("k: {text}")),
-            Ok(Yaml::Mapping(mapping)) if mapping.get("k") == Some(&Yaml::String(text.into()))
-        );
-    if plain {
-        text.to_string()
-    } else {
-        // JSON's escapes are YAML's double-quoted ones.
-        serde_json::to_string(text).unwrap_or_default()
-    }
-}
-
 /// The lines of `key: value` in the front matter.
 fn yaml_lines(key: &str, value: &Value) -> Vec<String> {
     match value {
@@ -335,66 +271,8 @@ fn yaml_lines(key: &str, value: &Value) -> Vec<String> {
     }
 }
 
-/// The top-level entries of front matter text: each a key, or `None` for a
-/// comment or blank line, with its lines, the value's own lines following a
-/// key's.
-fn blocks(front: &str) -> Vec<(Option<String>, Vec<&str>)> {
-    let mut blocks: Vec<(Option<String>, Vec<&str>)> = Vec::new();
-    for line in front.lines() {
-        let top =
-            !line.is_empty() && !line.starts_with([' ', '\t', '-', '#']) && line.contains(':');
-        if top {
-            let key = line.split(':').next().unwrap_or_default().trim();
-            let key = key.trim_matches(['"', '\'']).to_string();
-            blocks.push((Some(key), vec![line]));
-        } else if line.starts_with([' ', '\t', '-']) && !blocks.is_empty() {
-            blocks.last_mut().expect("a block").1.push(line);
-        } else {
-            blocks.push((None, vec![line]));
-        }
-    }
-    blocks
-}
-
 // ---------------------------------------------------------------------------
 // Reading.
-
-/// A document file Core lists: its category, its name in the directory and
-/// where to read it.
-struct Listed {
-    kind: Kind,
-    file: String,
-    path: PathBuf,
-}
-
-fn listed(params: &Value) -> Result<Vec<Listed>, FunctionError> {
-    let documents = match &params["documents"] {
-        Value::Null => return Ok(Vec::new()),
-        Value::Array(documents) => documents,
-        _ => return Err(invalid_params()),
-    };
-    documents
-        .iter()
-        .map(|document| {
-            let (Some(kind), Some(file), Some(path)) = (
-                document["category"].as_str().and_then(Kind::of),
-                document["file"].as_str(),
-                document["path"].as_str(),
-            ) else {
-                return Err(invalid_params());
-            };
-            let path = PathBuf::from(path);
-            if !path.is_absolute() || file.is_empty() {
-                return Err(invalid_params());
-            }
-            Ok(Listed {
-                kind,
-                file: file.to_string(),
-                path,
-            })
-        })
-        .collect()
-}
 
 /// The documents of each category the listed files hold.
 #[derive(Default)]
@@ -425,7 +303,7 @@ fn document(kind: Kind, file: &str, text: &str, content: bool) -> Option<Value> 
     let parts = split(text);
     let front = match parts.front {
         Some(front) => mapping(front)?,
-        None => serde_yaml_ng::Mapping::new(),
+        None => Mapping::new(),
     };
     let get = |key: &str| front.get(key);
     let name = if kind.named_inside() {
@@ -440,29 +318,15 @@ fn document(kind: Kind, file: &str, text: &str, content: bool) -> Option<Value> 
         None => None,
         Some(_) => get("description")
             .and_then(scalar_text)
-            .filter(|text| !text.trim().is_empty() && !text.contains('\0')),
+            .filter(|text| some_text(text)),
     };
     if kind.description() == Some(true) && description.is_none() {
         return None;
     }
-    let mut document = Map::new();
-    document.insert("file".into(), file.into());
-    document.insert("name".into(), name.into());
-    if let Some(description) = description {
-        let description = if content {
-            if description.chars().count() > MAX_DESCRIPTION {
-                return None;
-            }
-            description
-        } else {
-            description.chars().take(MAX_LISTED_DESCRIPTION).collect()
-        };
-        document.insert("description".into(), description.into());
-    }
-    document.insert("origin".into(), "user".into());
+    let mut document = entry(file, &name, description.as_deref(), content)?;
     if content {
         let body = parts.body;
-        if body.len() > MAX_BODY_BYTES || body.contains('\0') {
+        if !body_ok(body) {
             return None;
         }
         document.insert("body".into(), body.into());
@@ -482,31 +346,19 @@ fn document(kind: Kind, file: &str, text: &str, content: bool) -> Option<Value> 
 /// The documents of the files `{documents: [{category, file, path}],
 /// content?}` lists.
 pub(crate) fn read(params: &Value) -> Result<Documents, FunctionError> {
-    let content = match &params["content"] {
-        Value::Null => false,
-        Value::Bool(content) => *content,
-        _ => return Err(invalid_params()),
-    };
     let mut found = Documents::default();
-    for listed in listed(params)? {
-        let text = match read_text(&listed.path, MAX_FILE) {
-            Ok(Some(text)) => text,
-            Ok(None) => continue,
-            Err(Failure::TooLarge | Failure::Invalid) => {
-                found.skipped += 1;
-                continue;
+    let left = read_listed(params, Kind::of, |kind, listed| {
+        let documents = found.of_kind(kind);
+        match document(kind, listed.file, &listed.text, listed.content) {
+            Some(document) if documents.len() < MAX_REPORTED => {
+                documents.push(document);
+                true
             }
-            Err(Failure::Unreadable) => {
-                found.unreadable += 1;
-                continue;
-            }
-        };
-        let full = found.of_kind(listed.kind).len() >= MAX_REPORTED;
-        match document(listed.kind, &listed.file, &text, content) {
-            Some(document) if !full => found.of_kind(listed.kind).push(document),
-            _ => found.skipped += 1,
+            _ => false,
         }
-    }
+    })?;
+    found.unreadable = left.unreadable;
+    found.skipped = left.skipped;
     Ok(found)
 }
 
@@ -536,21 +388,10 @@ impl Put {
         let description = match (&document["description"], kind.description()) {
             (Value::Null, Some(true)) => return Err(invalid_params()),
             (Value::Null, _) => None,
-            (Value::String(text), Some(_))
-                if !text.trim().is_empty()
-                    && text.chars().count() <= MAX_DESCRIPTION
-                    && !text.contains('\0') =>
-            {
-                Some(text.clone())
-            }
+            (Value::String(text), Some(_)) if put_description(text) => Some(text.clone()),
             _ => return Err(invalid_params()),
         };
-        let body = document["body"]
-            .as_str()
-            .filter(|body| {
-                !body.trim().is_empty() && body.len() <= MAX_BODY_BYTES && !body.contains('\0')
-            })
-            .ok_or_else(invalid_params)?;
+        let body = put_body(document)?;
         let given = match &document["fields"] {
             Value::Null => Map::new(),
             Value::Object(fields) => fields.clone(),
@@ -690,58 +531,19 @@ impl Put {
 pub(crate) fn edit(params: &Value) -> Result<Value, FunctionError> {
     check_agent(params)?;
     let document = &params["document"];
-    let (Some(kind), Some(staging), Some(exists)) = (
-        document["category"].as_str().and_then(Kind::of),
-        document["staging"].as_str(),
-        document["exists"].as_bool(),
-    ) else {
-        return Err(invalid_params());
-    };
-    let staging = PathBuf::from(staging);
-    if !staging.is_absolute() {
-        return Err(invalid_params());
-    }
+    let kind = document["category"]
+        .as_str()
+        .and_then(Kind::of)
+        .ok_or_else(invalid_params)?;
+    let staged = Staged::of(document)?;
     let put = Put::of(kind, &params["change"])?;
-    let old = if exists {
-        match read_text(&staging, MAX_FILE) {
-            Ok(text) => text.unwrap_or_default(),
-            Err(Failure::Invalid) => return Err(invalid_file()),
-            Err(Failure::TooLarge | Failure::Unreadable) => return Err(unreadable_file()),
-        }
-    } else {
-        String::new()
-    };
-    let text = put.text(&old)?;
-    let changed = text != old;
-    if changed {
-        fs::write(&staging, text).map_err(|_| write_failed())?;
-    }
-    Ok(json!({ "format": "litheAgentConfigurationEdit", "version": 0, "changed": changed }))
+    rewrite(&staged, |old| put.text(old))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn names_are_the_librarys() {
-        for name in ["reviewer", "code-review", "a", "x_1", "com0", "lpt10"] {
-            assert!(document_name(name), "{name}");
-        }
-        for name in [
-            "",
-            "Reviewer",
-            "-a",
-            "a-",
-            "a.b",
-            "con",
-            "com1",
-            "lpt9",
-            &"a".repeat(65),
-        ] {
-            assert!(!document_name(name), "{name}");
-        }
-    }
+    use serde_json::json;
 
     #[test]
     fn a_subagent_is_named_by_its_front_matter_and_needs_a_description() {

@@ -23,16 +23,26 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Read as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use lithe_plugin_sdk::{FunctionError, PluginError};
 use serde_json::{json, Map, Value};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
 
+use crate::changes::Change;
 use crate::documents;
+use crate::files::{read_text, staged_text, Failure};
+use crate::given::{given_files, Given};
+use crate::hook_groups::{matcher, put_hook};
+use crate::hooks::Hook;
 use crate::launch::AGENT;
-use crate::text::one_line;
+use crate::library::{directories, display_name, plugin_path, user_directory, Found, Origin};
+use crate::limits::{strings, timeout_seconds, web_url};
+use crate::names::name_ok;
+use crate::servers::{server, PutServer};
+use crate::snapshot::Snapshot;
+use crate::staging::{configuration_edited, Staged};
+use crate::variables::{same_name, variable, variable_name, MAX_NAMES};
 
 pub const READ: &str = "codex.configuration.read";
 pub const EDIT: &str = "codex.configuration.edit";
@@ -64,26 +74,10 @@ pub const EVENTS: [&str; 14] = [
 
 /// The largest configuration file Core copies.
 pub(crate) const MAX_FILE: u64 = 16 * 1024 * 1024;
-const MAX_PLUGIN_FILE: u64 = 4 * 1024 * 1024;
-/// A larger `SKILL.md` is a skill without a description, as Core reads it.
-const MAX_SKILL_FILE: u64 = 64 * 1024;
-const MAX_ENTRIES: usize = 512;
 const MAX_PLUGINS: usize = 128;
-// What Core accepts in a snapshot.
-const MAX_SERVERS: usize = 256;
-const MAX_HOOKS: usize = 256;
-const MAX_SKILLS: usize = 512;
-const MAX_VARIABLES: usize = 256;
-const MAX_ARGS: usize = 64;
-const MAX_NAMES: usize = 64;
-/// The longest value of a variable or header Core keeps: 32 KiB.
-const MAX_VALUE_BYTES: usize = 32 * 1024;
 /// The most tools a server leaves out that Core takes.
 const MAX_TOOLS: usize = 256;
 const MAX_NAME_CHARS: usize = 128;
-const MAX_TEXT_BYTES: usize = 4096;
-const MAX_DESCRIPTION_CHARS: usize = 1024;
-const MAX_TIMEOUT_SECONDS: u64 = 86_400;
 
 pub(crate) fn refusal(code: &'static str, message: &'static str) -> FunctionError {
     PluginError::new(code, message).into()
@@ -124,6 +118,14 @@ pub(crate) fn unreadable_file() -> FunctionError {
     )
 }
 
+/// Why a file of Codex's that could not be read fails the request.
+pub(crate) fn refused(failure: Failure) -> FunctionError {
+    match failure {
+        Failure::Invalid => invalid_file(),
+        Failure::TooLarge | Failure::Unreadable => unreadable_file(),
+    }
+}
+
 pub(crate) fn invalid_file() -> FunctionError {
     refusal(
         "codex.configuration.invalidFile",
@@ -138,7 +140,7 @@ fn unsupported_transport() -> FunctionError {
     )
 }
 
-fn unsupported_event() -> FunctionError {
+pub(crate) fn unsupported_event() -> FunctionError {
     refusal(
         "codex.configuration.unsupportedEvent",
         "Codex runs no hooks for this event.",
@@ -169,124 +171,14 @@ pub struct Places {
 impl Places {
     /// The places of the user running the backend, as Codex finds them.
     pub fn of_this_user() -> Self {
-        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-            .map(PathBuf::from)
-            .filter(|home| home.is_absolute());
-        let codex = std::env::var_os("CODEX_HOME")
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-            .filter(|dir| dir.is_absolute())
-            .or_else(|| home.map(|home| home.join(".codex")));
-        Self { codex }
-    }
-}
-
-/// Why a bounded read failed.
-pub(crate) enum Failure {
-    /// Larger than the bound.
-    TooLarge,
-    /// Not text.
-    Invalid,
-    /// Anything else, a directory included.
-    Unreadable,
-}
-
-/// The text of the file at `path`, following links; `None` when nothing is
-/// there.
-pub(crate) fn read_text(path: &Path, max: u64) -> Result<Option<String>, Failure> {
-    let file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(Failure::Unreadable),
-    };
-    if !file.metadata().map_err(|_| Failure::Unreadable)?.is_file() {
-        return Err(Failure::Unreadable);
-    }
-    let mut bytes = Vec::new();
-    file.take(max + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| Failure::Unreadable)?;
-    if bytes.len() as u64 > max {
-        return Err(Failure::TooLarge);
-    }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| Failure::Invalid)
-}
-
-// ---------------------------------------------------------------------------
-// The limits Core applies to a snapshot.
-
-/// A name: 1–128 characters without leading or trailing spaces or control
-/// characters.
-pub(crate) fn name_ok(name: &str) -> bool {
-    let count = name.chars().count();
-    (1..=MAX_NAME_CHARS).contains(&count)
-        && name.trim() == name
-        && !name.chars().any(char::is_control)
-}
-
-/// A command, URL, matcher or argument: at most 4 KiB without NUL.
-fn text_ok(text: &str) -> bool {
-    text.len() <= MAX_TEXT_BYTES && !text.contains('\0')
-}
-
-fn command_ok(command: &str) -> bool {
-    text_ok(command) && !command.trim().is_empty()
-}
-
-fn web_url(url: &str) -> bool {
-    text_ok(url) && (url.starts_with("http://") || url.starts_with("https://"))
-}
-
-/// The name of an environment variable or a header, never its value.
-fn variable_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_NAME_CHARS
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
-/// The name of a library environment variable: 1–128 ASCII letters, digits
-/// and `_`, not starting with a digit.
-fn library_variable(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_NAME_CHARS
-        && !name.starts_with(|c: char| c.is_ascii_digit())
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// `text` as a name to show: one line of at most 128 characters.
-pub(crate) fn display_name(text: &str) -> Option<String> {
-    let line: String = one_line(text).chars().take(MAX_NAME_CHARS).collect();
-    let line = line.trim_end();
-    (!line.is_empty()).then(|| line.to_string())
-}
-
-fn description(text: &str) -> Option<String> {
-    let line: String = one_line(text).chars().take(MAX_DESCRIPTION_CHARS).collect();
-    let line = line.trim_end();
-    (!line.is_empty()).then(|| line.to_string())
-}
-
-/// A list of strings; an absent list is empty and anything else is `None`.
-fn strings(value: &Value) -> Option<Vec<&str>> {
-    match value {
-        Value::Null => Some(Vec::new()),
-        Value::Array(items) => items.iter().map(Value::as_str).collect(),
-        _ => None,
+        Self {
+            codex: user_directory("CODEX_HOME", ".codex"),
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
 // Reading.
-
-/// The declared files Core passes: `path` may be a staged copy.
-pub(crate) struct Given {
-    pub(crate) path: PathBuf,
-    pub(crate) exists: bool,
-}
 
 pub(crate) fn check_agent(params: &Value) -> Result<(), FunctionError> {
     if params["agentID"] == AGENT {
@@ -296,77 +188,9 @@ pub(crate) fn check_agent(params: &Value) -> Result<(), FunctionError> {
     }
 }
 
-/// The declared file with `id` among `{files: [{id, path, exists}]}`.
-pub(crate) fn given_named(params: &Value, wanted: &str) -> Result<Option<Given>, FunctionError> {
-    let files = params["files"].as_array().ok_or_else(invalid_params)?;
-    let mut found = None;
-    for file in files {
-        let (Some(id), Some(path), Some(exists)) = (
-            file["id"].as_str(),
-            file["path"].as_str(),
-            file["exists"].as_bool(),
-        ) else {
-            return Err(invalid_params());
-        };
-        let path = PathBuf::from(path);
-        if !path.is_absolute() {
-            return Err(invalid_params());
-        }
-        if id == wanted && found.replace(Given { path, exists }).is_some() {
-            return Err(invalid_params());
-        }
-    }
-    Ok(found)
-}
-
 /// `config` and `hooks` of `{files: [{id, path, exists}]}`.
-pub(crate) fn given_files(params: &Value) -> Result<(Option<Given>, Option<Given>), FunctionError> {
-    let files = params["files"].as_array().ok_or_else(invalid_params)?;
-    let (mut config, mut hooks) = (None, None);
-    for file in files {
-        let (Some(id), Some(path), Some(exists)) = (
-            file["id"].as_str(),
-            file["path"].as_str(),
-            file["exists"].as_bool(),
-        ) else {
-            return Err(invalid_params());
-        };
-        let path = PathBuf::from(path);
-        if !path.is_absolute() {
-            return Err(invalid_params());
-        }
-        let slot = match id {
-            CONFIG => &mut config,
-            HOOKS => &mut hooks,
-            CATALOG => continue,
-            _ => return Err(unknown_file()),
-        };
-        if slot.replace(Given { path, exists }).is_some() {
-            return Err(invalid_params());
-        }
-    }
-    Ok((config, hooks))
-}
-
-/// Who configured an item: the user, whose files `edit` changes, or a Codex
-/// plugin, which Lithe only shows.
-enum Origin {
-    User,
-    Plugin(String),
-}
-
-impl Origin {
-    fn mark(&self, item: &mut Map<String, Value>) {
-        match self {
-            Self::User => {
-                item.insert("origin".into(), "user".into());
-            }
-            Self::Plugin(provider) => {
-                item.insert("origin".into(), "agent".into());
-                item.insert("provider".into(), provider.clone().into());
-            }
-        }
-    }
+pub(crate) fn given(params: &Value) -> Result<[Option<Given>; 2], FunctionError> {
+    given_files(params, [CONFIG, HOOKS], &[CATALOG])
 }
 
 /// The variables or headers of a server, at most 64 with distinct names
@@ -389,28 +213,14 @@ impl Variables {
     /// Adds `name`, with `value` when it is text Core keeps; the first of a
     /// name stays.
     fn add(&mut self, name: &str, value: Option<&Value>) {
-        let header = self.header;
         let taken = self.list.iter().any(|known| {
-            known["name"].as_str().is_some_and(|known| {
-                if header {
-                    known.eq_ignore_ascii_case(name)
-                } else {
-                    known == name
-                }
-            })
+            known["name"]
+                .as_str()
+                .is_some_and(|known| same_name(known, name, self.header))
         });
-        if !variable_name(name) || taken || self.list.len() >= MAX_NAMES {
-            return;
+        if variable_name(name) && !taken && self.list.len() < MAX_NAMES {
+            self.list.push(variable(name, value, self.header).into());
         }
-        let mut variable = Map::new();
-        variable.insert("name".into(), name.into());
-        if let Some(value) = value
-            .and_then(Value::as_str)
-            .filter(|value| value_ok(value, header))
-        {
-            variable.insert("value".into(), value.into());
-        }
-        self.list.push(variable.into());
     }
 
     /// Adds each entry of a table with its value.
@@ -421,53 +231,11 @@ impl Variables {
     }
 }
 
-/// A value Core keeps: at most 32 KiB without NUL, a header's on one line.
-fn value_ok(value: &str, header: bool) -> bool {
-    value.len() <= MAX_VALUE_BYTES
-        && !value.contains('\0')
-        && !(header && (value.contains('\n') || value.contains('\r')))
-}
-
-/// A server as the snapshot gives it, or `None` when Core would refuse it.
-fn server(
-    name: &str,
-    transport: &str,
-    command: Option<&str>,
-    args: Vec<&str>,
-    url: Option<&str>,
-    variables: Variables,
-) -> Option<Map<String, Value>> {
-    if !name_ok(name) || args.len() > MAX_ARGS || !args.iter().all(|arg| text_ok(arg)) {
-        return None;
-    }
-    let mut server = Map::new();
-    server.insert("name".into(), name.into());
-    server.insert("transport".into(), transport.into());
-    if transport == "stdio" {
-        server.insert("command".into(), command.filter(|c| command_ok(c))?.into());
-        if !args.is_empty() {
-            server.insert("args".into(), args.into());
-        }
-    } else {
-        server.insert("url".into(), url.filter(|url| web_url(url))?.into());
-    }
-    if !variables.list.is_empty() {
-        let key = if variables.header {
-            "headers"
-        } else {
-            "environment"
-        };
-        server.insert(key.into(), variables.list.into());
-    }
-    Some(server)
-}
-
 /// Seconds as Core takes them: a whole number from 1 to 86400. Codex also
 /// reads a number with a fraction, which is not reported.
 fn whole_seconds(value: &Value) -> Option<u64> {
     let seconds = value.as_f64()?;
-    (seconds.fract() == 0.0 && (1.0..=MAX_TIMEOUT_SECONDS as f64).contains(&seconds))
-        .then_some(seconds as u64)
+    (seconds.fract() == 0.0 && (1.0..=86_400.0).contains(&seconds)).then_some(seconds as u64)
 }
 
 /// A `[mcp_servers.<name>]` of `config.toml`. Codex has no transport key: a
@@ -487,8 +255,8 @@ fn codex_server(name: &str, entry: &Value) -> Option<Map<String, Value>> {
                 environment.add(name, None);
             }
         }
-        let args = strings(&entry["args"])?;
-        server(name, "stdio", Some(command), args, None, environment)?
+        let args = &entry["args"];
+        server(name, "stdio", Some(command), args, None, environment.list)?
     } else {
         let url = entry["url"].as_str()?;
         let mut headers = Variables::new(true);
@@ -499,7 +267,7 @@ fn codex_server(name: &str, entry: &Value) -> Option<Map<String, Value>> {
         if entry.get("bearer_token_env_var").is_some() || entry.get("bearer_token").is_some() {
             headers.add("Authorization", None);
         }
-        server(name, "http", None, Vec::new(), Some(url), headers)?
+        server(name, "http", None, &Value::Null, Some(url), headers.list)?
     };
     if entry["enabled"] == false {
         server.insert("enabled".into(), false.into());
@@ -550,13 +318,13 @@ fn plugin_server(name: &str, entry: &Value) -> Option<Map<String, Value>> {
     if transport == "stdio" {
         let mut environment = Variables::new(false);
         environment.table(&entry["env"]);
-        let args = strings(&entry["args"])?;
-        server(name, transport, command, args, None, environment)
+        let args = &entry["args"];
+        server(name, transport, command, args, None, environment.list)
     } else {
         let mut headers = Variables::new(true);
         headers.table(&entry["headers"]);
         let url = entry["url"].as_str();
-        server(name, transport, None, Vec::new(), url, headers)
+        server(name, transport, None, &Value::Null, url, headers.list)
     }
 }
 
@@ -570,13 +338,6 @@ fn json_command(handler: &Value) -> Option<&str> {
         None
     };
     windows.or_else(|| handler["command"].as_str())
-}
-
-/// A group's matcher; an empty one matches everything, as none does.
-fn json_matcher(group: &Value) -> Option<&str> {
-    group["matcher"]
-        .as_str()
-        .filter(|matcher| !matcher.is_empty())
 }
 
 /// Whether `handler` is a command handler that runs `command`.
@@ -615,189 +376,30 @@ impl Disabled {
     }
 }
 
-/// What the files and plugins hold, and what could not be used.
-#[derive(Default)]
-struct Found {
-    servers: Vec<Value>,
-    hooks: Vec<Value>,
-    skills: Vec<Value>,
-    /// Plugin files that could not be read, and a broken `hooks.json`.
-    unreadable: u64,
-    /// Items Core would refuse, or beyond its limits.
-    skipped: u64,
-}
-
-impl Found {
-    fn server(&mut self, server: Option<Map<String, Value>>, origin: &Origin) {
-        match server {
-            Some(mut server) if self.servers.len() < MAX_SERVERS => {
-                origin.mark(&mut server);
-                self.servers.push(server.into());
-            }
-            _ => self.skipped += 1,
+/// Takes the command hooks of `{<Event>: [{matcher?, hooks: [handler]}]}`;
+/// answers how many it took.
+fn take_hooks(found: &mut Found, events: &Value, origin: &Origin) -> usize {
+    let mut taken = 0;
+    for (event, groups) in events.as_object().into_iter().flatten() {
+        if !EVENTS.contains(&event.as_str()) {
+            continue;
         }
-    }
-
-    /// The command hooks of `{<Event>: [{matcher?, hooks: [handler]}]}`;
-    /// answers how many it took.
-    fn hooks(&mut self, events: &Value, origin: &Origin) -> usize {
-        let mut taken = 0;
-        for (event, groups) in events.as_object().into_iter().flatten() {
-            if !EVENTS.contains(&event.as_str()) {
-                continue;
-            }
-            for group in groups.as_array().into_iter().flatten() {
-                let matcher = json_matcher(group);
-                for handler in group["hooks"].as_array().into_iter().flatten() {
-                    // Codex skips a handler without a command, and Lithe
-                    // shows only command handlers.
-                    let Some(command) = json_command(handler).filter(|c| !c.trim().is_empty())
-                    else {
-                        continue;
-                    };
-                    if handler["type"] != "command" {
-                        continue;
-                    }
-                    if self.hooks.len() >= MAX_HOOKS
-                        || !text_ok(command)
-                        || !matcher.is_none_or(text_ok)
-                    {
-                        self.skipped += 1;
-                        continue;
-                    }
-                    let mut hook = Map::new();
-                    hook.insert("event".into(), event.as_str().into());
-                    if let Some(matcher) = matcher {
-                        hook.insert("matcher".into(), matcher.into());
-                    }
-                    hook.insert("command".into(), command.into());
-                    if let Some(timeout) = handler["timeout"]
-                        .as_u64()
-                        .filter(|seconds| (1..=MAX_TIMEOUT_SECONDS).contains(seconds))
-                    {
-                        hook.insert("timeoutSeconds".into(), timeout.into());
-                    }
-                    origin.mark(&mut hook);
-                    self.hooks.push(hook.into());
+        for group in groups.as_array().into_iter().flatten() {
+            for handler in group["hooks"].as_array().into_iter().flatten() {
+                // Codex skips a handler without a command, and Lithe shows
+                // only command handlers.
+                let Some(command) = json_command(handler).filter(|c| !c.trim().is_empty()) else {
+                    continue;
+                };
+                if handler["type"] == "command"
+                    && found.hook(event, matcher(group), command, &handler["timeout"], origin)
+                {
                     taken += 1;
                 }
             }
         }
-        taken
     }
-
-    /// The variables of `[shell_environment_policy.set]` with their values.
-    /// A value that is not text Core keeps is left out, and the variable goes
-    /// by its name alone; a name the library cannot hold is skipped. The
-    /// values go to Core and nowhere else: never into a log or an error.
-    fn environment(&mut self, set: &Value) -> Vec<Value> {
-        let mut variables = Vec::new();
-        for (name, value) in set.as_object().into_iter().flatten() {
-            if !library_variable(name) || variables.len() >= MAX_VARIABLES {
-                self.skipped += 1;
-                continue;
-            }
-            let mut variable = Map::new();
-            variable.insert("name".into(), name.clone().into());
-            if let Some(value) = value.as_str().filter(|value| value_ok(value, false)) {
-                variable.insert("value".into(), value.into());
-            }
-            variable.insert("origin".into(), "user".into());
-            variables.push(variable.into());
-        }
-        variables
-    }
-
-    /// The skills in `dir`, one directory with a `SKILL.md` each.
-    fn skills_in(&mut self, dir: &Path, provider: Option<&str>, disabled: &Disabled) {
-        for (entry, path) in directories(dir) {
-            let text = match read_text(&path.join("SKILL.md"), MAX_SKILL_FILE) {
-                Ok(Some(text)) => Some(text),
-                Ok(None) => continue,
-                Err(Failure::TooLarge | Failure::Invalid) => None,
-                Err(Failure::Unreadable) => {
-                    self.unreadable += 1;
-                    continue;
-                }
-            };
-            let (name, about) = text.as_deref().map(front_matter).unwrap_or_default();
-            let Some(name) = name
-                .as_deref()
-                .and_then(display_name)
-                .or_else(|| display_name(&entry))
-            else {
-                continue;
-            };
-            if disabled.off(&name, &path) {
-                continue;
-            }
-            if self.skills.len() >= MAX_SKILLS {
-                self.skipped += 1;
-                continue;
-            }
-            let mut skill = Map::new();
-            skill.insert("name".into(), name.into());
-            if let Some(about) = about.as_deref().and_then(description) {
-                skill.insert("description".into(), about.into());
-            }
-            if let Some(provider) = provider {
-                skill.insert("provider".into(), provider.into());
-            }
-            self.skills.push(skill.into());
-        }
-    }
-}
-
-/// The `name` and `description` of a `SKILL.md`'s front matter, as plain,
-/// quoted or block scalars.
-fn front_matter(text: &str) -> (Option<String>, Option<String>) {
-    let mut lines = text.lines();
-    if lines.next().map(str::trim_end) != Some("---") {
-        return (None, None);
-    }
-    let lines: Vec<&str> = lines.take_while(|line| line.trim_end() != "---").collect();
-    let field = |key: &str| -> Option<String> {
-        let index = lines.iter().position(|line| {
-            line.strip_prefix(key)
-                .is_some_and(|rest| rest.starts_with(':'))
-        })?;
-        let value = lines[index][key.len() + 1..].trim();
-        if value.starts_with('|') || value.starts_with('>') {
-            let block: Vec<&str> = lines[index + 1..]
-                .iter()
-                .take_while(|line| line.trim().is_empty() || line.starts_with([' ', '\t']))
-                .map(|line| line.trim())
-                .collect();
-            let joint = if value.starts_with('>') { " " } else { "\n" };
-            return Some(block.join(joint));
-        }
-        if let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
-            return Some(inner.replace("\\\"", "\"").replace("\\\\", "\\"));
-        }
-        if let Some(inner) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
-            return Some(inner.replace("''", "'"));
-        }
-        Some(value.to_string())
-    };
-    (field("name"), field("description"))
-}
-
-/// The directories in `dir`, sorted, without links or hidden ones.
-fn directories(dir: &Path) -> Vec<(String, PathBuf)> {
-    let Ok(read) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut found: Vec<(String, PathBuf)> = read
-        .filter_map(Result::ok)
-        .take(MAX_ENTRIES)
-        .filter_map(|entry| {
-            let kind = entry.file_type().ok()?;
-            let name = entry.file_name().to_str()?.to_string();
-            (kind.is_dir() && !name.starts_with('.')).then(|| (name, entry.path()))
-        })
-        .collect();
-    found.sort();
-    found
+    taken
 }
 
 /// A name Codex uses as one directory: no separators, no `.` or `..`.
@@ -846,21 +448,6 @@ fn active_version(dir: &Path) -> Option<PathBuf> {
         .map(|(_, path)| path)
 }
 
-/// `relative` inside the plugin's directory, links resolved; `None` when it
-/// is missing or leads out of the plugin.
-fn plugin_path(root: &Path, relative: &str) -> Option<PathBuf> {
-    let relative = Path::new(relative);
-    if relative
-        .components()
-        .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
-    {
-        return None;
-    }
-    let path = fs::canonicalize(root.join(relative)).ok()?;
-    let root = fs::canonicalize(root).ok()?;
-    path.starts_with(&root).then_some(path)
-}
-
 /// An enabled Codex plugin.
 struct Plugin {
     provider: String,
@@ -877,25 +464,12 @@ const MANIFESTS: [&str; 4] = [
     "plugin.json",
 ];
 
-impl Found {
-    fn plugin_json(&mut self, root: &Path, relative: &str) -> Option<Value> {
-        let path = plugin_path(root, relative)?;
-        match read_text(&path, MAX_PLUGIN_FILE) {
-            Ok(Some(text)) => match serde_json::from_str::<Value>(&text) {
-                Ok(value @ Value::Object(_)) => Some(value),
-                _ => {
-                    self.unreadable += 1;
-                    None
-                }
-            },
-            Ok(None) => None,
-            Err(_) => {
-                self.unreadable += 1;
-                None
-            }
-        }
-    }
+/// The JSON object of `relative` in a plugin's directory.
+fn plugin_file(found: &mut Found, root: &Path, relative: &str) -> Option<Value> {
+    plugin_path(root, relative).and_then(|path| found.plugin_json(&path))
+}
 
+impl Found {
     /// The plugins `[plugins."<name>@<marketplace>"]` enables, as installed
     /// under `$CODEX_HOME/plugins/cache/<marketplace>/<name>/<version>`.
     fn plugins(&mut self, config: &Value, codex: &Path) -> Vec<Plugin> {
@@ -916,7 +490,7 @@ impl Found {
             };
             let Some(manifest) = MANIFESTS
                 .iter()
-                .find_map(|manifest| self.plugin_json(&root, manifest))
+                .find_map(|manifest| plugin_file(self, &root, manifest))
             else {
                 continue;
             };
@@ -950,8 +524,8 @@ impl Found {
     fn plugin(&mut self, plugin: &Plugin, disabled: &Disabled) {
         let origin = Origin::Plugin(plugin.provider.clone());
         let servers = match &plugin.manifest["mcpServers"] {
-            Value::String(path) => self.plugin_json(&plugin.root, path),
-            Value::Null => self.plugin_json(&plugin.root, ".mcp.json"),
+            Value::String(path) => plugin_file(self, &plugin.root, path),
+            Value::Null => plugin_file(self, &plugin.root, ".mcp.json"),
             inline @ Value::Object(_) => Some(inline.clone()),
             _ => None,
         };
@@ -969,14 +543,13 @@ impl Found {
         }
 
         let hooks: Vec<Value> = match &plugin.manifest["hooks"] {
-            Value::String(path) => self.plugin_json(&plugin.root, path).into_iter().collect(),
+            Value::String(path) => plugin_file(self, &plugin.root, path).into_iter().collect(),
             Value::Array(paths) => paths
                 .iter()
                 .filter_map(Value::as_str)
-                .filter_map(|path| self.plugin_json(&plugin.root, path))
+                .filter_map(|path| plugin_file(self, &plugin.root, path))
                 .collect(),
-            Value::Null => self
-                .plugin_json(&plugin.root, "hooks/hooks.json")
+            Value::Null => plugin_file(self, &plugin.root, "hooks/hooks.json")
                 .into_iter()
                 .collect(),
             inline @ Value::Object(_) => vec![inline.clone()],
@@ -988,7 +561,7 @@ impl Found {
             } else {
                 source
             };
-            self.hooks(events, &origin);
+            take_hooks(self, events, &origin);
         }
 
         let skills: Vec<&str> = match &plugin.manifest["skills"] {
@@ -999,7 +572,9 @@ impl Found {
         };
         for dir in skills {
             if let Some(dir) = plugin_path(&plugin.root, dir) {
-                self.skills_in(&dir, Some(&plugin.provider), disabled);
+                self.skills_in(&dir, Some(&plugin.provider), |name, dir| {
+                    disabled.off(name, dir)
+                });
             }
         }
     }
@@ -1007,14 +582,12 @@ impl Found {
 
 /// `config.toml` as JSON; an absent file is empty.
 pub(crate) fn user_config(path: &Path) -> Result<Value, FunctionError> {
-    match read_text(path, MAX_FILE) {
-        Ok(None) => Ok(Value::Object(Map::new())),
-        Ok(Some(text)) => toml::from_str::<toml::Table>(&text)
+    match read_text(path, MAX_FILE).map_err(refused)? {
+        None => Ok(Value::Object(Map::new())),
+        Some(text) => toml::from_str::<toml::Table>(&text)
             .ok()
             .and_then(|table| serde_json::to_value(table).ok())
             .ok_or_else(invalid_file),
-        Err(Failure::Invalid) => Err(invalid_file()),
-        Err(Failure::TooLarge | Failure::Unreadable) => Err(unreadable_file()),
     }
 }
 
@@ -1039,18 +612,11 @@ fn hook_events(text: &str) -> Option<Value> {
     }
 }
 
-/// What `read` answers, with the counts the backend logs.
-pub struct Snapshot {
-    pub answer: Value,
-    pub unreadable: u64,
-    pub skipped: u64,
-}
-
 /// Answers `{agentID, files: [{id, path, exists}]}` with what the files
 /// configure, Codex's plugins add, and where a change of each category goes.
 pub fn read(params: &Value, places: &Places) -> Result<Snapshot, FunctionError> {
     check_agent(params)?;
-    let (config_file, hooks_file) = given_files(params)?;
+    let [config_file, hooks_file] = given(params)?;
     let mut found = Found::default();
 
     let config = match &config_file {
@@ -1068,7 +634,7 @@ pub fn read(params: &Value, places: &Places) -> Result<Snapshot, FunctionError> 
     if let Some(file) = hooks_file.as_ref().filter(|file| file.exists) {
         match read_text(&file.path, MAX_FILE) {
             Ok(text) => match hook_events(text.as_deref().unwrap_or_default()) {
-                Some(events) => json_hooks = found.hooks(&events, &Origin::User),
+                Some(events) => json_hooks = take_hooks(&mut found, &events, &Origin::User),
                 None => {
                     json_usable = false;
                     found.unreadable += 1;
@@ -1078,11 +644,11 @@ pub fn read(params: &Value, places: &Places) -> Result<Snapshot, FunctionError> 
                 json_usable = false;
                 found.unreadable += 1;
             }
-            Err(Failure::TooLarge | Failure::Unreadable) => return Err(unreadable_file()),
+            Err(failure) => return Err(refused(failure)),
         }
     }
     // `[hooks]` holds the events beside `state`, which is no event.
-    let inline_hooks = found.hooks(&config["hooks"], &Origin::User);
+    let inline_hooks = take_hooks(&mut found, &config["hooks"], &Origin::User);
     let environment = found.environment(&config["shell_environment_policy"]["set"]);
 
     let disabled = Disabled::of(&config);
@@ -1090,8 +656,10 @@ pub fn read(params: &Value, places: &Places) -> Result<Snapshot, FunctionError> 
         // Codex's own skills, and those of the old user directory it still
         // loads; Lithe links its skills into `~/.agents/skills`.
         let skills = codex.join("skills");
-        found.skills_in(&skills.join(".system"), None, &disabled);
-        found.skills_in(&skills, None, &disabled);
+        found.skills_in(&skills.join(".system"), None, |name, dir| {
+            disabled.off(name, dir)
+        });
+        found.skills_in(&skills, None, |name, dir| disabled.off(name, dir));
         for plugin in found.plugins(&config, codex) {
             found.plugin(&plugin, &disabled);
         }
@@ -1144,7 +712,7 @@ pub fn read(params: &Value, places: &Places) -> Result<Snapshot, FunctionError> 
 
 /// A server the library puts: stdio with `command`, streamable HTTP with
 /// `url`, with every field the manifest declares.
-struct Server {
+pub(crate) struct Server {
     name: String,
     command: Option<String>,
     args: Vec<String>,
@@ -1159,43 +727,8 @@ struct Server {
 }
 
 impl Server {
-    fn of(server: &Value) -> Result<Self, FunctionError> {
-        let name = server["name"]
-            .as_str()
-            .filter(|name| name_ok(name))
-            .ok_or_else(invalid_params)?;
-        let args = strings(&server["args"]).ok_or_else(invalid_params)?;
-        let has = |key: &str| !server[key].is_null();
-        let (command, url, variables) = match server["transport"].as_str() {
-            Some("stdio") => {
-                let command = server["command"]
-                    .as_str()
-                    .filter(|command| command_ok(command))
-                    .ok_or_else(invalid_params)?;
-                if has("url")
-                    || has("headers")
-                    || args.len() > MAX_ARGS
-                    || !args.iter().all(|arg| text_ok(arg))
-                {
-                    return Err(invalid_params());
-                }
-                let variables = put_variables(&server["environment"], false)?;
-                (Some(command.to_string()), None, variables)
-            }
-            Some("http") => {
-                let url = server["url"]
-                    .as_str()
-                    .filter(|url| web_url(url))
-                    .ok_or_else(invalid_params)?;
-                if has("command") || has("environment") || !args.is_empty() {
-                    return Err(invalid_params());
-                }
-                let variables = put_variables(&server["headers"], true)?;
-                (None, Some(url.to_string()), variables)
-            }
-            Some("sse") => return Err(unsupported_transport()),
-            _ => return Err(invalid_params()),
-        };
+    pub(crate) fn of(server: &Value) -> Result<Self, FunctionError> {
+        let put = PutServer::of(server, web_url, || Err(unsupported_transport()))?;
         let enabled = match &server["enabled"] {
             Value::Null => true,
             Value::Bool(enabled) => *enabled,
@@ -1211,143 +744,19 @@ impl Server {
         }
         let seconds = |key: &str| match &server[key] {
             Value::Null => Ok(None),
-            value => value
-                .as_u64()
-                .filter(|seconds| (1..=MAX_TIMEOUT_SECONDS).contains(seconds))
-                .map(Some)
-                .ok_or_else(invalid_params),
+            value => timeout_seconds(value).map(Some).ok_or_else(invalid_params),
         };
         Ok(Self {
-            name: name.to_string(),
-            command,
-            args: args.into_iter().map(str::to_string).collect(),
-            url,
-            variables,
+            name: put.name,
+            command: put.command,
+            args: put.args,
+            url: put.url,
+            variables: put.variables,
             enabled,
             disabled_tools: tools.into_iter().map(str::to_string).collect(),
             startup_timeout: seconds("startupTimeoutSeconds")?,
             call_timeout: seconds("callTimeoutSeconds")?,
         })
-    }
-}
-
-/// The variables of a server Core puts: `[{name, value}]`, every one with
-/// its value. The values are never logged and never put into an error.
-fn put_variables(list: &Value, header: bool) -> Result<Vec<(String, String)>, FunctionError> {
-    let Some(list) = list.as_array() else {
-        return if list.is_null() {
-            Ok(Vec::new())
-        } else {
-            Err(invalid_params())
-        };
-    };
-    if list.len() > MAX_NAMES {
-        return Err(invalid_params());
-    }
-    let mut variables: Vec<(String, String)> = Vec::new();
-    for variable in list {
-        let (Some(name), Some(value)) = (variable["name"].as_str(), variable["value"].as_str())
-        else {
-            return Err(invalid_params());
-        };
-        let taken = variables.iter().any(|(known, _)| {
-            if header {
-                known.eq_ignore_ascii_case(name)
-            } else {
-                known == name
-            }
-        });
-        if !variable_name(name) || !value_ok(value, header) || taken {
-            return Err(invalid_params());
-        }
-        variables.push((name.to_string(), value.to_string()));
-    }
-    Ok(variables)
-}
-
-/// A hook the library puts or removes; a removal ignores the timeout.
-struct Hook {
-    event: String,
-    matcher: Option<String>,
-    command: String,
-    timeout: Option<u64>,
-}
-
-impl Hook {
-    fn of(hook: &Value) -> Result<Self, FunctionError> {
-        let event = hook["event"].as_str().ok_or_else(invalid_params)?;
-        if !EVENTS.contains(&event) {
-            return Err(unsupported_event());
-        }
-        let matcher = match &hook["matcher"] {
-            Value::Null => None,
-            Value::String(matcher) if text_ok(matcher) => {
-                (!matcher.is_empty()).then(|| matcher.clone())
-            }
-            _ => return Err(invalid_params()),
-        };
-        let command = hook["command"]
-            .as_str()
-            .filter(|command| command_ok(command))
-            .ok_or_else(invalid_params)?;
-        let timeout = match &hook["timeoutSeconds"] {
-            Value::Null => None,
-            seconds => Some(
-                seconds
-                    .as_u64()
-                    .filter(|seconds| (1..=MAX_TIMEOUT_SECONDS).contains(seconds))
-                    .ok_or_else(invalid_params)?,
-            ),
-        };
-        Ok(Self {
-            event: event.to_string(),
-            matcher,
-            command: command.to_string(),
-            timeout,
-        })
-    }
-}
-
-enum Change {
-    PutServer(Server),
-    RemoveServer(String),
-    PutHook(Hook),
-    RemoveHook(Hook),
-    /// A variable of `[shell_environment_policy.set]` and its value, which
-    /// is never logged.
-    PutVariable(String, String),
-    RemoveVariable(String),
-}
-
-impl Change {
-    fn of(change: &Value) -> Result<Self, FunctionError> {
-        match (change["category"].as_str(), change["op"].as_str()) {
-            (Some("mcpServers"), Some("put")) => Server::of(&change["server"]).map(Self::PutServer),
-            (Some("mcpServers"), Some("remove")) => change["name"]
-                .as_str()
-                .filter(|name| name_ok(name))
-                .map(|name| Self::RemoveServer(name.to_string()))
-                .ok_or_else(invalid_params),
-            (Some("hooks"), Some("put")) => Hook::of(&change["hook"]).map(Self::PutHook),
-            (Some("hooks"), Some("remove")) => Hook::of(&change["hook"]).map(Self::RemoveHook),
-            (Some("environment"), Some("put")) => {
-                let variable = &change["variable"];
-                match (variable["name"].as_str(), variable["value"].as_str()) {
-                    (Some(name), Some(value))
-                        if library_variable(name) && value_ok(value, false) =>
-                    {
-                        Ok(Self::PutVariable(name.to_string(), value.to_string()))
-                    }
-                    _ => Err(invalid_params()),
-                }
-            }
-            (Some("environment"), Some("remove")) => change["name"]
-                .as_str()
-                .filter(|name| library_variable(name))
-                .map(|name| Self::RemoveVariable(name.to_string()))
-                .ok_or_else(invalid_params),
-            _ => Err(invalid_params()),
-        }
     }
 }
 
@@ -1359,30 +768,13 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
         return documents::edit(params);
     }
     let file = &params["file"];
-    let (Some(id), Some(staging), Some(exists)) = (
-        file["id"].as_str(),
-        file["staging"].as_str(),
-        file["exists"].as_bool(),
-    ) else {
-        return Err(invalid_params());
-    };
+    let id = file["id"].as_str().ok_or_else(invalid_params)?;
+    let staged = Staged::of(file)?;
     if id != CONFIG && id != HOOKS {
         return Err(unknown_file());
     }
-    let staging = PathBuf::from(staging);
-    if !staging.is_absolute() {
-        return Err(invalid_params());
-    }
     let change = Change::of(&params["change"])?;
-    let text = if exists {
-        match read_text(&staging, MAX_FILE) {
-            Ok(text) => text.unwrap_or_default(),
-            Err(Failure::Invalid) => return Err(invalid_file()),
-            Err(Failure::TooLarge | Failure::Unreadable) => return Err(unreadable_file()),
-        }
-    } else {
-        String::new()
-    };
+    let text = staged_text(&staged, MAX_FILE).map_err(refused)?;
     let edited = match (id, &change) {
         (CONFIG, Change::PutServer(server)) => toml_put_server(&text, server)?,
         (CONFIG, Change::RemoveServer(name)) => toml_remove_server(&text, name)?,
@@ -1402,12 +794,12 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
     };
     let changed = match edited {
         Some(text) => {
-            fs::write(&staging, text).map_err(|_| write_failed())?;
+            fs::write(&staged.path, text).map_err(|_| write_failed())?;
             true
         }
         None => false,
     };
-    Ok(json!({ "format": "litheAgentConfigurationEdit", "version": 0, "changed": changed }))
+    Ok(configuration_edited(changed))
 }
 
 // `hooks.json`, rewritten with its keys in their order.
@@ -1438,39 +830,9 @@ fn json_group_empty(group: &Value) -> bool {
 
 fn json_put_hook(text: &str, hook: &Hook) -> Result<Option<String>, FunctionError> {
     let mut root = json_root(text)?;
-    let events = root
-        .entry("hooks")
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .ok_or_else(invalid_file)?;
-    let groups = events
-        .entry(hook.event.clone())
-        .or_insert_with(|| Value::Array(Vec::new()))
-        .as_array_mut()
-        .ok_or_else(invalid_file)?;
-    let present = groups.iter().any(|group| {
-        json_matcher(group) == hook.matcher.as_deref()
-            && group["hooks"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|handler| json_is(handler, &hook.command))
-    });
-    if present {
+    if !put_hook(&mut root, hook, json_is)? {
         return Ok(None);
     }
-    let mut handler = Map::new();
-    handler.insert("type".into(), "command".into());
-    handler.insert("command".into(), hook.command.clone().into());
-    if let Some(timeout) = hook.timeout {
-        handler.insert("timeout".into(), timeout.into());
-    }
-    let mut group = Map::new();
-    if let Some(matcher) = &hook.matcher {
-        group.insert("matcher".into(), matcher.clone().into());
-    }
-    group.insert("hooks".into(), Value::Array(vec![handler.into()]));
-    groups.push(group.into());
     json_text(root).map(Some)
 }
 
@@ -1486,7 +848,7 @@ fn json_remove_hook(text: &str, hook: &Hook) -> Result<Option<String>, FunctionE
         .ok_or_else(not_found)?;
     let mut removed = 0;
     for group in groups.iter_mut() {
-        if json_matcher(group) != hook.matcher.as_deref() {
+        if matcher(group) != hook.matcher.as_deref() {
             continue;
         }
         if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
@@ -1853,21 +1215,13 @@ fn toml_remove_hook(text: &str, hook: &Hook) -> Result<Option<String>, FunctionE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering as Atomic};
 
     /// A directory of its own for one test, removed after it.
-    struct Scratch(PathBuf);
+    struct Scratch(crate::scratch::Scratch);
 
     impl Scratch {
         fn new() -> Self {
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "lithe-codex-configuration-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Atomic::Relaxed)
-            ));
-            fs::create_dir_all(&dir).expect("scratch");
-            Self(dir)
+            Self(crate::scratch::Scratch::new("codex-configuration"))
         }
 
         fn write(&self, path: &str, text: &str) {
@@ -1922,12 +1276,6 @@ mod tests {
                 "change": change }))
             .map(|answer| answer["changed"] == true)
             .map_err(|error| code(&error))
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
@@ -2628,19 +1976,6 @@ enabled = false
             Err("codex.configuration.invalidParams".to_string())
         );
         assert!(!scratch.0.join("staged").exists());
-    }
-
-    #[test]
-    fn front_matter_reads_plain_quoted_and_block_scalars() {
-        assert_eq!(
-            front_matter("---\nname: \"say \\\"hi\\\"\"\ndescription: |\n  one\n  two\n---\n"),
-            (Some("say \"hi\"".into()), Some("one\ntwo".into()))
-        );
-        assert_eq!(
-            front_matter("---\nname: it''s\ndescription: 'it''s'\n---\n"),
-            (Some("it''s".into()), Some("it's".into()))
-        );
-        assert_eq!(front_matter("no front matter\nname: x\n"), (None, None));
     }
 
     #[test]

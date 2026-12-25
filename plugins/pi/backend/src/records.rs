@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use lithe_plugin_sdk::{FunctionError, PluginError};
 use serde_json::{json, Map, Value};
 
+use crate::line_range::Range;
 use crate::text::{head, one_line, timestamp_ms, token};
 use crate::usage::Counts;
 
@@ -42,25 +43,6 @@ fn valid_cwd(cwd: &str) -> bool {
 
 fn string(value: &Value, key: &str) -> Option<String> {
     value[key].as_str().map(str::to_string)
-}
-
-/// A line's byte range in its file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Range {
-    start: u64,
-    end: u64,
-}
-
-impl Range {
-    fn of(line: &Value) -> Option<Self> {
-        let start = line["offset"].as_u64()?;
-        let end = start.checked_add(line["length"].as_u64()?)?;
-        (start < end).then_some(Self { start, end })
-    }
-
-    fn json(self) -> Value {
-        json!({ "start": self.start, "end": self.end })
-    }
 }
 
 /// What a scan remembers between chunks of one file.

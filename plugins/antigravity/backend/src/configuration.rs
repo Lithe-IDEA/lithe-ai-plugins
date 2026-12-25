@@ -32,7 +32,15 @@ use std::path::{Path, PathBuf};
 use lithe_plugin_sdk::{FunctionError, PluginError};
 use serde_json::{json, Map, Value};
 
+use crate::hooks::{hook, Hook, MAX_HOOKS};
+use crate::json_file::{indent_of, json_object, json_text, remove_entry};
 use crate::launch::AGENT;
+use crate::limits;
+use crate::names::name_ok;
+use crate::servers::{self, PutServer, MAX_SERVERS};
+use crate::snapshot::Snapshot;
+use crate::staging::{configuration_edited, Staged};
+use crate::variable_tables::{by_name, variables};
 
 pub const READ: &str = "antigravity.configuration.read";
 pub const EDIT: &str = "antigravity.configuration.edit";
@@ -65,25 +73,6 @@ const MAX_GROUP_TRIES: usize = 16;
 
 /// The largest configuration file read, and the largest staged copy edited.
 pub(crate) const MAX_FILE: u64 = 16 * 1024 * 1024;
-// What Core accepts in a snapshot.
-const MAX_SERVERS: usize = 256;
-const MAX_HOOKS: usize = 256;
-const MAX_ARGS: usize = 64;
-const MAX_NAMES: usize = 64;
-const MAX_NAME_CHARS: usize = 128;
-/// The longest value of a variable or header Core keeps: 32 KiB.
-const MAX_VALUE_BYTES: usize = 32 * 1024;
-const MAX_TEXT_BYTES: usize = 4096;
-const MAX_TIMEOUT_SECONDS: u64 = 86_400;
-
-/// What `read` answers, with the counts the backend logs.
-pub struct Snapshot {
-    pub answer: Value,
-    /// Declared files that could not be read or are not JSON objects.
-    pub unreadable: u64,
-    /// Servers and hooks Core would refuse, or beyond its limits.
-    pub skipped: u64,
-}
 
 // ---------------------------------------------------------------------------
 // Refusals.
@@ -138,7 +127,7 @@ pub(crate) fn invalid_file() -> FunctionError {
     )
 }
 
-fn unsupported_event() -> FunctionError {
+pub(crate) fn unsupported_event() -> FunctionError {
     refusal(
         "antigravity.configuration.unsupportedEvent",
         "Antigravity does not run that hook event.",
@@ -152,7 +141,7 @@ fn unsupported_transport() -> FunctionError {
     )
 }
 
-fn not_found() -> FunctionError {
+pub(crate) fn not_found() -> FunctionError {
     refusal(
         "antigravity.configuration.notFound",
         "The file holds no such server or hook.",
@@ -198,17 +187,6 @@ fn read_text(path: &Path) -> Result<String, FunctionError> {
     })
 }
 
-/// The object a JSON text holds; blank text is an empty object.
-fn json_object(text: &str) -> Option<Map<String, Value>> {
-    if text.trim().is_empty() {
-        return Some(Map::new());
-    }
-    match serde_json::from_str(text) {
-        Ok(Value::Object(root)) => Some(root),
-        _ => None,
-    }
-}
-
 pub(crate) fn read_json_object(path: &Path) -> Result<Map<String, Value>, FunctionError> {
     json_object(&read_text(path)?).ok_or_else(invalid_file)
 }
@@ -223,124 +201,13 @@ pub(crate) fn write_json_object(
     fs::write(path, serialized).map_err(|_| write_failed())
 }
 
-/// The indent of the file's first indented line; two spaces, as the CLI
-/// writes, when it has none.
-fn indent_of(text: &str) -> String {
-    text.lines()
-        .skip(1)
-        .map(|line| {
-            line.chars()
-                .take_while(|c| *c == ' ' || *c == '\t')
-                .collect::<String>()
-        })
-        .find(|indent| !indent.is_empty())
-        .unwrap_or_else(|| "  ".to_string())
-}
-
-/// `root` as JSON over lines indented by `indent`, keys in their order.
-/// Pretty JSON breaks lines only between tokens (a line break inside a
-/// string is escaped), so its two-space steps can be swapped for `indent`.
-fn json_text(
-    root: Map<String, Value>,
-    indent: &str,
-    line_break: bool,
-) -> Result<String, FunctionError> {
-    let pretty = serde_json::to_string_pretty(&Value::Object(root)).map_err(|_| write_failed())?;
-    let mut text = String::with_capacity(pretty.len());
-    for (index, line) in pretty.lines().enumerate() {
-        if index > 0 {
-            text.push('\n');
-        }
-        let body = line.trim_start_matches(' ');
-        let depth = (line.len() - body.len()) / 2;
-        text.push_str(&indent.repeat(depth));
-        text.push_str(body);
-    }
-    if line_break {
-        text.push('\n');
-    }
-    Ok(text)
-}
-
-// ---------------------------------------------------------------------------
-// The limits Core applies to a snapshot.
-
-/// A name: 1–128 characters without leading or trailing spaces or control
-/// characters.
-fn name_ok(name: &str) -> bool {
-    let count = name.chars().count();
-    (1..=MAX_NAME_CHARS).contains(&count)
-        && name.trim() == name
-        && !name.chars().any(char::is_control)
-}
-
-/// A command, matcher or argument: at most 4 KiB without NUL.
-fn text_ok(text: &str) -> bool {
-    text.len() <= MAX_TEXT_BYTES && !text.contains('\0')
-}
-
-fn command_ok(command: &str) -> bool {
-    text_ok(command) && !command.trim().is_empty()
-}
-
+/// A URL Core takes, with something after `http://` and no control character.
 pub(crate) fn web_url(url: &str) -> bool {
-    (url.starts_with("http://") || url.starts_with("https://"))
-        && (8..=MAX_TEXT_BYTES).contains(&url.len())
-        && !url.chars().any(char::is_control)
-}
-
-/// The name of an environment variable or a header, never its value.
-fn variable_name(name: &str) -> bool {
-    (1..=MAX_NAME_CHARS).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-/// A value Core keeps: at most 32 KiB without NUL, a header's on one line.
-fn value_ok(value: &str, header: bool) -> bool {
-    value.len() <= MAX_VALUE_BYTES
-        && !value.contains('\0')
-        && !(header && (value.contains('\n') || value.contains('\r')))
-}
-
-/// A list of strings; an absent list is empty and anything else is `None`.
-fn strings(value: &Value) -> Option<Vec<&str>> {
-    match value {
-        Value::Null => Some(Vec::new()),
-        Value::Array(items) => items.iter().map(Value::as_str).collect(),
-        _ => None,
-    }
+    limits::web_url(url) && url.len() >= 8 && !url.chars().any(char::is_control)
 }
 
 // ---------------------------------------------------------------------------
 // Reading.
-
-/// The variables or headers of a server as `[{name, value?}]`, distinct and
-/// at most 64. A value Core would not keep is left out and the variable goes
-/// by its name alone. The values go to Core and nowhere else: never into a
-/// log or an error.
-fn variables(table: &Value, header: bool) -> Vec<Value> {
-    let mut list: Vec<Value> = Vec::new();
-    for (name, value) in table.as_object().into_iter().flatten() {
-        // Header names are the same ignoring ASCII case, as Core takes them.
-        let taken = list.iter().any(|known| {
-            known["name"]
-                .as_str()
-                .is_some_and(|known| known == name || (header && known.eq_ignore_ascii_case(name)))
-        });
-        if !variable_name(name) || taken || list.len() >= MAX_NAMES {
-            continue;
-        }
-        let mut variable = Map::new();
-        variable.insert("name".into(), name.clone().into());
-        if let Some(value) = value.as_str().filter(|value| value_ok(value, header)) {
-            variable.insert("value".into(), value.into());
-        }
-        list.push(variable.into());
-    }
-    list
-}
 
 /// The URL of a Streamable HTTP server: `url`, or the older `serverUrl`.
 fn remote_url(entry: &Value) -> Option<&Value> {
@@ -351,32 +218,20 @@ fn remote_url(entry: &Value) -> Option<&Value> {
 /// `None` when Core would refuse it. An entry with a `command` is stdio and
 /// one with a URL Streamable HTTP.
 fn server(name: &str, entry: &Value) -> Option<Map<String, Value>> {
-    if !name_ok(name) || !entry.is_object() {
-        return None;
-    }
-    let mut server = Map::new();
-    server.insert("name".into(), name.into());
-    let (key, variables) = if let Some(command) = entry.get("command") {
-        let command = command.as_str().filter(|command| command_ok(command))?;
-        let args = strings(&entry["args"])?;
-        if args.len() > MAX_ARGS || !args.iter().all(|arg| text_ok(arg)) {
-            return None;
-        }
-        server.insert("transport".into(), "stdio".into());
-        server.insert("command".into(), command.into());
-        if !args.is_empty() {
-            server.insert("args".into(), args.into());
-        }
-        ("environment", variables(&entry["env"], false))
+    let mut server = if let Some(command) = entry.get("command") {
+        servers::server(
+            name,
+            "stdio",
+            command.as_str(),
+            &entry["args"],
+            None,
+            variables(&entry["env"], false),
+        )?
     } else {
-        let url = remote_url(entry)?.as_str().filter(|url| web_url(url))?;
-        server.insert("transport".into(), "http".into());
-        server.insert("url".into(), url.into());
-        ("headers", variables(&entry["headers"], true))
+        let url = remote_url(entry)?.as_str().filter(|url| web_url(url));
+        let headers = variables(&entry["headers"], true);
+        servers::server(name, "http", None, &Value::Null, url, headers)?
     };
-    if !variables.is_empty() {
-        server.insert(key.into(), variables.into());
-    }
     if entry["disabled"] == true {
         server.insert("enabled".into(), false.into());
     }
@@ -473,24 +328,13 @@ impl Found {
             self.skipped += 1;
             return;
         };
-        if self.hooks.len() >= MAX_HOOKS || !command_ok(command) || !matcher.is_none_or(text_ok) {
-            self.skipped += 1;
-            return;
+        match hook(event, matcher, command, &handler["timeout"]) {
+            Some(mut hook) if self.hooks.len() < MAX_HOOKS => {
+                hook.insert("origin".into(), "user".into());
+                self.hooks.push(hook.into());
+            }
+            _ => self.skipped += 1,
         }
-        let mut hook = Map::new();
-        hook.insert("event".into(), event.into());
-        if let Some(matcher) = matcher {
-            hook.insert("matcher".into(), matcher.into());
-        }
-        hook.insert("command".into(), command.into());
-        if let Some(timeout) = handler["timeout"]
-            .as_u64()
-            .filter(|seconds| (1..=MAX_TIMEOUT_SECONDS).contains(seconds))
-        {
-            hook.insert("timeoutSeconds".into(), timeout.into());
-        }
-        hook.insert("origin".into(), "user".into());
-        self.hooks.push(hook.into());
     }
 }
 
@@ -589,91 +433,22 @@ struct Server {
     enabled: bool,
 }
 
-/// The variables of a server Core puts: `[{name, value}]`, every one with
-/// its value. The values are never logged and never put into an error.
-fn put_variables(list: &Value, header: bool) -> Result<Map<String, Value>, FunctionError> {
-    let mut variables = Map::new();
-    let Some(list) = list.as_array() else {
-        return if list.is_null() {
-            Ok(variables)
-        } else {
-            Err(invalid_params())
-        };
-    };
-    if list.len() > MAX_NAMES {
-        return Err(invalid_params());
-    }
-    for variable in list {
-        let (Some(name), Some(value)) = (variable["name"].as_str(), variable["value"].as_str())
-        else {
-            return Err(invalid_params());
-        };
-        let taken = variables
-            .keys()
-            .any(|known| known == name || (header && known.eq_ignore_ascii_case(name)));
-        if !variable_name(name) || !value_ok(value, header) || taken {
-            return Err(invalid_params());
-        }
-        variables.insert(name.to_string(), value.into());
-    }
-    Ok(variables)
-}
-
 impl Server {
     fn of(server: &Value) -> Result<Self, FunctionError> {
-        let name = server["name"]
-            .as_str()
-            .filter(|name| name_ok(name))
-            .ok_or_else(invalid_params)?;
-        let args = strings(&server["args"]).ok_or_else(invalid_params)?;
-        let has = |key: &str| !server[key].is_null();
         let enabled = match &server["enabled"] {
             Value::Null => true,
             Value::Bool(enabled) => *enabled,
             _ => return Err(invalid_params()),
         };
-        match server["transport"].as_str() {
-            Some("stdio") => {
-                let command = server["command"]
-                    .as_str()
-                    .filter(|command| command_ok(command))
-                    .ok_or_else(invalid_params)?;
-                if has("url")
-                    || has("headers")
-                    || args.len() > MAX_ARGS
-                    || !args.iter().all(|arg| text_ok(arg))
-                {
-                    return Err(invalid_params());
-                }
-                Ok(Self {
-                    name: name.to_string(),
-                    command: Some(command.to_string()),
-                    args: args.into_iter().map(str::to_string).collect(),
-                    url: None,
-                    variables: put_variables(&server["environment"], false)?,
-                    enabled,
-                })
-            }
-            Some("http") => {
-                let url = server["url"]
-                    .as_str()
-                    .filter(|url| web_url(url))
-                    .ok_or_else(invalid_params)?;
-                if has("command") || has("environment") || !args.is_empty() {
-                    return Err(invalid_params());
-                }
-                Ok(Self {
-                    name: name.to_string(),
-                    command: None,
-                    args: Vec::new(),
-                    url: Some(url.to_string()),
-                    variables: put_variables(&server["headers"], true)?,
-                    enabled,
-                })
-            }
-            Some("sse") => Err(unsupported_transport()),
-            _ => Err(invalid_params()),
-        }
+        let put = PutServer::of(server, web_url, || Err(unsupported_transport()))?;
+        Ok(Self {
+            name: put.name,
+            command: put.command,
+            args: put.args,
+            url: put.url,
+            variables: by_name(put.variables),
+            enabled,
+        })
     }
 
     /// The entry as the CLI keeps it. An HTTP server keeps the URL key the
@@ -726,51 +501,18 @@ impl Server {
     }
 }
 
-/// A hook the library puts or removes; a removal ignores the timeout.
-struct Hook {
-    event: String,
-    /// `None` runs for every tool.
-    matcher: Option<String>,
-    command: String,
-    timeout: Option<u64>,
+/// The hook of a change. Only the tool events take a matcher.
+fn put_or_removed(change: &Value) -> Result<Hook, FunctionError> {
+    let mut hook = Hook::of(&change["hook"])?;
+    hook.matcher = hook.matcher.filter(|matcher| every_tool(matcher).is_some());
+    if hook.matcher.is_some() && !hook.grouped() {
+        return Err(invalid_params());
+    }
+    Ok(hook)
 }
 
+/// Where the CLI keeps a hook.
 impl Hook {
-    fn of(hook: &Value) -> Result<Self, FunctionError> {
-        let event = hook["event"].as_str().ok_or_else(invalid_params)?;
-        if !EVENTS.contains(&event) {
-            return Err(unsupported_event());
-        }
-        let matcher = match &hook["matcher"] {
-            Value::Null => None,
-            Value::String(matcher) if text_ok(matcher) => every_tool(matcher).map(str::to_string),
-            _ => return Err(invalid_params()),
-        };
-        // Only the tool events take a matcher.
-        if matcher.is_some() && !TOOL_EVENTS.contains(&event) {
-            return Err(invalid_params());
-        }
-        let command = hook["command"]
-            .as_str()
-            .filter(|command| command_ok(command))
-            .ok_or_else(invalid_params)?;
-        let timeout = match &hook["timeoutSeconds"] {
-            Value::Null => None,
-            seconds => Some(
-                seconds
-                    .as_u64()
-                    .filter(|seconds| (1..=MAX_TIMEOUT_SECONDS).contains(seconds))
-                    .ok_or_else(invalid_params)?,
-            ),
-        };
-        Ok(Self {
-            event: event.to_string(),
-            matcher,
-            command: command.to_string(),
-            timeout,
-        })
-    }
-
     fn grouped(&self) -> bool {
         TOOL_EVENTS.contains(&self.event.as_str())
     }
@@ -796,16 +538,6 @@ impl Hook {
             }
         })
     }
-
-    fn handler(&self) -> Value {
-        let mut handler = Map::new();
-        handler.insert("type".into(), "command".into());
-        handler.insert("command".into(), self.command.clone().into());
-        if let Some(timeout) = self.timeout {
-            handler.insert("timeout".into(), timeout.into());
-        }
-        handler.into()
-    }
 }
 
 enum Change {
@@ -824,8 +556,8 @@ impl Change {
                 .filter(|name| name_ok(name))
                 .map(|name| Self::RemoveServer(name.to_string()))
                 .ok_or_else(invalid_params),
-            (Some("hooks"), Some("put")) => Hook::of(&change["hook"]).map(Self::PutHook),
-            (Some("hooks"), Some("remove")) => Hook::of(&change["hook"]).map(Self::RemoveHook),
+            (Some("hooks"), Some("put")) => put_or_removed(change).map(Self::PutHook),
+            (Some("hooks"), Some("remove")) => put_or_removed(change).map(Self::RemoveHook),
             _ => Err(invalid_params()),
         }
     }
@@ -835,33 +567,26 @@ impl Change {
 /// the staged copy, or leaving it when it already holds what is asked.
 pub fn edit(params: &Value) -> Result<Value, FunctionError> {
     check_agent(params)?;
-    let file = &params["file"];
-    let (Some(id), Some(staging), Some(exists)) = (
-        file["id"].as_str(),
-        file["staging"].as_str(),
-        file["exists"].as_bool(),
-    ) else {
-        return Err(invalid_params());
-    };
+    let id = params["file"]["id"].as_str().ok_or_else(invalid_params)?;
     match id {
         MCP | HOOKS => {}
         SETTINGS => return Err(wrong_file()),
         _ => return Err(unknown_file()),
     }
-    let staging = PathBuf::from(staging);
-    if !staging.is_absolute() {
-        return Err(invalid_params());
-    }
+    let staged = Staged::of(&params["file"])?;
     let change = Change::of(&params["change"])?;
-    let text = if exists {
-        read_text(&staging)?
+    let text = if staged.exists {
+        read_text(&staged.path)?
     } else {
         String::new()
     };
     let mut root = json_object(&text).ok_or_else(invalid_file)?;
     let changed = match (id, &change) {
         (MCP, Change::PutServer(server)) => put_server(&mut root, server)?,
-        (MCP, Change::RemoveServer(name)) => remove_server(&mut root, name)?,
+        (MCP, Change::RemoveServer(name)) => {
+            remove_entry(&mut root, "mcpServers", name)?;
+            true
+        }
         (HOOKS, Change::PutHook(hook)) => put_hook(&mut root, hook)?,
         (HOOKS, Change::RemoveHook(hook)) => remove_hook(&mut root, hook)?,
         _ => return Err(wrong_file()),
@@ -869,9 +594,9 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
     if changed {
         let line_break = text.trim().is_empty() || text.ends_with('\n');
         let written = json_text(root, &indent_of(&text), line_break)?;
-        fs::write(&staging, written).map_err(|_| write_failed())?;
+        fs::write(&staged.path, written).map_err(|_| write_failed())?;
     }
-    Ok(json!({ "format": "litheAgentConfigurationEdit", "version": 0, "changed": changed }))
+    Ok(configuration_edited(changed))
 }
 
 /// Makes `mcpServers.<name>` exactly the server, replacing a server of that
@@ -888,14 +613,6 @@ fn put_server(root: &mut Map<String, Value>, server: &Server) -> Result<bool, Fu
     }
     let entry = server.entry(existing);
     servers.insert(server.name.clone(), entry);
-    Ok(true)
-}
-
-fn remove_server(root: &mut Map<String, Value>, name: &str) -> Result<bool, FunctionError> {
-    root.get_mut("mcpServers")
-        .and_then(Value::as_object_mut)
-        .and_then(|servers| servers.shift_remove(name))
-        .ok_or_else(not_found)?;
     Ok(true)
 }
 
@@ -1007,22 +724,16 @@ fn remove_hook(root: &mut Map<String, Value>, hook: &Hook) -> Result<bool, Funct
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::{command_ok, timeout_seconds};
+    use crate::variables::{variable_name, MAX_NAMES};
     use std::collections::BTreeSet;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     /// A directory of its own for one test, removed after it.
-    struct Scratch(PathBuf);
+    struct Scratch(crate::scratch::Scratch);
 
     impl Scratch {
         fn new() -> Self {
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "lithe-agy-configuration-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&dir).expect("scratch");
-            Self(dir)
+            Self(crate::scratch::Scratch::new("agy-configuration"))
         }
 
         fn path(&self, name: &str) -> PathBuf {
@@ -1067,12 +778,6 @@ mod tests {
             assert_eq!(answer["format"], "litheAgentConfigurationEdit");
             assert_eq!(answer["version"], 0);
             Ok(answer["changed"] == true)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
@@ -1166,7 +871,7 @@ mod tests {
                 assert!(TOOL_EVENTS.contains(&hook["event"].as_str().expect("event")));
             }
             if let Some(timeout) = hook.get("timeoutSeconds") {
-                assert!((1..=MAX_TIMEOUT_SECONDS).contains(&timeout.as_u64().expect("u64")));
+                assert!(timeout_seconds(timeout).is_some());
             }
         }
         known(&answer["targets"], &["mcpServers", "hooks"]);

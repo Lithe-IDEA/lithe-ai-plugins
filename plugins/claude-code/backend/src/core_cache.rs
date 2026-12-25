@@ -1,115 +1,32 @@
-//! Session files read through Core's own session cache, the way Core reads
-//! them for the user: Core splits each file into chunks of whole lines,
-//! calls `claude.sessions.scan`, and checks and stores what it answers. A
-//! record Core would refuse fails the sync of its file here as it would in
-//! Lithe.
+//! Claude Code's session files read through Core's own session cache.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use lithe_agent_sessions::{
-    discover, CallFilter, ScanChunk, ScanOutput, SessionFilter, SessionParser, SessionSource,
-    SessionStore, SyncReport, MAX_SESSIONS_PAGE,
+    CallFilter, SessionFilter, SessionStore, SyncReport, MAX_SESSIONS_PAGE,
 };
-use lithe_protocol::{CoreError, ErrorCode};
-use serde_json::{json, Value};
+use serde_json::json;
 
+use crate::scratch::Scratch;
+use crate::store::{self, write_lines, Declared};
 use crate::{launch::AGENT, records};
 
-/// Core's call of the scan function, as `agent-runtime` makes it: it asks for
-/// threads and prompt ranges.
-struct Parser;
-
-/// Core's `chunk_lines`: each line's file offset, its length with the line
-/// break, and its text.
-fn chunk_lines(offset: u64, bytes: &[u8]) -> Vec<Value> {
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-    while start < bytes.len() {
-        let end = bytes[start..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(bytes.len(), |index| start + index + 1);
-        let line = &bytes[start..end];
-        let content = line.strip_suffix(b"\n").unwrap_or(line);
-        let content = content.strip_suffix(b"\r").unwrap_or(content);
-        lines.push(json!({
-            "offset": offset + start as u64,
-            "length": line.len(),
-            "text": String::from_utf8_lossy(content),
-        }));
-        start = end;
-    }
-    lines
-}
-
-impl SessionParser for Parser {
-    fn scan(&mut self, chunk: ScanChunk<'_>) -> Result<ScanOutput, CoreError> {
-        let mut params = json!({
-            "agentID": AGENT,
-            "sourceID": records::SOURCE,
-            "path": chunk.path.to_string_lossy(),
-            "lines": chunk_lines(chunk.offset, chunk.bytes),
-            "threads": true,
-            "promptRanges": true,
-        });
-        if let Some(state) = chunk.state {
-            params["state"] = state.clone();
-        }
-        let mut answer = records::scan(&params)
-            .map_err(|_| CoreError::new(ErrorCode::ProcessFailed, "scan failed"))?;
-        if let Some(object) = answer.as_object_mut() {
-            object.remove("rateLimits");
-        }
-        serde_json::from_value(answer)
-            .map_err(|_| CoreError::new(ErrorCode::ParseFailed, "invalid records"))
-    }
-}
-
-/// A directory removed when the test ends.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "lithe-claude-cache-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).expect("scratch");
-        Self(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn sync(store: &mut SessionStore, root: &Path) -> SyncReport {
-    let source = SessionSource {
+    let declared = Declared {
+        source: records::SOURCE,
         root: root.to_path_buf(),
-        include: vec!["**/*.jsonl".into()],
+        include: "**/*.jsonl",
     };
-    let files = discover(&source).expect("discover").files;
-    store.sync_agent(AGENT, &files, &mut Parser).expect("sync")
-}
-
-fn write_lines(path: &Path, lines: &[Value]) {
-    fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
-    fs::write(path, text).expect("write");
+    store::sync(store, &[declared])
 }
 
 const S: &str = "0b5a7c1e-41d2-4c43-9b1a-7f2c3d4e5f60";
 
 #[test]
 fn cores_cache_accepts_every_record() {
-    let scratch = Scratch::new();
-    let projects = scratch.0.join("projects");
+    let scratch = Scratch::new("claude-cache");
+    let projects = scratch.join("projects");
     let session = projects.join("-w-app").join(format!("{S}.jsonl"));
     write_lines(
         &session,
@@ -155,7 +72,7 @@ fn cores_cache_accepts_every_record() {
         ],
     );
 
-    let mut store = SessionStore::open(&scratch.0.join("cache")).expect("cache");
+    let mut store = SessionStore::open(&scratch.join("cache")).expect("cache");
     let report = sync(&mut store, &projects);
     assert_eq!(report.files_failed, 0, "{:?}", report.failures);
     assert_eq!(report.files_read, 2);
@@ -229,8 +146,8 @@ fn real_sessions_pass_cores_checks() {
     let Some(root) = std::env::var_os("CLAUDE_SESSIONS_DIR").map(PathBuf::from) else {
         panic!("set CLAUDE_SESSIONS_DIR to a Claude Code projects directory");
     };
-    let scratch = Scratch::new();
-    let mut store = SessionStore::open(&scratch.0.join("cache")).expect("cache");
+    let scratch = Scratch::new("claude-cache");
+    let mut store = SessionStore::open(&scratch.join("cache")).expect("cache");
     let report = sync(&mut store, &root);
     let codes: Vec<String> = report
         .failures
@@ -273,7 +190,7 @@ fn real_sessions_pass_cores_checks() {
                 session
                     .cwd
                     .as_deref()
-                    .is_some_and(|cwd| project == Some(crate::text::project_key(cwd).as_str())),
+                    .is_some_and(|cwd| project == Some(records::project_key(cwd).as_str())),
             );
             title += u32::from(session.title_range.is_some());
             version += u32::from(session.agent_version.is_some());

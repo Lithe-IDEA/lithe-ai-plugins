@@ -1,12 +1,5 @@
-//! One native session: the translator's effects sent through the host.
-//!
-//! Lines go to the app server and events to Core in batches of 256, the most
-//! one request takes. Core refuses a whole batch when one event is wrong; the
-//! events are then sent one at a time, so the rest still reach the user, and
-//! a refused permission request is denied to Codex instead of left waiting.
-//! Diagnostics carry only a category code, once per code and session.
-
-use std::collections::HashSet;
+//! One native session: what the user does goes to the translator, and what it
+//! asks for goes to the app server and to Core.
 
 use lithe_plugin_sdk::{
     text_with_links, AgentAttachment, AgentReference, AgentSession, AgentSessionHandle,
@@ -14,18 +7,12 @@ use lithe_plugin_sdk::{
 };
 
 use crate::launch::{self, AGENT};
-use crate::translate::{Effects, Translator};
-
-/// Lines or events one host request takes.
-const BATCH: usize = 256;
-/// Core's answer when the session already ended.
-const SESSION_GONE: i64 = -32016;
+use crate::outbox::{Effects, Outbox};
+use crate::translate::Translator;
 
 pub struct CodexSession {
-    handle: AgentSessionHandle,
-    diagnostics: Diagnostics,
+    outbox: Outbox,
     translator: Translator,
-    noted: HashSet<&'static str>,
 }
 
 impl CodexSession {
@@ -55,56 +42,20 @@ impl CodexSession {
             .into());
         }
         let mut session = Self {
-            handle,
-            diagnostics,
+            outbox: Outbox::new(handle, diagnostics),
             translator: Translator::new(&start.cwd, start.resume.as_deref())
                 .with_tool_commands(start.tool_commands)
                 .with_composer_items(start.composer_items),
-            noted: HashSet::new(),
         };
         let initialize = session.translator.initialize();
-        session.write(&[initialize])?;
+        session.outbox.write(&[initialize])?;
         Ok(Box::new(session))
     }
 
-    fn note(&mut self, code: &'static str) {
-        if self.noted.insert(code) {
-            // A diagnostic that cannot be sent has nowhere else to go.
-            let _ = self.diagnostics.degraded("notification", code, None);
-        }
-    }
-
-    fn write(&mut self, lines: &[String]) -> Result<(), FunctionError> {
-        for batch in lines.chunks(BATCH) {
-            if let Err(error) = self.handle.write(batch) {
-                if error.rpc_code() == Some(SESSION_GONE) {
-                    return Ok(());
-                }
-                self.note("session.writeFailed");
-                return Err(error.into());
-            }
-        }
-        Ok(())
-    }
-
+    /// Sends `effects`; Codex is denied a permission request Core refused.
     fn apply(&mut self, effects: Effects) -> Result<(), FunctionError> {
-        self.write(&effects.writes)?;
-        let mut denials = Vec::new();
-        for batch in effects.events.chunks(BATCH) {
-            let Err(error) = self.handle.report(batch) else {
-                continue;
-            };
-            if error.rpc_code() == Some(SESSION_GONE) {
-                return Ok(());
-            }
-            self.note("session.eventRefused");
-            for event in batch {
-                if self.handle.report(std::slice::from_ref(event)).is_err() {
-                    denials.extend(self.translator.refused(event).writes);
-                }
-            }
-        }
-        self.write(&denials)
+        let translator = &mut self.translator;
+        self.outbox.send(effects, |event| translator.refused(event))
     }
 }
 
@@ -241,10 +192,7 @@ impl AgentSession for CodexSession {
     }
 
     fn exited(&mut self, _exit_code: Option<i64>) {
-        let effects = self.translator.exited();
-        if !effects.events.is_empty() {
-            // The session is over; a refusal has no one left to tell.
-            let _ = self.handle.report(&effects.events);
-        }
+        // The session is over; a refusal has no one left to tell.
+        self.outbox.report(&self.translator.exited().events);
     }
 }

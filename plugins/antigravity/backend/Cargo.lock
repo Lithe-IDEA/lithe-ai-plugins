@@ -52,6 +52,7 @@ dependencies = [
  "lithe-plugin-sdk",
  "lithe-protocol",
  "rusqlite",
+ "serde",
  "serde_json",
  "ureq",
  "webpki-root-certs",

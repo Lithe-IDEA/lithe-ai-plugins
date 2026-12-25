@@ -26,8 +26,8 @@ use lithe_plugin_sdk::{AgentComposerKind, AgentQuestionAnswer};
 use serde_json::{json, Value};
 
 use crate::composer::{self, Catalog};
+use crate::outbox::Effects;
 use crate::questions::{Form, Unmappable};
-
 use crate::text::{head, label, one_line, tail};
 use crate::usage::Counts;
 
@@ -53,23 +53,6 @@ const MAX_CONFIG_VALUES: usize = 128;
 const BUILT_IN_COMMANDS: [&str; 9] = [
     "goal", "compact", "schedule", "browser", "plan", "grill-me", "teamwork", "learn", "boost",
 ];
-
-/// Lines to write to `agy acp` and events to report to Lithe Core.
-#[derive(Debug, Default, PartialEq)]
-pub struct Effects {
-    pub writes: Vec<String>,
-    pub events: Vec<Value>,
-}
-
-impl Effects {
-    fn write(&mut self, line: Value) {
-        self.writes.push(line.to_string());
-    }
-
-    fn event(&mut self, event: Value) {
-        self.events.push(event);
-    }
-}
 
 /// An inline image ready for an ACP `image` content block.
 #[derive(Clone, Debug, PartialEq, Eq)]

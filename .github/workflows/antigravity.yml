@@ -4,12 +4,14 @@ on:
   pull_request:
     paths:
       - plugins/antigravity/**
+      - shared/**
       - .github/workflows/antigravity.yml
       - .github/workflows/plugin.yml
   push:
     branches: [main]
     paths:
       - plugins/antigravity/**
+      - shared/**
       - .github/workflows/antigravity.yml
       - .github/workflows/plugin.yml
 

@@ -12,8 +12,7 @@
 //! stored write-only in this plugin's own host credential namespace
 //! (`provider:<id>`), completely isolated from Google account credentials.
 
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use lithe_plugin_sdk::{Credentials, FunctionError, PluginError};
 use serde_json::{json, Map, Value};
@@ -22,6 +21,10 @@ use crate::configuration::{
     check_agent, given_files, invalid_file, invalid_params, read_json_object, unknown_file,
     user_home, web_url, write_json_object, SETTINGS,
 };
+use crate::names::name_ok;
+use crate::provider_changes::{only, provider_id, Key};
+use crate::saved_providers::{credential_key, model_names, KeyStore, Saved};
+use crate::staging::{providers_edited, Staged};
 
 pub const READ: &str = "antigravity.providers.read";
 pub const EDIT: &str = "antigravity.providers.edit";
@@ -41,13 +44,10 @@ pub(crate) const GEMINI_API: &str = "gemini";
 pub(crate) const CUSTOM: &str = "custom";
 pub(crate) const GEMINI_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 
-const CREDENTIAL_PREFIX: &str = "provider:";
 const ACTIVE_PROVIDER_KEY: &str = "active:provider";
 /// Keys of the custom models Lithe writes; user entries keep their names.
 const LITHE_MODEL_PREFIX: &str = "lithe/";
 const GOOGLE_GEMINI_PROVIDER: &str = "API_PROVIDER_GOOGLE_GEMINI";
-const MAX_CREDENTIAL_KEY: usize = 128;
-pub(crate) const MAX_KEY_BYTES: usize = 1024;
 const MAX_URL_BYTES: usize = 2048;
 const MAX_MODELS: usize = 512;
 
@@ -59,20 +59,12 @@ fn credentials_failed() -> FunctionError {
     .into()
 }
 
-fn id_too_long() -> FunctionError {
+pub(crate) fn id_too_long() -> FunctionError {
     PluginError::new(
         "antigravity.providers.idTooLong",
         "Provider ID is too long for the credential store.",
     )
     .into()
-}
-
-pub(crate) fn credential_key(provider_id: &str) -> Result<String, FunctionError> {
-    let key = format!("{CREDENTIAL_PREFIX}{provider_id}");
-    if key.len() > MAX_CREDENTIAL_KEY || !provider_id_ok(provider_id) {
-        return Err(id_too_long());
-    }
-    Ok(key)
 }
 
 /// Returns the stored `GEMINI_API_KEY` for native ACP launch, ONLY when the
@@ -128,45 +120,6 @@ pub(crate) fn format_custom_model_name(base_url: &str, model: &str) -> String {
     format!("gemini-api://{trimmed}/models/{model}")
 }
 
-/// Where this plugin keeps provider keys: the host's credential store in
-/// production, an in-memory map in tests.
-pub trait KeyStore {
-    fn get(&self, key: &str) -> Result<Option<String>, ()>;
-    fn set(&self, key: &str, secret: &str) -> Result<(), ()>;
-    fn delete(&self, key: &str) -> Result<(), ()>;
-}
-
-impl KeyStore for Credentials {
-    fn get(&self, key: &str) -> Result<Option<String>, ()> {
-        Credentials::get(self, key).map_err(drop)
-    }
-
-    fn set(&self, key: &str, secret: &str) -> Result<(), ()> {
-        Credentials::set(self, key, secret).map_err(drop)
-    }
-
-    fn delete(&self, key: &str) -> Result<(), ()> {
-        Credentials::delete(self, key).map_err(drop)
-    }
-}
-
-/// Core's provider ID rule: ASCII letters, digits, `-`, `_` and `.`, 1 to
-/// 128 bytes.
-pub(crate) fn provider_id_ok(id: &str) -> bool {
-    (1..=128).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-/// Core's rule for a model or display name: 1 to 128 characters, no
-/// surrounding whitespace, no control character. Antigravity names models by
-/// their labels, such as `Gemini 4 Neon (High)`.
-pub(crate) fn model_ok(name: &str) -> bool {
-    let count = name.chars().count();
-    (1..=128).contains(&count) && name.trim() == name && !name.chars().any(char::is_control)
-}
-
 fn unknown_provider() -> FunctionError {
     PluginError::new(
         "antigravity.providers.unknownProvider",
@@ -193,7 +146,7 @@ fn from_settings() -> Value {
 fn managed_model<'a>(key: &'a str, entry: &Value) -> Option<(&'a str, String)> {
     let id = key
         .strip_prefix(LITHE_MODEL_PREFIX)
-        .filter(|id| model_ok(id))?;
+        .filter(|id| name_ok(id))?;
     if entry
         .get("apiProvider")
         .is_some_and(|api| api != GOOGLE_GEMINI_PROVIDER)
@@ -256,7 +209,7 @@ fn custom_endpoint(root: &Map<String, Value>) -> Option<CustomEndpoint> {
             base_url: base_url.clone(),
             ..Default::default()
         });
-        if endpoint.base_url != base_url || !model_ok(label) {
+        if endpoint.base_url != base_url || !name_ok(label) {
             return;
         }
         if managed && endpoint.managed.len() < MAX_MODELS {
@@ -326,7 +279,7 @@ fn snapshot(root: &Map<String, Value>, keys: Option<&dyn KeyStore>) -> Value {
         .and_then(Value::as_str)
         .map(str::trim)
         .map(|model| model.strip_prefix(LITHE_MODEL_PREFIX).unwrap_or(model))
-        .filter(|model| model_ok(model));
+        .filter(|model| name_ok(model));
     let model_provider = root.get("modelProvider").and_then(Value::as_str);
     let custom = custom_endpoint(root);
     let key_set = keys.and_then(active_key).is_some();
@@ -408,87 +361,16 @@ fn snapshot(root: &Map<String, Value>, keys: Option<&dyn KeyStore>) -> Value {
     Value::Object(answer)
 }
 
-/// A provider Lithe keeps, as a change gives it: `{id, name, baseUrl,
-/// protocol?, model?}`. Antigravity speaks one protocol, so `protocol` is not
-/// written.
-struct Saved {
-    id: String,
-    base_url: String,
-    model: Option<String>,
-    models: Option<Vec<String>>,
-}
-
-impl Saved {
-    fn of(provider: &Value) -> Result<Self, FunctionError> {
-        let object = provider.as_object().ok_or_else(invalid_params)?;
-        if object.keys().any(|key| {
-            !["id", "name", "baseUrl", "protocol", "model", "models"].contains(&key.as_str())
-        }) {
-            return Err(invalid_params());
-        }
-        let id = provider["id"]
-            .as_str()
-            .filter(|id| provider_id_ok(id))
-            .ok_or_else(invalid_params)?;
-        provider["name"]
-            .as_str()
-            .filter(|name| model_ok(name))
-            .ok_or_else(invalid_params)?;
-        let base_url = provider["baseUrl"]
-            .as_str()
-            .filter(|url| url.len() <= MAX_URL_BYTES && web_url(url))
-            .ok_or_else(invalid_params)?;
-        if !matches!(provider["protocol"], Value::Null | Value::String(_)) {
-            return Err(invalid_params());
-        }
-        let model = match &provider["model"] {
-            Value::Null => None,
-            Value::String(model) if model_ok(model) => Some(model.clone()),
-            _ => return Err(invalid_params()),
-        };
-        let models = match &provider["models"] {
-            Value::Null => None,
-            Value::Array(items) => {
-                if items.len() > MAX_MODELS {
-                    return Err(invalid_params());
-                }
-                let mut seen = BTreeSet::new();
-                let mut models = Vec::new();
-                for item in items {
-                    let model = item
-                        .as_str()
-                        .filter(|model| model_ok(model))
-                        .ok_or_else(invalid_params)?;
-                    if !seen.insert(model) {
-                        return Err(invalid_params());
-                    }
-                    models.push(model.to_string());
-                }
-                Some(models)
-            }
-            _ => return Err(invalid_params()),
-        };
-        Ok(Self {
-            id: id.to_string(),
-            base_url: base_url.to_string(),
-            model,
-            models,
-        })
-    }
-}
-
-/// How a change treats a provider's key. A `Set` value lives only in memory.
-enum Key {
-    Keep,
-    Set(String),
-    Clear,
+/// The provider Lithe keeps that a change gives.
+fn saved(provider: &Value) -> Result<Saved, FunctionError> {
+    Saved::of(provider, |url| url.len() <= MAX_URL_BYTES && web_url(url))
 }
 
 /// One change Core sends, by its `op`.
 enum Change {
     Add {
         id: String,
-        key: Option<String>,
+        key: Key,
     },
     Update {
         provider: Saved,
@@ -509,98 +391,46 @@ enum Change {
 
 impl Change {
     fn of(change: &Value) -> Result<Self, FunctionError> {
-        let object = change.as_object().ok_or_else(invalid_params)?;
-        let only = |keys: &[&str]| {
-            if object
-                .keys()
-                .all(|key| key == "op" || keys.contains(&key.as_str()))
-            {
-                Ok(())
-            } else {
-                Err(invalid_params())
-            }
-        };
-        let key = || match &change["key"] {
-            Value::Null => Ok(None),
-            Value::String(key)
-                if !key.is_empty()
-                    && key.len() <= MAX_KEY_BYTES
-                    && !key.chars().any(char::is_control) =>
-            {
-                Ok(Some(key.clone()))
-            }
-            _ => Err(invalid_params()),
-        };
         let flag = |name: &str| match &change[name] {
             Value::Null => Ok(false),
             Value::Bool(on) => Ok(*on),
             _ => Err(invalid_params()),
         };
-        let id = || {
-            change["id"]
-                .as_str()
-                .filter(|id| provider_id_ok(id))
-                .map(str::to_string)
-                .ok_or_else(invalid_params)
-        };
         match change["op"].as_str() {
             Some("addProvider") => {
-                only(&["provider", "key"])?;
-                let provider = Saved::of(&change["provider"])?;
+                only(change, &["provider", "key"])?;
                 Ok(Self::Add {
-                    id: provider.id,
-                    key: key()?,
+                    id: saved(&change["provider"])?.id,
+                    key: Key::of(change)?,
                 })
             }
             Some("updateProvider") => {
-                only(&["provider", "key", "clearKey", "active"])?;
-                let key = match (key()?, flag("clearKey")?) {
-                    (Some(_), true) => return Err(invalid_params()),
-                    (Some(key), false) => Key::Set(key),
-                    (None, true) => Key::Clear,
-                    (None, false) => Key::Keep,
-                };
+                only(change, &["provider", "key", "clearKey", "active"])?;
                 Ok(Self::Update {
-                    provider: Saved::of(&change["provider"])?,
-                    key,
+                    provider: saved(&change["provider"])?,
+                    key: Key::of(change)?,
                     active: flag("active")?,
                 })
             }
             Some("removeProvider") => {
-                only(&["id"])?;
-                id().map(Self::Remove)
+                only(change, &["id"])?;
+                provider_id(change).map(Self::Remove)
             }
             Some("setProviderModels") => {
-                only(&["op", "id", "models"])?;
-                model_ok(change["id"].as_str().ok_or_else(invalid_params)?)
-                    .then_some(())
+                only(change, &["id", "models"])?;
+                change["id"]
+                    .as_str()
+                    .filter(|id| name_ok(id))
                     .ok_or_else(invalid_params)?;
-                let items = change["models"].as_array().ok_or_else(invalid_params)?;
-                if items.len() > MAX_MODELS {
-                    return Err(invalid_params());
-                }
-                let mut seen = BTreeSet::new();
-                let mut models = Vec::new();
-                for item in items {
-                    let id = item
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|id| model_ok(id))
-                        .ok_or_else(invalid_params)?;
-                    if !seen.insert(id) {
-                        return Err(invalid_params());
-                    }
-                    models.push(id.to_string());
-                }
-                Ok(Self::Models(models))
+                model_names(&change["models"], |model| model["id"].as_str()).map(Self::Models)
             }
             Some("setProvider") => {
-                only(&["id", "provider"])?;
-                let id = id()?;
+                only(change, &["id", "provider"])?;
+                let id = provider_id(change)?;
                 let saved = match &change["provider"] {
                     Value::Null => None,
                     provider => {
-                        let saved = Saved::of(provider)?;
+                        let saved = saved(provider)?;
                         if saved.id != id {
                             return Err(invalid_params());
                         }
@@ -610,10 +440,10 @@ impl Change {
                 Ok(Self::SetProvider { id, saved })
             }
             Some("setModel") => {
-                only(&["model"])?;
+                only(change, &["model"])?;
                 change["model"]
                     .as_str()
-                    .filter(|model| model_ok(model))
+                    .filter(|model| name_ok(model))
                     .map(|model| Self::SetModel(model.to_string()))
                     .ok_or_else(invalid_params)
             }
@@ -629,30 +459,20 @@ impl Change {
 pub fn edit(params: &Value, keys: Option<&dyn KeyStore>) -> Result<Value, FunctionError> {
     check_agent(params)?;
     let file = &params["file"];
-    let (Some(id), Some(staging), Some(exists)) = (
-        file["id"].as_str(),
-        file["staging"].as_str(),
-        file["exists"].as_bool(),
-    ) else {
-        return Err(invalid_params());
-    };
-    if id != SETTINGS {
+    if file["id"].as_str().ok_or_else(invalid_params)? != SETTINGS {
         return Err(unknown_file());
     }
-    let staging = Path::new(staging);
-    if !staging.is_absolute() {
-        return Err(invalid_params());
-    }
+    let staged = Staged::of(file)?;
     let change = Change::of(&params["change"])?;
-    let before = if exists && staging.exists() {
-        read_json_object(staging)?
+    let before = if staged.exists && staged.path.exists() {
+        read_json_object(&staged.path)?
     } else {
         Map::new()
     };
     let mut root = before.clone();
     match change {
         Change::Add { id, key } => {
-            if let Some(key) = key {
+            if let Key::Set(key) = key {
                 set_key(keys, &id, &key)?;
             }
         }
@@ -666,7 +486,7 @@ pub fn edit(params: &Value, keys: Option<&dyn KeyStore>) -> Result<Value, Functi
                 // file from an explicit selection, never reset the CLI choice.
                 if let Some(models) = &provider.models {
                     set_provider_menu(&mut root, &provider.base_url, models)?;
-                    if !exists {
+                    if !staged.exists {
                         if let Some(model) = &provider.model {
                             select_managed_model(&mut root, model);
                         }
@@ -733,9 +553,9 @@ pub fn edit(params: &Value, keys: Option<&dyn KeyStore>) -> Result<Value, Functi
     // JSON object equality ignores key order, but the CLI menu does not.
     let changed = root != before || menu_keys(&root).ne(menu_keys(&before));
     if changed {
-        write_json_object(staging, &root)?;
+        write_json_object(&staged.path, &root)?;
     }
-    Ok(json!({ "format": "litheAgentProvidersEdit", "version": 0, "changed": changed }))
+    Ok(providers_edited(changed))
 }
 
 fn set_key(keys: Option<&dyn KeyStore>, provider_id: &str, key: &str) -> Result<(), FunctionError> {
@@ -850,56 +670,23 @@ pub(crate) fn stored_key(keys: &dyn KeyStore, provider_id: &str) -> Option<Strin
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use std::cell::RefCell;
-    use std::collections::{BTreeSet, HashMap};
+    use crate::keys::Keys;
+    use crate::names::identifier;
+    use std::collections::BTreeSet;
     use std::fs;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::path::Path;
 
-    /// The plugin's credentials, in memory.
-    #[derive(Default)]
-    pub(crate) struct Keys(pub(crate) RefCell<HashMap<String, String>>);
-
-    impl KeyStore for Keys {
-        fn get(&self, key: &str) -> Result<Option<String>, ()> {
-            Ok(self.0.borrow().get(key).cloned())
-        }
-
-        fn set(&self, key: &str, secret: &str) -> Result<(), ()> {
-            self.0.borrow_mut().insert(key.into(), secret.into());
-            Ok(())
-        }
-
-        fn delete(&self, key: &str) -> Result<(), ()> {
-            self.0.borrow_mut().remove(key);
-            Ok(())
-        }
-    }
-
-    struct Scratch(PathBuf);
+    struct Scratch(crate::scratch::Scratch);
 
     impl Scratch {
         fn new() -> Self {
-            static N: AtomicU32 = AtomicU32::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "lithe-agy-prov-{}-{}",
-                std::process::id(),
-                N.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&dir).expect("dir");
-            Self(dir)
+            Self(crate::scratch::Scratch::new("agy-providers"))
         }
 
         fn settings(&self) -> PathBuf {
             self.0.join("settings.json")
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
@@ -981,7 +768,7 @@ pub(crate) mod tests {
         assert_eq!(answer["version"], 0);
         if !answer["model"].is_null() {
             known(&answer["model"], &["id", "source"]);
-            assert!(model_ok(answer["model"]["id"].as_str().expect("model.id")));
+            assert!(name_ok(answer["model"]["id"].as_str().expect("model.id")));
             source(&answer["model"]["source"]);
         }
         let mut ids = BTreeSet::new();
@@ -1006,15 +793,15 @@ pub(crate) mod tests {
                 ],
             );
             let id = provider["id"].as_str().expect("id");
-            assert!(provider_id_ok(id) && ids.insert(id.to_string()), "{id}");
-            assert!(model_ok(provider["name"].as_str().expect("name")));
+            assert!(identifier(id) && ids.insert(id.to_string()), "{id}");
+            assert!(name_ok(provider["name"].as_str().expect("name")));
             if answer["provider"]["id"] == id {
                 let models = provider["models"].as_array().expect("provider models");
                 let mut seen = BTreeSet::new();
                 assert!(models.len() <= MAX_MODELS);
                 for model in models {
                     let model = model.as_str().expect("model ID");
-                    assert!(model_ok(model) && seen.insert(model));
+                    assert!(name_ok(model) && seen.insert(model));
                 }
             }
             source(&provider["source"]);
@@ -1042,7 +829,7 @@ pub(crate) mod tests {
                 ],
             );
             let id = model["id"].as_str().expect("id");
-            assert!(model_ok(id) && models.insert(id.to_string()), "{id}");
+            assert!(name_ok(id) && models.insert(id.to_string()), "{id}");
             if let Some(provider) = model["provider"].as_str() {
                 assert!(ids.contains(provider), "model provider {provider}");
             }
@@ -1311,7 +1098,7 @@ pub(crate) mod tests {
             "provider":{"id":"relay", "name":"Relay", "baseUrl":"https://relay.example",
                 "models":["new"]}});
         assert!(edit(&edit_params(&settings, change), Some(&keys)).is_err());
-        assert!(keys.0.borrow().is_empty());
+        assert!(keys.kept.borrow().is_empty());
         edit_now(
             &settings,
             &keys,
@@ -1461,7 +1248,7 @@ pub(crate) mod tests {
             &keys,
             json!({ "op": "removeProvider", "id": "relay" }),
         );
-        assert!(keys.0.borrow().is_empty());
+        assert!(keys.kept.borrow().is_empty());
     }
 
     #[test]

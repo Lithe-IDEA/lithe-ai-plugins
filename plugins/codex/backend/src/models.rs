@@ -26,7 +26,8 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use crate::configuration::{name_ok, read_text};
+use crate::files::read_text;
+use crate::names::{code_word, name_ok};
 use crate::settings::{effort_name, effort_rank};
 
 /// 插件维护的快照。
@@ -44,18 +45,8 @@ pub const PROVIDER: &str = "openai";
 // Core 对回答的限制。
 const MAX_MODELS: usize = 512;
 const MAX_LEVELS: usize = 16;
-const MAX_LEVEL_BYTES: usize = 64;
 const MAX_DESCRIPTION_CHARS: usize = 1024;
 const MAX_CONTEXT_WINDOW: u64 = 1_000_000_000;
-
-/// 推理强度或速度的 ID：1–64 字节的 ASCII 字母、数字、`-`、`_`、`.`、`+`。
-pub fn level_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_LEVEL_BYTES
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
-}
 
 /// 列出的模型，以及 Codex 提供的推理强度和速度，都已是回答里的样子。
 pub struct Catalog {
@@ -223,7 +214,7 @@ fn model_efforts(model: &Value) -> impl Iterator<Item = &str> {
         .into_iter()
         .flatten()
         .filter_map(|level| level["effort"].as_str())
-        .filter(|effort| level_id(effort))
+        .filter(|effort| code_word(effort))
         .filter(move |effort| {
             let new = !seen.contains(effort);
             seen.push(*effort);
@@ -241,7 +232,7 @@ fn model_tiers(model: &Value) -> impl Iterator<Item = (&str, Option<&str>)> {
         .filter_map(|tier| {
             let id = tier["id"]
                 .as_str()
-                .filter(|id| level_id(id) && *id != STANDARD)?;
+                .filter(|id| code_word(id) && *id != STANDARD)?;
             Some((id, tier["name"].as_str().filter(|name| name_ok(name))))
         })
         .filter(move |(id, _)| {
@@ -254,30 +245,8 @@ fn model_tiers(model: &Value) -> impl Iterator<Item = (&str, Option<&str>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
     use std::fs;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new() -> Self {
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "lithe-codex-models-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&dir).expect("scratch");
-            Self(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn ids(catalog: &Catalog) -> Vec<&str> {
         catalog
@@ -363,9 +332,9 @@ mod tests {
 
     #[test]
     fn a_cache_of_this_codex_or_a_newer_one_wins() {
-        let scratch = Scratch::new();
-        fs::write(scratch.0.join(CACHE), cache("0.174.0-alpha.2")).expect("cache");
-        let catalog = Catalog::load(Some(&scratch.0));
+        let scratch = Scratch::new("codex-models");
+        fs::write(scratch.join(CACHE), cache("0.174.0-alpha.2")).expect("cache");
+        let catalog = Catalog::load(Some(&*scratch));
         assert_eq!(ids(&catalog), ["synthetic-a", "synthetic-b"]);
         // No effort that is not an ID, no default speed it does not run at,
         // no context window outside Core's bounds.
@@ -400,7 +369,7 @@ mod tests {
 
     #[test]
     fn an_older_or_unreadable_cache_falls_back_to_the_snapshot() {
-        let scratch = Scratch::new();
+        let scratch = Scratch::new("codex-models");
         let snapshot = ids(&Catalog::load(None))
             .into_iter()
             .map(str::to_string)
@@ -411,8 +380,8 @@ mod tests {
             "{ not json".to_string(),
             json!({ "client_version": "0.200.0", "models": [] }).to_string(),
         ] {
-            fs::write(scratch.0.join(CACHE), text).expect("cache");
-            assert_eq!(ids(&Catalog::load(Some(&scratch.0))), snapshot);
+            fs::write(scratch.join(CACHE), text).expect("cache");
+            assert_eq!(ids(&Catalog::load(Some(&*scratch))), snapshot);
         }
     }
 }

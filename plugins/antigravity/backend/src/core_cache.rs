@@ -3,102 +3,31 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use lithe_agent_sessions::{
-    discover, CallFilter, ScanChunk, ScanOutput, SessionFilter, SessionParser, SessionSource,
-    SessionStore, SyncReport,
+    discover, CallFilter, SessionFilter, SessionSource, SessionStore, SyncReport,
 };
-use lithe_protocol::{CoreError, ErrorCode};
 use serde_json::{json, Value};
 
+use crate::scratch::Scratch;
+use crate::store::{self, write_lines, Declared};
 use crate::{launch::AGENT, records};
 
-struct Parser {
-    root: PathBuf,
-}
-
-fn chunk_lines(offset: u64, bytes: &[u8]) -> Vec<Value> {
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-    while start < bytes.len() {
-        let end = bytes[start..]
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(bytes.len(), |i| start + i + 1);
-        let line = &bytes[start..end];
-        let content = line.strip_suffix(b"\n").unwrap_or(line);
-        let content = content.strip_suffix(b"\r").unwrap_or(content);
-        lines.push(json!({
-            "offset": offset + start as u64,
-            "length": line.len(),
-            "text": String::from_utf8_lossy(content),
-        }));
-        start = end;
-    }
-    lines
-}
-
-impl SessionParser for Parser {
-    fn scan(&mut self, chunk: ScanChunk<'_>) -> Result<ScanOutput, CoreError> {
-        if !chunk.path.starts_with(&self.root) {
-            return Err(CoreError::new(ErrorCode::InvalidRequest, "no source"));
-        }
-        let mut params = json!({
-            "agentID": AGENT,
-            "sourceID": records::SOURCES[0],
-            "path": chunk.path.to_string_lossy(),
-            "lines": chunk_lines(chunk.offset, chunk.bytes),
-            "threads": true,
-            "promptRanges": true,
-        });
-        if let Some(state) = chunk.state {
-            params["state"] = state.clone();
-        }
-        let answer = records::scan(&params)
-            .map_err(|_| CoreError::new(ErrorCode::ProcessFailed, "scan failed"))?;
-        serde_json::from_value(answer)
-            .map_err(|_| CoreError::new(ErrorCode::ParseFailed, "invalid records"))
-    }
-}
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "lithe-agy-cache-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).expect("scratch");
-        Self(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+const TRANSCRIPTS: &str = "*/.system_generated/logs/transcript.jsonl";
 
 fn sync(store: &mut SessionStore, app_data_dir: &Path) -> SyncReport {
-    let root = app_data_dir.join("brain");
-    let found = discover(&SessionSource {
-        root: root.clone(),
-        include: vec!["*/.system_generated/logs/transcript.jsonl".into()],
-    })
-    .expect("discover");
-    store
-        .sync_agent(AGENT, &found.files, &mut Parser { root })
-        .expect("sync")
+    let declared = Declared {
+        source: records::SOURCES[0],
+        root: app_data_dir.join("brain"),
+        include: TRANSCRIPTS,
+    };
+    store::sync(store, &[declared])
 }
 
 #[test]
 fn core_session_store_accepts_antigravity_transcripts() {
-    let scratch = Scratch::new();
-    let app_dir = scratch.0.join("antigravity-cli");
+    let scratch = Scratch::new("agy-cache");
+    let app_dir = scratch.join("antigravity-cli");
     let sid = "bd211e43-ab95-4951-bbfd-17414dcf6c6a";
     let transcript = app_dir
         .join("brain")
@@ -106,7 +35,6 @@ fn core_session_store_accepts_antigravity_transcripts() {
         .join(".system_generated")
         .join("logs")
         .join("transcript.jsonl");
-    fs::create_dir_all(transcript.parent().expect("parent")).expect("mkdir");
     let lines = [
         json!({
             "step_index": 0,
@@ -125,10 +53,9 @@ fn core_session_store_accepts_antigravity_transcripts() {
             "content": "Here is the summary."
         }),
     ];
-    let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
-    fs::write(&transcript, &body).expect("write");
+    write_lines(&transcript, &lines);
 
-    let mut store = SessionStore::open(&scratch.0.join("cache")).expect("store");
+    let mut store = SessionStore::open(&scratch.join("cache")).expect("store");
     let report = sync(&mut store, &app_dir);
     assert_eq!(report.files_failed, 0);
 
@@ -156,7 +83,10 @@ fn core_session_store_accepts_antigravity_transcripts() {
 
     // Appending new turns to an already-synced transcript must not fail Core's
     // per-chunk validation by re-emitting the earlier chunk's titleRange.
+    let [first, second] = lines;
     let appended = [
+        first,
+        second,
         json!({
             "step_index": 2,
             "type": "USER_INPUT",
@@ -174,11 +104,7 @@ fn core_session_store_accepts_antigravity_transcripts() {
             "content": "Follow up answer."
         }),
     ];
-    let mut updated = body;
-    for l in &appended {
-        updated.push_str(&format!("{l}\n"));
-    }
-    fs::write(&transcript, updated).expect("append");
+    write_lines(&transcript, &appended);
 
     let second = sync(&mut store, &app_dir);
     assert_eq!(second.files_failed, 0, "{:?}", second.failures);
@@ -196,8 +122,8 @@ fn real_sessions_pass_cores_checks() {
     let Some(app_dir) = std::env::var_os("ANTIGRAVITY_APP_DATA_DIR").map(PathBuf::from) else {
         panic!("set ANTIGRAVITY_APP_DATA_DIR, such as ~/.gemini/antigravity-cli");
     };
-    let scratch = Scratch::new();
-    let mut store = SessionStore::open(&scratch.0.join("cache")).expect("cache");
+    let scratch = Scratch::new("agy-cache");
+    let mut store = SessionStore::open(&scratch.join("cache")).expect("cache");
     let report = sync(&mut store, &app_dir);
     let codes: Vec<String> = report
         .failures
@@ -218,7 +144,7 @@ fn real_sessions_pass_cores_checks() {
     let root = app_dir.join("brain");
     let found = discover(&SessionSource {
         root,
-        include: vec!["*/.system_generated/logs/transcript.jsonl".into()],
+        include: vec![TRANSCRIPTS.into()],
     })
     .expect("discover");
     let mut total_messages = 0usize;

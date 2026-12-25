@@ -9,41 +9,30 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use lithe_plugin_sdk::FunctionError;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::configuration::{check_agent, invalid_params, web_url};
-use crate::providers::{
-    model_ok, stored_key, KeyStore, GEMINI_API, GEMINI_DEFAULT_BASE_URL, GOOGLE_ACCOUNT,
-    MAX_KEY_BYTES,
+use crate::names::{key_ok, name_ok};
+use crate::probe_answer::{
+    elapsed_ms, listed_models, status_category, Outcome, Probe, MAX_DURATION_MS,
 };
+use crate::providers::{stored_key, GEMINI_API, GEMINI_DEFAULT_BASE_URL, GOOGLE_ACCOUNT};
+use crate::saved_providers::KeyStore;
+use crate::server_code::server_code;
 
 pub const FUNCTION: &str = "antigravity.providers.probe";
-
-#[cfg(test)]
-pub const PROBES: [&str; 2] = ["fetchModels", "testConnection"];
-
-const FORMAT: &str = "litheAgentProvidersProbe";
-const MAX_DURATION_MS: u64 = 30_000;
-const MAX_MODELS: usize = 2048;
-const MAX_CODE_BYTES: usize = 64;
-const MAX_CONTEXT_WINDOW: u64 = 1_000_000_000;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Probe {
-    FetchModels,
-    TestConnection,
-}
+/// Where a server's own error code is, such as `PERMISSION_DENIED`: Gemini's
+/// `error.status`, or a gateway's `error.code`.
+const CODES: [&str; 2] = ["status", "code"];
+/// The model a connection test asks when the request names none.
+const TESTED_MODEL: &str = "gemini-2.5-pro";
 
 /// Answers `{agentID, files, probe, provider: {id?, baseUrl, protocol?,
 /// keyVariable?, model?}, existing, timeoutMilliseconds, maximumResponseBytes,
 /// key?}` with a `litheAgentProvidersProbe` answer.
 pub fn probe(params: &Value, keys: Option<&dyn KeyStore>) -> Result<Value, FunctionError> {
     check_agent(params)?;
-    let probe = match params["probe"].as_str() {
-        Some("fetchModels") => Probe::FetchModels,
-        Some("testConnection") => Probe::TestConnection,
-        _ => return Err(invalid_params()),
-    };
+    let probe = Probe::of(params)?;
     let timeout_ms = params["timeoutMilliseconds"]
         .as_u64()
         .filter(|&ms| (100..=MAX_DURATION_MS).contains(&ms))
@@ -66,7 +55,7 @@ pub fn probe(params: &Value, keys: Option<&dyn KeyStore>) -> Result<Value, Funct
 
     // Never probe Google Account mode or touch Google OAuth credentials.
     if provider_id == GOOGLE_ACCOUNT {
-        return Ok(answer("unsupported", None, None, 0, None, None));
+        return Ok(Outcome::unsent("unsupported").answer(None));
     }
 
     let base_url = provider
@@ -75,7 +64,7 @@ pub fn probe(params: &Value, keys: Option<&dyn KeyStore>) -> Result<Value, Funct
         .filter(|u| web_url(u))
         .or_else(|| (provider_id == GEMINI_API).then_some(GEMINI_DEFAULT_BASE_URL));
     let Some(base_url) = base_url else {
-        return Ok(answer("unsupported", None, None, 0, None, None));
+        return Ok(Outcome::unsent("unsupported").answer(None));
     };
     // The model a connection test asks for, as the answer reports it.
     let asked_model = (probe == Probe::TestConnection).then(|| {
@@ -83,14 +72,14 @@ pub fn probe(params: &Value, keys: Option<&dyn KeyStore>) -> Result<Value, Funct
             .get("model")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|m| model_ok(m) && !m.contains('/'))
-            .unwrap_or("gemini-2.5-pro")
+            .filter(|m| name_ok(m) && !m.contains('/'))
+            .unwrap_or(TESTED_MODEL)
             .to_string()
     });
 
     let key = resolve_key(params.get("key"), provider_id, keys)?;
     let Some(api_key) = key else {
-        return Ok(answer("noKey", None, None, 0, None, asked_model));
+        return Ok(Outcome::unsent("noKey").answer(asked_model.as_deref()));
     };
 
     let base = base_url.trim_end_matches('/');
@@ -108,7 +97,7 @@ pub fn probe(params: &Value, keys: Option<&dyn KeyStore>) -> Result<Value, Funct
             agent.get(&url).header("x-goog-api-key", &api_key).call()
         }
         Probe::TestConnection => {
-            let model = asked_model.as_deref().unwrap_or("gemini-2.5-pro");
+            let model = asked_model.as_deref().unwrap_or(TESTED_MODEL);
             let url = format!("{base}/models/{model}:generateContent");
             let body = json!({
                 "contents": [{ "parts": [{ "text": "ping" }] }],
@@ -122,7 +111,17 @@ pub fn probe(params: &Value, keys: Option<&dyn KeyStore>) -> Result<Value, Funct
         }
     };
 
-    let duration_ms = (started.elapsed().as_millis() as u64).min(MAX_DURATION_MS);
+    let duration_ms = elapsed_ms(started);
+    let ended = |category, status, code, models| {
+        let outcome = Outcome {
+            category,
+            status,
+            code,
+            duration_ms,
+            models,
+        };
+        Ok(outcome.answer(asked_model.as_deref()))
+    };
     let mut resp = match response {
         Ok(r) => r,
         Err(error) => {
@@ -134,7 +133,7 @@ pub fn probe(params: &Value, keys: Option<&dyn KeyStore>) -> Result<Value, Funct
                 }
                 _ => "connectFailed",
             };
-            return Ok(answer(category, None, None, duration_ms, None, asked_model));
+            return ended(category, None, None, None);
         }
     };
 
@@ -145,87 +144,33 @@ pub fn probe(params: &Value, keys: Option<&dyn KeyStore>) -> Result<Value, Funct
         .as_reader()
         .take((max_bytes + 1) as u64)
         .read_to_end(&mut body);
-    let status = Some(status).filter(|status| (100..600).contains(status));
+    let answered = Some(status).filter(|status| (100..600).contains(status));
     if body.len() > max_bytes {
-        return Ok(answer(
-            "responseTooLarge",
-            status,
-            None,
-            duration_ms,
-            None,
-            asked_model,
-        ));
+        return ended("responseTooLarge", answered, None, None);
     }
-    let Some(status) = status else {
-        return Ok(answer(
-            "connectFailed",
-            None,
-            None,
-            duration_ms,
-            None,
-            asked_model,
-        ));
-    };
-
+    if answered.is_none() {
+        return ended("connectFailed", None, None, None);
+    }
     if !(200..300).contains(&status) {
-        let category = match status {
-            300..=399 => "redirected",
-            401 | 403 => "unauthorized",
-            404 => "notFound",
-            429 => "rateLimited",
-            400..=499 => "requestRejected",
-            _ => "serverError",
-        };
+        let category = status_category(status).unwrap_or("serverError");
         // Core takes a server code only with a status of 400 or more.
-        let code = (status >= 400).then(|| extract_error_code(&body)).flatten();
-        return Ok(answer(
-            category,
-            Some(status),
-            code,
-            duration_ms,
-            None,
-            asked_model,
-        ));
+        let code = (status >= 400)
+            .then(|| server_code(&body, &CODES))
+            .flatten();
+        return ended(category, answered, code, None);
     }
 
-    match probe {
-        Probe::FetchModels => {
-            let parsed = serde_json::from_slice::<Value>(&body).ok();
-            let Some(models) = parsed.as_ref().and_then(parse_gemini_models) else {
-                return Ok(answer(
-                    "invalidResponse",
-                    Some(status),
-                    None,
-                    duration_ms,
-                    None,
-                    None,
-                ));
-            };
-            Ok(answer(
-                "ok",
-                Some(status),
-                None,
-                duration_ms,
-                Some(models),
-                None,
-            ))
-        }
-        Probe::TestConnection => {
-            let category = if serde_json::from_slice::<Value>(&body).is_ok_and(|v| v.is_object()) {
-                "ok"
-            } else {
-                "invalidResponse"
-            };
-            Ok(answer(
-                category,
-                Some(status),
-                None,
-                duration_ms,
-                None,
-                asked_model,
-            ))
-        }
-    }
+    let body = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+    let models = match probe {
+        Probe::FetchModels => gemini_models(&body),
+        Probe::TestConnection => None,
+    };
+    let understood = match probe {
+        Probe::FetchModels => models.is_some(),
+        Probe::TestConnection => body.is_object(),
+    };
+    let category = if understood { "ok" } else { "invalidResponse" };
+    ended(category, answered, None, models)
 }
 
 fn resolve_key(
@@ -234,7 +179,7 @@ fn resolve_key(
     keys: Option<&dyn KeyStore>,
 ) -> Result<Option<String>, FunctionError> {
     if let Some(s) = given.and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        if s.len() > MAX_KEY_BYTES || s.chars().any(char::is_control) {
+        if !key_ok(s) {
             return Err(invalid_params());
         }
         return Ok(Some(s.to_string()));
@@ -252,102 +197,25 @@ fn resolve_key(
     Ok(None)
 }
 
-/// The provider's own error code, such as `PERMISSION_DENIED`: Gemini's
-/// `error.status`, or a gateway's `error.code`. Only a code that keeps to
-/// Core's token rule (1 to 64 ASCII letters, digits and `-_.+`) is taken;
-/// the message never is.
-fn extract_error_code(body: &[u8]) -> Option<String> {
-    let parsed: Value = serde_json::from_slice(body).ok()?;
-    let token = |code: &&str| {
-        !code.is_empty()
-            && code.len() <= MAX_CODE_BYTES
-            && code
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
-    };
-    ["status", "code"]
-        .iter()
-        .find_map(|key| parsed["error"][*key].as_str().filter(token))
-        .map(str::to_string)
-        .or_else(|| {
-            parsed["error"]["code"]
-                .as_i64()
-                .map(|code| code.to_string())
-        })
-}
-
 /// The models of a Gemini `models.list` answer: `{models: [{name, displayName?,
-/// inputTokenLimit?}]}`. Names that break Core's rules are skipped, a repeated
-/// ID keeps its first entry. `None` when the answer has no `models` array.
-fn parse_gemini_models(parsed: &Value) -> Option<Vec<Value>> {
-    let items = parsed["models"].as_array()?;
-    let mut seen = std::collections::BTreeSet::new();
-    let mut out = Vec::new();
-    for item in items {
-        if out.len() >= MAX_MODELS {
-            break;
-        }
-        let Some(raw_name) = item["name"].as_str() else {
-            continue;
-        };
-        let id = raw_name.strip_prefix("models/").unwrap_or(raw_name);
-        if !model_ok(id) || !seen.insert(id.to_string()) {
-            continue;
-        }
-        let mut model = json!({ "id": id });
-        if let Some(display) = item["displayName"]
-            .as_str()
-            .filter(|name| model_ok(name) && *name != id)
-        {
-            model["name"] = json!(display);
-        }
-        if let Some(limit) = item["inputTokenLimit"]
-            .as_u64()
-            .filter(|n| (1..=MAX_CONTEXT_WINDOW).contains(n))
-        {
-            model["contextWindow"] = json!(limit);
-        }
-        out.push(model);
-    }
-    Some(out)
-}
-
-/// The `litheAgentProvidersProbe` answer. `models` only for a model list
-/// that came back `ok`; `model` only for a connection test.
-fn answer(
-    category: &str,
-    status: Option<u16>,
-    code: Option<String>,
-    duration_ms: u64,
-    models: Option<Vec<Value>>,
-    model: Option<String>,
-) -> Value {
-    let mut result = Map::new();
-    result.insert("category".into(), category.into());
-    if let Some(status) = status {
-        result.insert("status".into(), status.into());
-    }
-    if let Some(code) = code {
-        result.insert("code".into(), code.into());
-    }
-    result.insert("durationMs".into(), duration_ms.min(MAX_DURATION_MS).into());
-    if let Some(model) = model {
-        result.insert("model".into(), model.into());
-    }
-    let mut out = Map::new();
-    out.insert("format".into(), FORMAT.into());
-    out.insert("version".into(), 0.into());
-    out.insert("result".into(), Value::Object(result));
-    if let Some(models) = models {
-        out.insert("models".into(), Value::Array(models));
-    }
-    Value::Object(out)
+/// inputTokenLimit?}]}`. `None` when the answer has no `models` array.
+fn gemini_models(body: &Value) -> Option<Vec<Value>> {
+    Some(listed_models(
+        body["models"].as_array()?,
+        |item| {
+            item["name"]
+                .as_str()
+                .map(|name| name.strip_prefix("models/").unwrap_or(name))
+        },
+        &["displayName"],
+        &["inputTokenLimit"],
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::tests::Keys;
+    use crate::keys::Keys;
 
     fn params(probe: &str, provider: Value) -> Value {
         json!({
@@ -418,25 +286,26 @@ mod tests {
     #[test]
     fn error_codes_keep_to_cores_token_rule() {
         assert_eq!(
-            extract_error_code(
-                br#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"no"}}"#
+            server_code(
+                br#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"no"}}"#,
+                &CODES
             )
             .as_deref(),
             Some("PERMISSION_DENIED")
         );
         assert_eq!(
-            extract_error_code(br#"{"error":{"code":429}}"#).as_deref(),
+            server_code(br#"{"error":{"code":429}}"#, &CODES).as_deref(),
             Some("429")
         );
         assert_eq!(
-            extract_error_code(br#"{"error":{"status":"has space"}}"#),
+            server_code(br#"{"error":{"status":"has space"}}"#, &CODES),
             None
         );
     }
 
     #[test]
     fn parses_gemini_models_list() {
-        let models = parse_gemini_models(&json!({
+        let models = gemini_models(&json!({
             "models": [
                 {
                     "name": "models/gemini-2.5-pro",
@@ -452,6 +321,6 @@ mod tests {
         assert_eq!(models[0]["id"], "gemini-2.5-pro");
         assert_eq!(models[0]["name"], "Gemini 2.5 Pro");
         assert_eq!(models[0]["contextWindow"], 1_048_576);
-        assert!(parse_gemini_models(&json!({ "error": {} })).is_none());
+        assert!(gemini_models(&json!({ "error": {} })).is_none());
     }
 }

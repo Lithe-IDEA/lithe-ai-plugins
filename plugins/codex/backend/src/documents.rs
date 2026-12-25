@@ -13,31 +13,17 @@
 //! its custom prompts), and its rules are command policies, not
 //! instructions, so the manifest declares neither.
 
-use std::fs;
-use std::path::PathBuf;
-
 use lithe_plugin_sdk::FunctionError;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use toml_edit::{DocumentMut, Item};
 
-use crate::configuration::{
-    check_agent, invalid_file, invalid_params, read_text, toml_doc, unreadable_file, write_failed,
-    Failure,
+use crate::configuration::{check_agent, invalid_params, toml_doc};
+pub(crate) use crate::configuration::{refused, write_failed};
+use crate::library_documents::{
+    body_ok, document_name, entry, field_line, put_body, put_description, read_listed, rewrite,
+    some_text, MAX_REPORTED,
 };
-
-/// The largest document file Core reads.
-const MAX_FILE: u64 = 1024 * 1024;
-/// The most subagents a read reports.
-const MAX_REPORTED: usize = 512;
-/// The longest name of a library document, in bytes.
-const MAX_NAME_BYTES: usize = 64;
-/// The longest description listed, and the longest given whole.
-const MAX_LISTED_DESCRIPTION: usize = 1024;
-const MAX_DESCRIPTION: usize = 8192;
-/// The longest body, in bytes.
-const MAX_BODY_BYTES: usize = 128 * 1024;
-/// The longest text of a field, in characters.
-const MAX_FIELD_CHARS: usize = 512;
+use crate::staging::Staged;
 
 /// The category the manifest declares.
 const SUBAGENTS: &str = "subagents";
@@ -45,45 +31,10 @@ const SUBAGENTS: &str = "subagents";
 /// The library's fields of a subagent and the keys Codex keeps them in.
 const FIELDS: [(&str, &str); 2] = [("model", "model"), ("effort", "model_reasoning_effort")];
 
-/// A library name: 1 to 64 bytes of lowercase ASCII letters, digits, `-`
-/// and `_`, starting and ending with a letter or digit, and no Windows
-/// device name, so it names the same file everywhere.
-fn document_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    let edge = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    let device = matches!(name, "con" | "prn" | "aux" | "nul")
-        || (name.len() == 4
-            && (name.starts_with("com") || name.starts_with("lpt"))
-            && matches!(bytes[3], b'1'..=b'9'));
-    !name.is_empty()
-        && name.len() <= MAX_NAME_BYTES
-        && bytes.first().is_some_and(edge)
-        && bytes.last().is_some_and(edge)
-        && bytes
-            .iter()
-            .all(|byte| edge(byte) || *byte == b'-' || *byte == b'_')
-        && !device
-}
-
-/// One line of a field: 1 to 512 characters without surrounding spaces or
-/// control characters.
-fn field_line(text: &str) -> bool {
-    !text.is_empty()
-        && text.trim() == text
-        && text.chars().count() <= MAX_FIELD_CHARS
-        && !text.chars().any(char::is_control)
-}
-
-/// Text that is not blank and holds no NUL.
-fn some_text(text: &str) -> bool {
-    !text.trim().is_empty() && !text.contains('\0')
-}
-
 // ---------------------------------------------------------------------------
 // Reading.
 
 /// The subagents the listed files hold.
-#[derive(Default)]
 pub(crate) struct Documents {
     pub(crate) subagents: Vec<Value>,
     /// Files that could not be read.
@@ -103,21 +54,9 @@ fn subagent(file: &str, text: &str, content: bool) -> Option<Value> {
     if !document_name(name) {
         return None;
     }
-    let mut document = Map::new();
-    document.insert("file".into(), file.into());
-    document.insert("name".into(), name.into());
-    let description = if content {
-        if description.chars().count() > MAX_DESCRIPTION {
-            return None;
-        }
-        description.to_string()
-    } else {
-        description.chars().take(MAX_LISTED_DESCRIPTION).collect()
-    };
-    document.insert("description".into(), description.into());
-    document.insert("origin".into(), "user".into());
+    let mut document = entry(file, name, Some(description), content)?;
     if content {
-        if body.len() > MAX_BODY_BYTES {
+        if !body_ok(body) {
             return None;
         }
         document.insert("body".into(), body.into());
@@ -137,47 +76,23 @@ fn subagent(file: &str, text: &str, content: bool) -> Option<Value> {
 /// The subagents of the files `{documents: [{category, file, path}],
 /// content?}` lists.
 pub(crate) fn read(params: &Value) -> Result<Documents, FunctionError> {
-    let content = match &params["content"] {
-        Value::Null => false,
-        Value::Bool(content) => *content,
-        _ => return Err(invalid_params()),
-    };
-    let listed = match &params["documents"] {
-        Value::Null => return Ok(Documents::default()),
-        Value::Array(listed) => listed,
-        _ => return Err(invalid_params()),
-    };
-    let mut found = Documents::default();
-    for document in listed {
-        let (Some(SUBAGENTS), Some(file), Some(path)) = (
-            document["category"].as_str(),
-            document["file"].as_str(),
-            document["path"].as_str(),
-        ) else {
-            return Err(invalid_params());
-        };
-        let path = PathBuf::from(path);
-        if !path.is_absolute() || file.is_empty() {
-            return Err(invalid_params());
-        }
-        let text = match read_text(&path, MAX_FILE) {
-            Ok(Some(text)) => text,
-            Ok(None) => continue,
-            Err(Failure::TooLarge | Failure::Invalid) => {
-                found.skipped += 1;
-                continue;
+    let mut subagents = Vec::new();
+    let left = read_listed(
+        params,
+        |category| (category == SUBAGENTS).then_some(()),
+        |(), listed| match subagent(listed.file, &listed.text, listed.content) {
+            Some(role) if subagents.len() < MAX_REPORTED => {
+                subagents.push(role);
+                true
             }
-            Err(Failure::Unreadable) => {
-                found.unreadable += 1;
-                continue;
-            }
-        };
-        match subagent(file, &text, content) {
-            Some(role) if found.subagents.len() < MAX_REPORTED => found.subagents.push(role),
-            _ => found.skipped += 1,
-        }
-    }
-    Ok(found)
+            _ => false,
+        },
+    )?;
+    Ok(Documents {
+        subagents,
+        unreadable: left.unreadable,
+        skipped: left.skipped,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -204,12 +119,9 @@ impl Put {
             .ok_or_else(invalid_params)?;
         let description = document["description"]
             .as_str()
-            .filter(|text| some_text(text) && text.chars().count() <= MAX_DESCRIPTION)
+            .filter(|text| put_description(text))
             .ok_or_else(invalid_params)?;
-        let body = document["body"]
-            .as_str()
-            .filter(|body| some_text(body) && body.len() <= MAX_BODY_BYTES)
-            .ok_or_else(invalid_params)?;
+        let body = put_body(document)?;
         let given = match &document["fields"] {
             Value::Null => Map::new(),
             Value::Object(fields) => fields.clone(),
@@ -294,38 +206,18 @@ fn set(doc: &mut DocumentMut, key: &str, text: &str, prompt: bool) {
 pub(crate) fn edit(params: &Value) -> Result<Value, FunctionError> {
     check_agent(params)?;
     let document = &params["document"];
-    let (Some(SUBAGENTS), Some(staging), Some(exists)) = (
-        document["category"].as_str(),
-        document["staging"].as_str(),
-        document["exists"].as_bool(),
-    ) else {
-        return Err(invalid_params());
-    };
-    let staging = PathBuf::from(staging);
-    if !staging.is_absolute() {
+    if document["category"] != SUBAGENTS {
         return Err(invalid_params());
     }
+    let staged = Staged::of(document)?;
     let put = Put::of(&params["change"])?;
-    let old = if exists {
-        match read_text(&staging, MAX_FILE) {
-            Ok(text) => text.unwrap_or_default(),
-            Err(Failure::Invalid) => return Err(invalid_file()),
-            Err(Failure::TooLarge | Failure::Unreadable) => return Err(unreadable_file()),
-        }
-    } else {
-        String::new()
-    };
-    let text = put.text(&old)?;
-    let changed = text != old;
-    if changed {
-        fs::write(&staging, text).map_err(|_| write_failed())?;
-    }
-    Ok(json!({ "format": "litheAgentConfigurationEdit", "version": 0, "changed": changed }))
+    rewrite(&staged, |old| put.text(old))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     const ROLE: &str = "# My reviewer\nname = \"reviewer\"\ndescription = \"Reviews code\"\nmodel = \"gpt-5.5\"\nsandbox_mode = \"read-only\"\ndeveloper_instructions = \"\"\"\nReview the diff.\n\"\"\"\n";
 

@@ -14,7 +14,7 @@
 > settings, and their model and providers, through the agent configuration contract. Each plugin builds, tests and installs on its own.
 
 插件之间互不依赖：各自的 `plugin.json`、Rust 后端和 `Cargo.lock`、打包脚本、测试、功能矩阵和截图都在自己的目录里，
-可以单独构建和安装。
+可以单独构建和安装。几个后端都要用的 Rust 代码只写一份，放在 [`shared/`](shared/README.md)，由各插件编进自己的后端。
 
 Lithe 的 AI 管理界面（用量、请求、会话、资源库、模型与供应商）由宿主自己画，不认识具体的 Agent：
 
@@ -90,8 +90,9 @@ node --test --test-timeout=60000 scripts/package/*.test.mjs  # 核对 dist/ 里�
 ## CI
 
 [`.github/workflows/plugin.yml`](.github/workflows/plugin.yml) 为一个插件在 macOS、Windows x64、Windows ARM64 上测试和构建后端，
-再打包、核对包内容，并按 Lithe Store 的规则检查清单。`codex.yml`、`claude-code.yml`、`pi.yml` 只在对应插件目录
-或工作流本身改动时调用它。新增插件时照现有目录的结构放进 `plugins/<目录>/`，再照这两个文件加一个调用工作流。
+再打包、核对包内容，并按 Lithe Store 的规则检查清单。`codex.yml`、`claude-code.yml`、`pi.yml`、`antigravity.yml`
+只在对应插件目录、`shared/` 或工作流本身改动时调用它。新增插件时照现有目录的结构放进 `plugins/<目录>/`，
+后端先用 `shared/` 里已有的代码，再照这些文件加一个调用工作流。
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送发版标签时运行：按标签找到插件，
 用 `plugin.yml` 测试、构建和打包，核对标签和 `plugin.json` 的版本一致，再把各平台 ZIP 和 SHA-256 发布成 GitHub Release。

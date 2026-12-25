@@ -1,115 +1,26 @@
-//! Session files read through Core's own session cache, the way Core reads
-//! them for the user: Core lists the files of the session directory, splits
-//! each into chunks of whole lines, calls `pi.sessions.scan` with the source
-//! the file is in, and checks and stores what it answers. A record Core would
-//! refuse fails the sync of its file here as it would in Lithe.
+//! Pi's session files read through Core's own session cache.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use lithe_agent_sessions::{
-    discover, CallFilter, ScanChunk, ScanOutput, SessionFilter, SessionParser, SessionSource,
-    SessionStore, SyncReport, MAX_SESSIONS_PAGE,
+    CallFilter, SessionFilter, SessionStore, SyncReport, MAX_SESSIONS_PAGE,
 };
-use lithe_protocol::{CoreError, ErrorCode};
 use serde_json::{json, Value};
 
+use crate::scratch::Scratch;
+use crate::store::{self, write_lines, Declared};
 use crate::{launch::AGENT, records};
-
-/// Core's call of the scan function, as `agent-runtime` makes it: the file's
-/// source is the session directory it is in, and it asks for threads and
-/// prompt ranges.
-struct Parser {
-    root: PathBuf,
-}
-
-/// Core's `chunk_lines`: each line's file offset, its length with the line
-/// break, and its text.
-fn chunk_lines(offset: u64, bytes: &[u8]) -> Vec<Value> {
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-    while start < bytes.len() {
-        let end = bytes[start..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(bytes.len(), |index| start + index + 1);
-        let line = &bytes[start..end];
-        let content = line.strip_suffix(b"\n").unwrap_or(line);
-        let content = content.strip_suffix(b"\r").unwrap_or(content);
-        lines.push(json!({
-            "offset": offset + start as u64,
-            "length": line.len(),
-            "text": String::from_utf8_lossy(content),
-        }));
-        start = end;
-    }
-    lines
-}
-
-impl SessionParser for Parser {
-    fn scan(&mut self, chunk: ScanChunk<'_>) -> Result<ScanOutput, CoreError> {
-        if !chunk.path.starts_with(&self.root) {
-            return Err(CoreError::new(ErrorCode::InvalidRequest, "no source"));
-        }
-        let mut params = json!({
-            "agentID": AGENT,
-            "sourceID": records::SOURCES[0],
-            "path": chunk.path.to_string_lossy(),
-            "lines": chunk_lines(chunk.offset, chunk.bytes),
-            "threads": true,
-            "promptRanges": true,
-        });
-        if let Some(state) = chunk.state {
-            params["state"] = state.clone();
-        }
-        let answer = records::scan(&params)
-            .map_err(|_| CoreError::new(ErrorCode::ProcessFailed, "scan failed"))?;
-        serde_json::from_value(answer)
-            .map_err(|_| CoreError::new(ErrorCode::ParseFailed, "invalid records"))
-    }
-}
-
-/// A directory removed when the test ends.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "lithe-pi-cache-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).expect("scratch");
-        Self(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 /// Syncs the session directory of the agent home `home`, as the manifest
 /// declares it.
 fn sync(store: &mut SessionStore, home: &Path) -> SyncReport {
-    let root = home.join("sessions");
-    let found = discover(&SessionSource {
-        root: root.clone(),
-        include: vec!["**/*.jsonl".into()],
-    })
-    .expect("discover");
-    store
-        .sync_agent(AGENT, &found.files, &mut Parser { root })
-        .expect("sync")
-}
-
-fn write_lines(path: &Path, lines: &[Value]) {
-    fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
-    fs::write(path, text).expect("write");
+    let declared = Declared {
+        source: records::SOURCES[0],
+        root: home.join("sessions"),
+        include: "**/*.jsonl",
+    };
+    store::sync(store, &[declared])
 }
 
 const S: &str = "01a22786-3119-737e-9fe8-5c7e35ab0732";
@@ -122,8 +33,8 @@ fn line(at: &str, value: Value) -> Value {
 
 #[test]
 fn cores_cache_accepts_every_record() {
-    let scratch = Scratch::new();
-    let home = scratch.0.join("pi");
+    let scratch = Scratch::new("pi-cache");
+    let home = scratch.join("pi");
     let file = home.join(format!("sessions/--w-app--/2026-11-28T00-00-00-{S}.jsonl"));
     write_lines(
         &file,
@@ -155,7 +66,7 @@ fn cores_cache_accepts_every_record() {
         ],
     );
 
-    let mut store = SessionStore::open(&scratch.0.join("cache")).expect("cache");
+    let mut store = SessionStore::open(&scratch.join("cache")).expect("cache");
     let report = sync(&mut store, &home);
     assert_eq!(report.files_failed, 0, "{:?}", report.failures);
     assert_eq!(report.files_read, 1);
@@ -222,8 +133,8 @@ fn real_sessions_pass_cores_checks() {
     let Some(home) = std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from) else {
         panic!("set PI_CODING_AGENT_DIR to the agent directory, such as ~/.pi/agent");
     };
-    let scratch = Scratch::new();
-    let mut store = SessionStore::open(&scratch.0.join("cache")).expect("cache");
+    let scratch = Scratch::new("pi-cache");
+    let mut store = SessionStore::open(&scratch.join("cache")).expect("cache");
     let report = sync(&mut store, &home);
     let codes: Vec<String> = report
         .failures

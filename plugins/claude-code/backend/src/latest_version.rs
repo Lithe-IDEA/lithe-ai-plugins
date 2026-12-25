@@ -34,29 +34,24 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lithe_plugin_sdk::{FunctionError, PluginError};
-use serde_json::{json, Map, Value};
+use lithe_plugin_sdk::FunctionError;
+use serde_json::{Map, Value};
 
-use crate::configuration::{json_object, read_text};
-use crate::launch::AGENT;
-use crate::network::{self, Budget, Failure, Network};
+use crate::files::read_text;
+use crate::json_file::json_object;
+use crate::lookup::{answer, asked, fetch, refusal};
+use crate::names::code_word;
+use crate::network::Network;
+use crate::node_lookup::{extra_roots, Found, MAX_SETTINGS, UNREADABLE_SETTINGS};
 
 pub const FUNCTION: &str = "claude.latestVersion";
-/// Reported when the user's `settings.json` cannot be read, and the default
-/// channel and no settings `env` are used instead.
-pub const UNREADABLE_SETTINGS: &str = "latestVersion.unreadableSettings";
-/// Reported when `NODE_EXTRA_CA_CERTS` names a file that cannot be read,
-/// and the system's roots are used without it.
-pub const UNREADABLE_CERTIFICATES: &str = "latestVersion.unreadableCertificates";
 
-/// The `format` of a latest-version answer.
-const FORMAT: &str = "litheAgentLatestVersion";
+/// The CLI's name in messages.
+pub(crate) const NAME: &str = "Claude Code";
 /// Sent with every request, as the places ask clients to name themselves.
 pub(crate) const USER_AGENT: &str = concat!("lithe-claude-code-plugin/", env!("CARGO_PKG_VERSION"));
 /// Where Claude Code's changes are written, version by version.
 const RELEASE_NOTES: &str = "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md";
-/// The largest settings file read.
-const MAX_SETTINGS: u64 = 16 * 1024 * 1024;
 
 /// A release channel of Claude Code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,71 +106,11 @@ pub struct Settings {
     pub env: Map<String, Value>,
 }
 
-/// An answer and the degradations to report with it.
-pub struct Found {
-    pub answer: Value,
-    pub degraded: Vec<&'static str>,
-}
-
-fn refusal(code: &'static str, message: &'static str) -> FunctionError {
-    PluginError::new(code, message).into()
-}
-
-fn unknown_agent() -> FunctionError {
-    refusal(
-        "claude.latestVersion.unknownAgent",
-        "This plugin looks up only the claude agent's version.",
-    )
-}
-
-fn invalid_params() -> FunctionError {
-    refusal(
-        "claude.latestVersion.invalidParams",
-        "The request does not carry the agent, tool path and budget as Core sends them.",
-    )
-}
-
 fn disabled() -> FunctionError {
     refusal(
-        "claude.latestVersion.disabled",
+        "disabled",
         "Claude Code is set to make no nonessential requests (CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC), so its version is not looked up.",
     )
-}
-
-fn invalid_response() -> FunctionError {
-    refusal(
-        "claude.latestVersion.invalidResponse",
-        "The place Claude Code is published did not answer with a version.",
-    )
-}
-
-fn failed(failure: Failure) -> FunctionError {
-    match failure {
-        Failure::InvalidProxy => refusal(
-            "claude.latestVersion.invalidProxy",
-            "The proxy Claude Code is set to use is not a proxy URL.",
-        ),
-        Failure::Unreachable => refusal(
-            "claude.latestVersion.unreachable",
-            "The place Claude Code is published could not be reached.",
-        ),
-        Failure::Timeout => refusal(
-            "claude.latestVersion.timeout",
-            "The place Claude Code is published did not answer in time.",
-        ),
-        Failure::RateLimited => refusal(
-            "claude.latestVersion.rateLimited",
-            "The place Claude Code is published refused the request for its rate limit.",
-        ),
-        Failure::HttpStatus => refusal(
-            "claude.latestVersion.httpStatus",
-            "The place Claude Code is published answered with an error status.",
-        ),
-        Failure::TooLarge => refusal(
-            "claude.latestVersion.tooLarge",
-            "The answer was larger than Lithe allows.",
-        ),
-    }
 }
 
 /// The user's settings file: `settings.json` in `$CLAUDE_CONFIG_DIR`, else
@@ -228,21 +163,7 @@ pub fn latest_version(
     settings: impl FnOnce() -> Result<Settings, Settings>,
     places: &Places,
 ) -> Result<Found, FunctionError> {
-    if params["agentID"] != AGENT {
-        return Err(unknown_agent());
-    }
-    let budget = Budget::of(params).ok_or_else(invalid_params)?;
-    let tool_path = match params.get("toolPath") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(path)) if Path::new(path).is_absolute() => Some(PathBuf::from(path)),
-        Some(_) => return Err(invalid_params()),
-    };
-    if !matches!(
-        params.get("installedVersion"),
-        None | Some(Value::Null | Value::String(_))
-    ) {
-        return Err(invalid_params());
-    }
+    let (budget, tool_path) = asked(params)?;
     let mut degraded = Vec::new();
     let settings = settings().unwrap_or_else(|settings| {
         degraded.push(UNREADABLE_SETTINGS);
@@ -277,12 +198,11 @@ pub fn latest_version(
         Source::Native => "text/plain",
         _ => "application/json",
     };
-    let body =
-        network::get(&url, &[("Accept", accept)], &network, budget, USER_AGENT).map_err(failed)?;
-    let version = read(source, &body).ok_or_else(invalid_response)?;
+    let version = fetch(&url, &[("Accept", accept)], &network, budget, |body| {
+        read(source, body)
+    })?;
     Ok(Found {
-        answer: json!({ "format": FORMAT, "version": 0, "latest": version,
-            "releaseNotesUrl": RELEASE_NOTES }),
+        answer: Value::Object(answer(&version, RELEASE_NOTES)),
         degraded,
     })
 }
@@ -338,16 +258,7 @@ fn read(source: Source, body: &[u8]) -> Option<String> {
             .as_str()?
             .to_string(),
     };
-    is_version(&version).then_some(version)
-}
-
-/// A version as the contract writes it: 1–64 bytes of ASCII letters,
-/// digits, `.`, `-`, `_` and `+`.
-pub fn is_version(version: &str) -> bool {
-    (1..=64).contains(&version.len())
-        && version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    code_word(&version).then_some(version)
 }
 
 /// The proxy and certificates Claude Code would use, from `env`: the
@@ -359,25 +270,21 @@ pub(crate) fn network_of(
     degraded: &mut Vec<&'static str>,
 ) -> Network {
     let first = |names: &[&str]| names.iter().find_map(|name| env(name));
-    let extra_roots = match env("NODE_EXTRA_CA_CERTS") {
-        Some(path) => network::certificates(Path::new(path.trim())).unwrap_or_else(|_| {
-            degraded.push(UNREADABLE_CERTIFICATES);
-            Vec::new()
-        }),
-        None => Vec::new(),
-    };
     Network {
         proxy: first(&["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"])
             .map(|proxy| proxy.trim().to_string()),
         no_proxy: first(&["no_proxy", "NO_PROXY"]).unwrap_or_default(),
-        extra_roots,
+        extra_roots: extra_roots(env, degraded),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::tests::{response, Scratch, Server};
+    use crate::network::tests::{response, Server};
+    use crate::node_lookup::UNREADABLE_CERTIFICATES;
+    use crate::scratch::Scratch;
+    use serde_json::json;
     use std::collections::HashMap;
 
     fn code(error: &FunctionError) -> String {
@@ -430,7 +337,7 @@ mod tests {
     #[test]
     fn the_installation_decides_where_claude_code_is_looked_up() {
         let scratch = Scratch::new("claude-sources");
-        let root = &scratch.0;
+        let root = &scratch;
         assert_eq!(source(None), Source::Npm);
         let package = write(
             root,
@@ -468,7 +375,7 @@ mod tests {
     #[test]
     fn each_source_asks_its_channel_and_answers_the_changelog() {
         let scratch = Scratch::new("claude-answers");
-        let root = &scratch.0;
+        let root = &scratch;
         let native = write(root, "versions/2.1.335");
         let cask = write(root, "Caskroom/claude-code/2.1.332/claude");
         // Recorded on 2026-12-04, cut to the fields read and a neighbour.
@@ -548,7 +455,7 @@ mod tests {
     #[test]
     fn settings_give_the_channel_and_env() {
         let scratch = Scratch::new("claude-settings");
-        let path = scratch.0.join("settings.json");
+        let path = scratch.join("settings.json");
         assert!(read_settings(Some(&path)).is_ok_and(|s| s.channel.is_none()));
         fs::write(
             &path,
@@ -593,7 +500,7 @@ mod tests {
         // still answers.
         let server = Server::answer(response("200 OK", &[], b"2.1.336"));
         let scratch = Scratch::new("claude-native");
-        let native = write(&scratch.0, "versions/2.1.335");
+        let native = write(&scratch, "versions/2.1.335");
         let found = latest_version(
             &request(Some(&native)),
             &|name| (name == "NODE_EXTRA_CA_CERTS").then(|| "/nonexistent/ca.pem".to_string()),
