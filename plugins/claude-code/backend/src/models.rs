@@ -45,7 +45,8 @@
 use lithe_plugin_sdk::FunctionError;
 use serde_json::{json, Map, Value};
 
-use crate::configuration::{invalid_file, invalid_params, name_ok, refusal, SETTINGS};
+use crate::configuration::{invalid_file, invalid_params, refusal, SETTINGS};
+use crate::names::{code_word, name_ok};
 
 /// CLI 的系列别名：ID、菜单里的名字、它在 Anthropic 自己的接口上指向的模型、
 /// 那个模型有没有快速模式。
@@ -150,7 +151,6 @@ const LEGACY_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 // Core 对回答的限制。
 const MAX_MODELS: usize = 512;
 const MAX_DESCRIPTION_CHARS: usize = 1024;
-const MAX_LEVEL_BYTES: usize = 64;
 
 fn effort_needs_model() -> FunctionError {
     refusal(
@@ -164,15 +164,6 @@ fn menu_row_kept() -> FunctionError {
         "claude.providers.menuRowKept",
         "A row of modelPicker.options in settings.json was written by hand; remove it there to hide its model.",
     )
-}
-
-/// 推理强度或速度的 ID：1–64 字节的 ASCII 字母、数字、`-`、`_`、`.`、`+`。
-pub fn level_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_LEVEL_BYTES
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
 }
 
 /// CLI 的开关变量算不算开着。
@@ -428,7 +419,7 @@ fn saved_effort<'a>(
         entry
             .get(EFFORT_LEVEL)
             .and_then(Value::as_str)
-            .filter(|effort| level_id(effort))
+            .filter(|effort| code_word(effort))
     };
     if let Some(entry) = saved.get(key) {
         if let Some(effort) = effort(entry) {
@@ -454,7 +445,7 @@ fn saved_other_effort<'a>(settings: &'a Map<String, Value>, model: &str) -> Opti
             entry
                 .get(EFFORT_LEVEL)
                 .and_then(Value::as_str)
-                .filter(|effort| level_id(effort))
+                .filter(|effort| code_word(effort))
         })
 }
 
@@ -495,7 +486,7 @@ pub fn effort(
         .get(EFFORT_VARIABLE)
         .and_then(Value::as_str)
         .map(|effort| effort.trim().to_ascii_lowercase())
-        .filter(|effort| level_id(effort))
+        .filter(|effort| code_word(effort))
     {
         return Some(json!({ "id": effort, "source": from_env(EFFORT_VARIABLE) }));
     }

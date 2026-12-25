@@ -1,10 +1,14 @@
-//! The images of a prompt, kept within the RPC line and provider limits.
+//! The images of a prompt, made fit for an agent CLI that takes them inline.
 //!
 //! Core hands images by path with no size limit, the way an ACP client sends
-//! them. Pi's prompt takes base64 image blocks, and the whole prompt is one
-//! line to the CLI under Core's 16 MiB write limit. An image within the limits
-//! goes as it is; a larger one is scaled down and encoded again instead of
-//! refused, so the model sees a smaller image rather than no image.
+//! them. The CLIs take them as base64 blocks, and the whole prompt is one line
+//! to the CLI under Core's 16 MiB write limit. The bounds are the Messages
+//! API's, the tightest of the providers behind the CLIs: at most 5 MB in
+//! base64 and 8000 pixels on a side, or 2000 when a request has more than 20
+//! images. An image within them goes as it is. A larger one is scaled down
+//! and encoded again instead of refused: that API scales an image down to
+//! 1568 pixels on its long edge anyway, so the model sees what it would have
+//! seen.
 
 use std::io::Cursor;
 

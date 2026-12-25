@@ -1,6 +1,5 @@
 //! One native Antigravity session: sends `translate.rs` effects through the host.
 
-use std::collections::HashSet;
 use std::fs;
 
 use lithe_plugin_sdk::{
@@ -11,18 +10,13 @@ use lithe_plugin_sdk::{
 use crate::configuration;
 use crate::images::{self, Limits};
 use crate::launch::{self, AGENT};
-use crate::translate::{Effects, ImageBlock, Translator};
-
-/// Lines or events one host request takes.
-const BATCH: usize = 256;
-/// Core's answer when the session already ended.
-const SESSION_GONE: i64 = -32016;
+use crate::outbox::{Effects, Outbox};
+use crate::references::prompt_text;
+use crate::translate::{ImageBlock, Translator};
 
 pub struct AntigravitySession {
-    handle: AgentSessionHandle,
-    diagnostics: Diagnostics,
+    outbox: Outbox,
     translator: Translator,
-    noted: HashSet<&'static str>,
 }
 
 impl AntigravitySession {
@@ -50,8 +44,7 @@ impl AntigravitySession {
             .into());
         }
         let mut session = Self {
-            handle,
-            diagnostics,
+            outbox: Outbox::new(handle, diagnostics),
             translator: Translator::new(&start.cwd, start.resume.as_deref())
                 .with_tool_commands(start.tool_commands)
                 .with_composer_items(start.composer_items)
@@ -62,58 +55,16 @@ impl AntigravitySession {
                 } else {
                     Vec::new()
                 }),
-            noted: HashSet::new(),
         };
         let init = session.translator.initialize();
-        session.write(&[init])?;
+        session.outbox.write(&[init])?;
         Ok(Box::new(session))
     }
 
-    fn note(&mut self, code: &'static str) {
-        if self.noted.insert(code) {
-            // A diagnostic that cannot be sent has nowhere else to go.
-            let _ = self.diagnostics.degraded("notification", code, None);
-        }
-    }
-
-    fn write(&mut self, lines: &[String]) -> Result<(), FunctionError> {
-        for batch in lines.chunks(BATCH) {
-            if let Err(error) = self.handle.write(batch) {
-                if error.rpc_code() == Some(SESSION_GONE) {
-                    return Ok(());
-                }
-                self.note("session.writeFailed");
-                return Err(error.into());
-            }
-        }
-        Ok(())
-    }
-
+    /// Sends `effects`; agy is told a request Core refused was cancelled.
     fn apply(&mut self, effects: Effects) -> Result<(), FunctionError> {
-        self.write(&effects.writes)?;
-        let mut cancellations = Vec::new();
-        let mut notices = Vec::new();
-        for batch in effects.events.chunks(BATCH) {
-            let Err(error) = self.handle.report(batch) else {
-                continue;
-            };
-            if error.rpc_code() == Some(SESSION_GONE) {
-                return Ok(());
-            }
-            self.note("session.eventRefused");
-            for event in batch {
-                if self.handle.report(std::slice::from_ref(event)).is_err() {
-                    let refused = self.translator.refused(event);
-                    cancellations.extend(refused.writes);
-                    notices.extend(refused.events);
-                }
-            }
-        }
-        if !notices.is_empty() {
-            // The notice only explains the cancellation; it must not stop it.
-            let _ = self.handle.report(&notices);
-        }
-        self.write(&cancellations)
+        let translator = &mut self.translator;
+        self.outbox.send(effects, |event| translator.refused(event))
     }
 
     /// The prompt text with file links, and each attached image as ACP takes it.
@@ -137,7 +88,7 @@ impl AntigravitySession {
                     media_type: prepared.media_type,
                     data: prepared.data,
                 }),
-                None => self.note("session.imageSkipped"),
+                None => self.outbox.note("session.imageSkipped"),
             }
         }
         (text, blocks)
@@ -152,6 +103,12 @@ impl AntigravitySession {
     }
 }
 
+/// The prompt as agy takes it: ACP has no syntax for a skill, so its name
+/// goes in brackets.
+fn translated(text: &str, references: &[AgentReference]) -> String {
+    prompt_text(text, references, |skill| format!("[Skill: {skill}]"))
+}
+
 impl AgentSession for AntigravitySession {
     fn prompt_references(
         &mut self,
@@ -160,7 +117,7 @@ impl AgentSession for AntigravitySession {
         attachments: Vec<AgentAttachment>,
         references: Vec<AgentReference>,
     ) -> Result<(), FunctionError> {
-        let text = crate::composer::prompt_text(&text, &references);
+        let text = translated(&text, &references);
         self.prompt_attachments(turn, text, attachments)
     }
 
@@ -172,7 +129,7 @@ impl AgentSession for AntigravitySession {
         attachments: Vec<AgentAttachment>,
         references: Vec<AgentReference>,
     ) -> Result<(), FunctionError> {
-        let text = crate::composer::prompt_text(&text, &references);
+        let text = translated(&text, &references);
         self.steer(turn, input, text, attachments)
     }
 
@@ -254,8 +211,59 @@ impl AgentSession for AntigravitySession {
 
     fn exited(&mut self, _exit_code: Option<i64>) {
         let effects = self.translator.exited();
-        if !effects.events.is_empty() {
-            let _ = self.handle.report(&effects.events);
-        }
+        self.outbox.report(&effects.events);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lithe_plugin_sdk::AgentComposerKind;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn references_stay_in_supported_acp_text_blocks_including_queued_prompts() {
+        let references = vec![
+            AgentReference {
+                kind: AgentComposerKind::Command,
+                id: "c".into(),
+                name: "plan".into(),
+            },
+            AgentReference {
+                kind: AgentComposerKind::Skill,
+                id: "s".into(),
+                name: "review".into(),
+            },
+            AgentReference {
+                kind: AgentComposerKind::Mcp,
+                id: "m".into(),
+                name: "docs".into(),
+            },
+        ];
+        let text = "/plan  $review\t$docs\n$review, $reviewer x$review 中文\u{3000}$review";
+        let native = translated(text, &references);
+        assert_eq!(native, "/plan  [Skill: review]\t[MCP server: docs]\n$review, $reviewer x$review 中文\u{3000}[Skill: review]");
+        assert_eq!(translated(text, &[]), text);
+        let mut translator = crate::translate::Translator::new("/w", None);
+        translator.initialize();
+        assert!(translator
+            .prompt(
+                1,
+                &native,
+                vec![crate::translate::ImageBlock {
+                    media_type: "image/png".into(),
+                    data: "image-bytes".into(),
+                }]
+            )
+            .writes
+            .is_empty());
+        translator.output(&[json!({ "id": 1, "result": { "protocolVersion": 1 } }).to_string()]);
+        let effects =
+            translator.output(&[json!({ "id": 2, "result": { "sessionId": "s1" } }).to_string()]);
+        let request: Value = serde_json::from_str(&effects.writes[0]).unwrap();
+        assert_eq!(request["method"], "session/prompt");
+        assert_eq!(request["params"]["prompt"][0]["type"], "image");
+        assert_eq!(request["params"]["prompt"][1]["text"], native);
+        assert!(request["params"].get("references").is_none());
     }
 }

@@ -13,43 +13,109 @@
 // and `SdkError` by value; their size is the SDK's to choose.
 #![allow(clippy::result_large_err)]
 
-mod composer;
 mod configuration;
 #[cfg(test)]
 mod core_cache;
 mod documents;
-mod images;
 mod latest_version;
 mod launch;
 mod models;
-mod network;
 mod probe;
 mod providers;
 mod records;
 mod session;
 mod settings;
-mod text;
 mod translate;
 mod usage;
 
+// What this plugin shares with the others; `shared/README.md` says how.
+#[path = "../../../../shared/changes.rs"]
+mod changes;
+#[path = "../../../../shared/composer.rs"]
+mod composer;
+#[path = "../../../../shared/deltas.rs"]
+mod deltas;
+#[path = "../../../../shared/endpoint.rs"]
+mod endpoint;
+#[path = "../../../../shared/files.rs"]
+mod files;
+#[path = "../../../../shared/given.rs"]
+mod given;
+#[path = "../../../../shared/hook_groups.rs"]
+mod hook_groups;
+#[path = "../../../../shared/hooks.rs"]
+mod hooks;
+#[cfg(test)]
+#[path = "../../../../shared/testing/host.rs"]
+mod host;
+#[path = "../../../../shared/images.rs"]
+mod images;
+#[path = "../../../../shared/json_file.rs"]
+mod json_file;
+#[cfg(test)]
+#[path = "../../../../shared/testing/keys.rs"]
+mod keys;
+#[path = "../../../../shared/library.rs"]
+mod library;
+#[path = "../../../../shared/library_documents.rs"]
+mod library_documents;
+#[path = "../../../../shared/limits.rs"]
+mod limits;
+#[path = "../../../../shared/line_range.rs"]
+mod line_range;
+#[path = "../../../../shared/lookup.rs"]
+mod lookup;
+#[path = "../../../../shared/markdown.rs"]
+mod markdown;
+#[path = "../../../../shared/names.rs"]
+mod names;
+#[path = "../../../../shared/network.rs"]
+mod network;
+#[path = "../../../../shared/node_lookup.rs"]
+mod node_lookup;
+#[path = "../../../../shared/outbox.rs"]
+mod outbox;
+#[path = "../../../../shared/probe_answer.rs"]
+mod probe_answer;
+#[path = "../../../../shared/probe_request.rs"]
+mod probe_request;
+#[path = "../../../../shared/provider_changes.rs"]
+mod provider_changes;
+#[path = "../../../../shared/provider_headers.rs"]
+mod provider_headers;
+#[path = "../../../../shared/references.rs"]
+mod references;
+#[path = "../../../../shared/saved_providers.rs"]
+mod saved_providers;
+#[cfg(test)]
+#[path = "../../../../shared/testing/scratch.rs"]
+mod scratch;
+#[path = "../../../../shared/server_code.rs"]
+mod server_code;
+#[path = "../../../../shared/servers.rs"]
+mod servers;
+#[path = "../../../../shared/snapshot.rs"]
+mod snapshot;
+#[path = "../../../../shared/staging.rs"]
+mod staging;
+#[cfg(test)]
+#[path = "../../../../shared/testing/store.rs"]
+mod store;
+#[path = "../../../../shared/text.rs"]
+mod text;
+#[path = "../../../../shared/variable_tables.rs"]
+mod variable_tables;
+#[path = "../../../../shared/variables.rs"]
+mod variables;
+
 use std::sync::Arc;
 
-use lithe_plugin_sdk::{Backend, Context, SdkError};
+use lithe_plugin_sdk::{Backend, SdkError};
 
 use crate::session::ClaudeSession;
 
 const SCAN: &str = "claude.sessions.scan";
 const READ: &str = "claude.sessions.read";
-
-/// Logs how many files or items a read could not use, never which.
-fn note(context: &Context, code: &str, count: u64) {
-    if count > 0 {
-        // A diagnostic that cannot be sent has nowhere else to go.
-        let _ = context
-            .diagnostics()
-            .degraded(configuration::READ, code, Some(count));
-    }
-}
 
 fn backend() -> Result<Backend, SdkError> {
     let mut backend = Backend::new("claude-code").version(env!("CARGO_PKG_VERSION"));
@@ -67,13 +133,7 @@ fn backend() -> Result<Backend, SdkError> {
         .suppress_success_diagnostics(READ)?
         .function(configuration::READ, |params, context| {
             let snapshot = configuration::read(&params, &configuration::Places::of_this_user())?;
-            note(
-                context,
-                "configuration.unreadableFiles",
-                snapshot.unreadable,
-            );
-            note(context, "configuration.skippedItems", snapshot.skipped);
-            Ok(snapshot.answer)
+            Ok(snapshot.logged(context, "configuration.skippedItems"))
         })?
         .function(configuration::EDIT, |params, _| {
             configuration::edit(&params)
@@ -100,13 +160,7 @@ fn backend() -> Result<Backend, SdkError> {
                 || latest_version::read_settings(latest_version::settings_path().as_deref()),
                 &latest_version::Places::published(),
             )?;
-            for code in found.degraded {
-                // A diagnostic that cannot be sent has nowhere else to go.
-                let _ = context
-                    .diagnostics()
-                    .degraded(latest_version::FUNCTION, code, None);
-            }
-            Ok(found.answer)
+            Ok(found.logged(context))
         })?
         .on_agent_sessions(move |start, handle| {
             ClaudeSession::start(start, handle, diagnostics.clone())
@@ -124,11 +178,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::Core;
     use serde_json::{json, Value};
-    use std::io::{self, BufRead, BufReader, Write};
-    use std::sync::mpsc;
-    use std::thread;
-    use std::time::Duration;
+    use std::io;
 
     /// plugin.json passes the validation Core runs when the plugin is installed.
     #[test]
@@ -189,7 +241,7 @@ mod tests {
             json!(providers::OPERATIONS)
         );
         assert_eq!(library["providers"]["probe"], probe::FUNCTION);
-        assert_eq!(library["providers"]["probes"], json!(probe::PROBES));
+        assert_eq!(library["providers"]["probes"], json!(probe_answer::PROBES));
         // 资源库的通用 Hook 事件都写成 Claude Code 运行的事件（read 的 hookEvents），
         // 不然 Core 写入时以 unsupportedEvent 拒绝；Core 不认识的通用事件过不了校验。
         let events = library["hooks"]["events"].as_object().expect("hook events");
@@ -298,156 +350,6 @@ mod tests {
         }
     }
 
-    const WAIT: Duration = Duration::from_secs(10);
-
-    /// Core's side of one backend session over in-process pipes. Every wait
-    /// is bounded, so a broken session fails instead of hanging.
-    struct Core {
-        input: io::PipeWriter,
-        frames: mpsc::Receiver<Value>,
-        /// Lines written to the CLI, in order.
-        written: Vec<String>,
-        /// Events reported to Core, in order.
-        events: Vec<Value>,
-        next_id: i64,
-    }
-
-    fn read_frame(reader: &mut impl BufRead) -> Option<Value> {
-        let mut length = None;
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).ok()? == 0 {
-                return None;
-            }
-            let line = line.trim_end();
-            if line.is_empty() {
-                break;
-            }
-            if let Some(value) = line.strip_prefix("Content-Length: ") {
-                length = value.parse().ok();
-            }
-        }
-        let mut body = vec![0; length?];
-        reader.read_exact(&mut body).ok()?;
-        serde_json::from_slice(&body).ok()
-    }
-
-    impl Core {
-        fn start() -> Self {
-            let backend = backend().expect("registered");
-            let (backend_input, input) = io::pipe().expect("input pipe");
-            let (output, backend_output) = io::pipe().expect("output pipe");
-            thread::spawn(move || backend.serve(backend_input, backend_output));
-            let (sender, frames) = mpsc::channel();
-            thread::spawn(move || {
-                let mut reader = BufReader::new(output);
-                while let Some(frame) = read_frame(&mut reader) {
-                    if sender.send(frame).is_err() {
-                        return;
-                    }
-                }
-            });
-            let mut core = Self {
-                input,
-                frames,
-                written: Vec::new(),
-                events: Vec::new(),
-                next_id: 1,
-            };
-            let capabilities = json!({ "experimental": {
-                "litheFunctions": { "versions": [0] },
-                "litheLogging": { "versions": [0] }
-            }});
-            core.send(json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize",
-                "params": { "rootUri": "file:///tmp/state/", "capabilities": capabilities } }));
-            core.until(|frame, _| frame["id"] == 0 && frame.get("method").is_none());
-            core
-        }
-
-        fn send(&mut self, message: Value) {
-            let body = message.to_string();
-            write!(self.input, "Content-Length: {}\r\n\r\n{body}", body.len())
-                .expect("write to the backend");
-        }
-
-        fn notify(&mut self, method: &str, params: Value) {
-            self.send(json!({ "jsonrpc": "2.0", "method": method, "params": params }));
-        }
-
-        /// What Core answers each host request.
-        fn host_answer(&mut self, method: &str, params: &Value) -> Value {
-            match method {
-                "lithe/host/agents/write" => {
-                    assert_eq!(params["session"], "agent-1");
-                    for line in params["lines"].as_array().expect("lines") {
-                        self.written
-                            .push(line.as_str().expect("a line").to_string());
-                    }
-                    json!({})
-                }
-                "lithe/host/agents/report" => {
-                    assert_eq!(params["session"], "agent-1");
-                    self.events
-                        .extend(params["events"].as_array().expect("events").iter().cloned());
-                    json!({})
-                }
-                other => panic!("unexpected host request {other}"),
-            }
-        }
-
-        /// Answers host requests until `done` accepts a frame, which it returns.
-        fn until(&mut self, mut done: impl FnMut(&Value, &Self) -> bool) -> Value {
-            loop {
-                let frame = self
-                    .frames
-                    .recv_timeout(WAIT)
-                    .expect("a frame from the backend in time");
-                if let (Some(method), Some(id)) = (frame["method"].as_str(), frame.get("id")) {
-                    let id = id.clone();
-                    let method = method.to_string();
-                    let result = self.host_answer(&method, &frame["params"]);
-                    self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
-                }
-                if done(&frame, self) {
-                    return frame;
-                }
-            }
-        }
-
-        fn call(&mut self, function: &str, params: Value) -> Value {
-            let id = self.next_id;
-            self.next_id += 1;
-            self.send(
-                json!({ "jsonrpc": "2.0", "id": id, "method": "lithe/function/invoke",
-                "params": { "functionID": function, "operationID": format!("op-{id}"),
-                    "params": params, "context": { "contextID": "w1", "generation": 1 } } }),
-            );
-            self.until(|frame, _| frame["id"] == id && frame.get("method").is_none())
-        }
-
-        fn event(&self, kind: &str) -> Option<&Value> {
-            self.events.iter().find(|event| event["kind"] == kind)
-        }
-
-        fn last_event(&self, kind: &str) -> Option<&Value> {
-            self.events.iter().rev().find(|event| event["kind"] == kind)
-        }
-
-        /// The CLI writes `lines`.
-        fn output(&mut self, lines: &[Value]) {
-            self.notify(
-                "lithe/host/agents/didOutput",
-                json!({ "session": "agent-1",
-                    "lines": lines.iter().map(Value::to_string).collect::<Vec<_>>() }),
-            );
-        }
-
-        /// The `index`th line written to the CLI.
-        fn line(&self, index: usize) -> Value {
-            serde_json::from_str(&self.written[index]).expect("JSON")
-        }
-    }
-
     #[test]
     fn launch_answers_the_tool_and_refuses_other_agents() {
         let mut core = Core::start();
@@ -497,7 +399,7 @@ mod tests {
             json!({ "session": "agent-1", "agentID": "claude",
             "cwd": "/w", "composerItems": true }),
         );
-        core.until(|_, core| !core.written.is_empty());
+        core.written_count(1);
         core.notify(
             "lithe/host/agents/didOutput",
             json!({ "session": "agent-1", "lines": [
@@ -515,8 +417,8 @@ mod tests {
             ], "attachments": [
                 { "type": "file", "path": "/w/notes.md", "name": "notes.md", "uri": "file:///w/notes.md" }
             ] }));
-        core.until(|_, core| core.written.len() >= 2);
-        let prompt: Value = serde_json::from_str(&core.written[1]).unwrap();
+        core.written_count(2);
+        let prompt = core.written[1].clone();
         assert_eq!(
             prompt["message"]["content"][0]["text"],
             "/review inspect [MCP server: docs]\n\n[@notes.md](file:///w/notes.md)"
@@ -534,8 +436,8 @@ mod tests {
             "lithe/host/agents/didStart",
             json!({ "session": "agent-1", "agentID": "claude", "cwd": "/w" }),
         );
-        core.until(|_, core| !core.written.is_empty());
-        let initialize: Value = serde_json::from_str(&core.written[0]).expect("JSON");
+        core.written_count(1);
+        let initialize = core.written[0].clone();
         assert_eq!(initialize["type"], "control_request");
         assert_eq!(initialize["request"]["subtype"], "initialize");
 
@@ -543,8 +445,8 @@ mod tests {
             "lithe/host/agents/didPrompt",
             json!({ "session": "agent-1", "turn": 1, "text": "list files" }),
         );
-        core.until(|_, core| core.written.len() >= 2);
-        let prompt: Value = serde_json::from_str(&core.written[1]).expect("JSON");
+        core.written_count(2);
+        let prompt = core.written[1].clone();
         assert_eq!(prompt["type"], "user");
         assert_eq!(prompt["message"]["content"][0]["text"], "list files");
 
@@ -573,8 +475,8 @@ mod tests {
             json!({ "session": "agent-1", "turn": 1,
                 "permission": asked["permission"], "option": "allow" }),
         );
-        core.until(|_, core| core.written.len() >= 3);
-        let answer: Value = serde_json::from_str(&core.written[2]).expect("JSON");
+        core.written_count(3);
+        let answer = core.written[2].clone();
         assert_eq!(answer["type"], "control_response");
         assert_eq!(answer["response"]["request_id"], "r1");
         assert_eq!(answer["response"]["response"]["behavior"], "allow");
@@ -600,8 +502,8 @@ mod tests {
                 "models": [{ "value": "default", "displayName": "Default",
                     "resolvedModel": "claude-opus-5-5", "supportsEffort": true,
                     "supportedEffortLevels": ["low", "medium", "high"] }] } } })]);
-        core.until(|_, core| core.written.len() >= 4);
-        let read = core.line(3);
+        core.written_count(4);
+        let read = core.written[3].clone();
         assert_eq!(read["request"]["subtype"], "get_settings");
         core.output(&[json!({ "type": "control_response", "response": {
             "subtype": "success", "request_id": read["request_id"], "response": {
@@ -615,13 +517,13 @@ mod tests {
             "lithe/host/agents/didSetConfigOption",
             json!({ "session": "agent-1", "option": "effort", "value": "high" }),
         );
-        core.until(|_, core| core.written.len() >= 5);
-        let set = core.line(4);
+        core.written_count(5);
+        let set = core.written[4].clone();
         assert_eq!(set["request"]["settings"]["effortLevel"], "high");
         core.output(&[json!({ "type": "control_response", "response": {
             "subtype": "success", "request_id": set["request_id"], "response": {} } })]);
-        core.until(|_, core| core.written.len() >= 6);
-        let read = core.line(5);
+        core.written_count(6);
+        let read = core.written[5].clone();
         assert_eq!(read["request"]["subtype"], "get_settings");
         core.output(&[json!({ "type": "control_response", "response": {
             "subtype": "success", "request_id": read["request_id"], "response": {
@@ -656,7 +558,7 @@ mod tests {
             "lithe/host/agents/didStart",
             json!({ "session": "agent-1", "agentID": "claude", "cwd": "/w" }),
         );
-        core.until(|_, core| !core.written.is_empty());
+        core.written_count(1);
         core.notify(
             "lithe/host/agents/didPrompt",
             json!({ "session": "agent-1", "turn": 1, "text": "compare these",
@@ -667,8 +569,8 @@ mod tests {
                         "uri": "file:///w/src/" },
                 ] }),
         );
-        core.until(|_, core| core.written.len() >= 2);
-        let content = &core.line(1)["message"]["content"];
+        core.written_count(2);
+        let content = &core.written[1]["message"]["content"];
         assert_eq!(content[0]["type"], "image");
         assert_eq!(content[0]["source"]["media_type"], "image/png");
         assert_eq!(

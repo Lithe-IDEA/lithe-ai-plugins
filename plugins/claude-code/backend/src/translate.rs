@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use serde_json::{json, Map, Value};
 
 use crate::composer::{self, Catalog};
+use crate::outbox::Effects;
 use crate::settings::{self, Settings};
 use crate::text::{head, label, one_line, tail};
 use crate::usage;
@@ -53,47 +54,9 @@ const UNSUPPORTED: &str = "Lithe does not handle this request.";
 /// What the user is told when a setting was not changed.
 const NOT_CHANGED: &str = "Claude Code did not change this setting.";
 
-/// The lines to write and the events to report, in order.
-#[derive(Debug, Default, PartialEq)]
-pub struct Effects {
-    pub writes: Vec<String>,
-    pub events: Vec<Value>,
-}
-
 impl Effects {
-    fn write(&mut self, line: Value) {
-        // A serialized JSON value has no raw line break.
-        self.writes.push(line.to_string());
-    }
-
-    fn event(&mut self, event: Value) {
-        self.events.push(event);
-    }
-
     fn notice(&mut self, level: &str, text: &str, code: &str) {
         self.event(json!({ "kind": "notice", "level": level, "text": text, "code": code }));
-    }
-
-    /// Streamed text, joined to the previous event when it continues the
-    /// same message, so a batch of deltas is one event.
-    fn delta(&mut self, turn: u64, role: &str, id: &str, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if let Some(last) = self.events.last_mut() {
-            let continues = last["kind"] == "message"
-                && last["delta"] == true
-                && last["turn"] == turn
-                && last["messageID"] == id;
-            if let (true, Some(Value::String(joined))) = (continues, last.get_mut("text")) {
-                if joined.len() + text.len() <= MAX_TEXT {
-                    joined.push_str(text);
-                    return;
-                }
-            }
-        }
-        self.event(json!({ "kind": "message", "turn": turn, "role": role,
-            "messageID": id, "text": head(text, MAX_TEXT), "delta": true }));
     }
 }
 

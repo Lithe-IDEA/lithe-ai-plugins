@@ -1,13 +1,5 @@
-//! One native session: the translator's effects sent through the host.
-//!
-//! Lines go to Pi's standard input and events to Core in batches of 256, the
-//! most one request takes. Core refuses a whole batch when one event is wrong;
-//! the events are then sent one at a time, so the rest still reach the user,
-//! and a refused permission request is cancelled in Pi instead of left
-//! waiting. Diagnostics carry only a category code, once per code and
-//! session.
-
-use std::collections::HashSet;
+//! One native session: what the user does goes to the translator, and what it
+//! asks for goes to Pi and to Core.
 
 use lithe_plugin_sdk::{
     text_with_links, AgentAttachment, AgentQuestionAnswer, AgentReference, AgentSession,
@@ -17,18 +9,13 @@ use serde_json::json;
 
 use crate::images::{self, Limits};
 use crate::launch::{self, AGENT};
-use crate::translate::{Effects, Translator};
-
-/// Lines or events one host request takes.
-const BATCH: usize = 256;
-/// Core's answer when the session already ended.
-const SESSION_GONE: i64 = -32016;
+use crate::outbox::{Effects, Outbox};
+use crate::references::prompt_text;
+use crate::translate::Translator;
 
 pub struct PiSession {
-    handle: AgentSessionHandle,
-    diagnostics: Diagnostics,
+    outbox: Outbox,
     translator: Translator,
-    noted: HashSet<&'static str>,
 }
 
 impl PiSession {
@@ -59,56 +46,20 @@ impl PiSession {
             .into());
         }
         let mut session = Self {
-            handle,
-            diagnostics,
+            outbox: Outbox::new(handle, diagnostics),
             translator: Translator::new(&start.cwd)
                 .with_tool_commands(start.tool_commands)
                 .with_composer_items(start.composer_items),
-            noted: HashSet::new(),
         };
         let start = session.translator.start();
-        session.write(&start.writes)?;
+        session.outbox.write(&start.writes)?;
         Ok(Box::new(session))
     }
 
-    fn note(&mut self, code: &'static str) {
-        if self.noted.insert(code) {
-            // A diagnostic that cannot be sent has nowhere else to go.
-            let _ = self.diagnostics.degraded("notification", code, None);
-        }
-    }
-
-    fn write(&mut self, lines: &[String]) -> Result<(), FunctionError> {
-        for batch in lines.chunks(BATCH) {
-            if let Err(error) = self.handle.write(batch) {
-                if error.rpc_code() == Some(SESSION_GONE) {
-                    return Ok(());
-                }
-                self.note("session.writeFailed");
-                return Err(error.into());
-            }
-        }
-        Ok(())
-    }
-
+    /// Sends `effects`; Pi is told a dialog Core refused was cancelled.
     fn apply(&mut self, effects: Effects) -> Result<(), FunctionError> {
-        self.write(&effects.writes)?;
-        let mut denials = Vec::new();
-        for batch in effects.events.chunks(BATCH) {
-            let Err(error) = self.handle.report(batch) else {
-                continue;
-            };
-            if error.rpc_code() == Some(SESSION_GONE) {
-                return Ok(());
-            }
-            self.note("session.eventRefused");
-            for event in batch {
-                if self.handle.report(std::slice::from_ref(event)).is_err() {
-                    denials.extend(self.translator.refused(event).writes);
-                }
-            }
-        }
-        self.write(&denials)
+        let translator = &mut self.translator;
+        self.outbox.send(effects, |event| translator.refused(event))
     }
 
     /// Sends the effects of a prompt; when they cannot be sent the SDK ends
@@ -148,12 +99,17 @@ impl PiSession {
     /// refusal ends: a prompt's turn, or nothing when a steer is refused.
     fn refuse_image(&mut self, name: &str, reason: &str) -> FunctionError {
         let text = format!("The image {name} cannot go to Pi: {reason}.");
-        let _ = self.handle.report(&[json!({
+        self.outbox.report(&[json!({
             "kind": "notice", "level": "error", "text": text,
             "code": "pi.prompt.imageUnreadable",
         })]);
         FunctionError::internal("pi.prompt.imageUnreadable")
     }
+}
+
+/// The prompt as Pi takes it: a skill is run by its command.
+fn translated(text: &str, references: &[AgentReference]) -> String {
+    prompt_text(text, references, |skill| format!("/skill:{skill}"))
 }
 
 impl AgentSession for PiSession {
@@ -164,7 +120,7 @@ impl AgentSession for PiSession {
         attachments: Vec<AgentAttachment>,
         references: Vec<AgentReference>,
     ) -> Result<(), FunctionError> {
-        let text = crate::composer::prompt_text(&text, &references);
+        let text = translated(&text, &references);
         self.prompt_attachments(turn, text, attachments)
     }
 
@@ -176,7 +132,7 @@ impl AgentSession for PiSession {
         attachments: Vec<AgentAttachment>,
         references: Vec<AgentReference>,
     ) -> Result<(), FunctionError> {
-        let text = crate::composer::prompt_text(&text, &references);
+        let text = translated(&text, &references);
         self.steer(turn, input, text, attachments)
     }
 
@@ -279,10 +235,50 @@ impl AgentSession for PiSession {
     }
 
     fn exited(&mut self, _exit_code: Option<i64>) {
-        let effects = self.translator.exited();
-        if !effects.events.is_empty() {
-            // The session is over; a refusal has no one left to tell.
-            let _ = self.handle.report(&effects.events);
-        }
+        // The session is over; a refusal has no one left to tell.
+        self.outbox.report(&self.translator.exited().events);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lithe_plugin_sdk::AgentComposerKind;
+    use serde_json::Value;
+
+    #[test]
+    fn prompt_and_steer_references_use_pi_skill_syntax_without_extra_fields() {
+        let references = vec![
+            AgentReference {
+                kind: AgentComposerKind::Command,
+                id: "c".into(),
+                name: "plan".into(),
+            },
+            AgentReference {
+                kind: AgentComposerKind::Skill,
+                id: "skill:review".into(),
+                name: "review".into(),
+            },
+            AgentReference {
+                kind: AgentComposerKind::Mcp,
+                id: "m".into(),
+                name: "docs".into(),
+            },
+        ];
+        let text = "$review\t/plan  $docs\n$review, $reviewer x$review 中文\u{3000}$review";
+        let native = translated(text, &references);
+        assert_eq!(native, "/skill:review\t/plan  [MCP server: docs]\n$review, $reviewer x$review 中文\u{3000}/skill:review");
+        assert_eq!(translated(text, &[]), text);
+        let mut translator = crate::translate::Translator::new("/w");
+        let effects =
+            translator.prompt_images(1, &native, &[("image/png".into(), "image-bytes".into())]);
+        let request: Value = serde_json::from_str(&effects.writes[0]).unwrap();
+        assert_eq!(request["message"], native);
+        assert_eq!(request["images"][0]["type"], "image");
+        assert!(request.get("references").is_none());
+        let effects = translator.steer(1, "input-1", &native, &[]);
+        let request: Value = serde_json::from_str(&effects.writes[0]).unwrap();
+        assert_eq!(request["type"], "steer");
+        assert_eq!(request["message"], native);
     }
 }

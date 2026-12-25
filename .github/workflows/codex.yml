@@ -4,12 +4,14 @@ on:
   pull_request:
     paths:
       - plugins/codex/**
+      - shared/**
       - .github/workflows/codex.yml
       - .github/workflows/plugin.yml
   push:
     branches: [main]
     paths:
       - plugins/codex/**
+      - shared/**
       - .github/workflows/codex.yml
       - .github/workflows/plugin.yml
 

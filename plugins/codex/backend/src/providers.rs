@@ -54,11 +54,19 @@ use serde_json::{json, Map, Value};
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike};
 
 use crate::configuration::{
-    check_agent, display_name, given_files, given_named, implicit_table, invalid_file,
-    invalid_params, name_ok, read_text, refusal, toml_doc, unknown_file, unreadable_file,
-    user_config, write_failed, Failure, Places, CATALOG, CONFIG, HOOKS, MAX_FILE,
+    check_agent, given, implicit_table, invalid_file, invalid_params, refusal, refused, toml_doc,
+    unknown_file, unreadable_file, user_config, write_failed, Places, CATALOG, CONFIG, HOOKS,
+    MAX_FILE,
 };
-use crate::models::{level_id, Catalog};
+use crate::endpoint::endpoint;
+use crate::files::{read_text, staged_text, Failure};
+use crate::given::given_files;
+use crate::library::display_name;
+use crate::models::Catalog;
+use crate::names::{code_word, identifier, name_ok};
+use crate::provider_changes::{only, provider_id, Key};
+use crate::provider_headers::{environment_name, header_name, HeaderInput, MAX_HEADERS};
+use crate::staging::{providers_edited, Staged};
 
 pub const READ: &str = "codex.providers.read";
 pub const EDIT: &str = "codex.providers.edit";
@@ -87,8 +95,6 @@ const SPEED: &str = "service_tier";
 /// 请求头发送（`codex-rs/model-provider-info/src/lib.rs`）。`env_key` 优先于
 /// 它，`auth`、`aws` 不能和它同时写。
 pub(crate) const BEARER_TOKEN: &str = "experimental_bearer_token";
-/// Core 对密钥的限制：1–1024 字节，没有控制字符。
-pub(crate) const MAX_KEY_BYTES: usize = 1024;
 
 /// Codex 不写 `model_provider` 时用的供应商。
 pub(crate) const DEFAULT_PROVIDER: &str = "openai";
@@ -104,24 +110,6 @@ const MAX_ENTRIES: usize = 4096;
 const MAX_PROVIDERS: usize = 64;
 const MAX_PROFILES: usize = 64;
 const MAX_NAMES: usize = 64;
-const MAX_ID_BYTES: usize = 128;
-const MAX_URL_BYTES: usize = 2048;
-const MAX_HEADERS: usize = 64;
-const MAX_HEADER_VALUE_BYTES: usize = 8192;
-
-/// HTTP 客户端自己设置的请求头（小写）：Core 不收这些名字，回答里不出现，
-/// 修改里也不接受。
-const CLIENT_HEADERS: [&str; 9] = [
-    "host",
-    "connection",
-    "content-length",
-    "transfer-encoding",
-    "proxy-authorization",
-    "proxy-connection",
-    "upgrade",
-    "trailer",
-    "te",
-];
 
 /// 内置供应商：ID、名字，以及地址不靠配置时的默认地址。
 ///
@@ -211,68 +199,10 @@ fn in_use() -> FunctionError {
 // ---------------------------------------------------------------------------
 // Core 对回答的检查，照抄过来：回答里的每一项都要先过这些检查。
 
-/// 供应商 ID、请求头名或查询参数名：1–128 字节的 ASCII 字母、数字、`-`、
-/// `_`、`.`。
-pub(crate) fn provider_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_ID_BYTES
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
-/// 环境变量名：ASCII 字母或 `_` 开头，后面是 ASCII 字母、数字、`_`，最多
-/// 128 字节。
-pub(crate) fn environment_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && name.len() <= MAX_ID_BYTES
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// 供应商的请求头名：供应商 ID 的规则，且不是 HTTP 客户端自己设置的。
-pub(crate) fn header_name(name: &str) -> bool {
-    provider_id(name) && !CLIENT_HEADERS.contains(&name.to_ascii_lowercase().as_str())
-}
-
-/// 请求头的值：1–8192 字节，没有控制字符和换行。
-pub(crate) fn header_value(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_HEADER_VALUE_BYTES
-        && !value.chars().any(char::is_control)
-}
-
-/// 可以回答的接口地址：`http` 或 `https`，有主机，没有用户名、密码、查询串
-/// 和片段，没有空白或控制字符，最多 2048 字节。别的地址可能带着凭据，
-/// 一律不回答。
-pub(crate) fn endpoint(url: &str) -> bool {
-    if url.len() > MAX_URL_BYTES
-        || url
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == '?' || c == '#')
-    {
-        return false;
-    }
-    let Some(rest) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-    else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or_default();
-    let host = authority.strip_prefix('[').map_or_else(
-        || authority.split(':').next().unwrap_or_default(),
-        |v6| v6.split(']').next().unwrap_or_default(),
-    );
-    !authority.contains('@') && !host.is_empty()
-}
-
 /// 一张表里合乎规则的键名，去重，最多 64 个；只取键，不碰值。
 fn key_names(table: &Value, into: &mut Vec<String>) {
     for key in table.as_object().into_iter().flatten().map(|(key, _)| key) {
-        if into.len() < MAX_NAMES && provider_id(key) && !into.contains(key) {
+        if into.len() < MAX_NAMES && identifier(key) && !into.contains(key) {
             into.push(key.clone());
         }
     }
@@ -441,7 +371,7 @@ fn profiles(codex: &Path) -> Vec<Value> {
             }
             if let Some(id) = config["model_provider"]
                 .as_str()
-                .filter(|id| provider_id(id))
+                .filter(|id| identifier(id))
             {
                 profile.insert("provider".into(), id.into());
             }
@@ -459,8 +389,8 @@ fn profiles(codex: &Path) -> Vec<Value> {
 /// 供应商、内置供应商和 `$CODEX_HOME` 下的配置档。
 pub fn read(params: &Value, places: &Places) -> Result<Value, FunctionError> {
     check_agent(params)?;
-    let (config_file, _) = given_files(params)?;
-    let catalog_file = given_named(params, CATALOG)?;
+    let [config_file, _] = given(params)?;
+    let [catalog_file] = given_files(params, [CATALOG], &[CONFIG, HOOKS])?;
     let config = match &config_file {
         Some(file) if file.exists => user_config(&file.path)?,
         _ => Value::Object(Map::new()),
@@ -511,7 +441,7 @@ pub fn read(params: &Value, places: &Places) -> Result<Value, FunctionError> {
             break;
         }
         if BUILT_IN.iter().any(|(built_in, ..)| built_in == id)
-            || !provider_id(id)
+            || !identifier(id)
             || !entry.is_object()
         {
             continue;
@@ -541,7 +471,7 @@ pub fn read(params: &Value, places: &Places) -> Result<Value, FunctionError> {
             );
         }
         Some(id) => {
-            if let Some(id) = id.as_str().filter(|id| provider_id(id)) {
+            if let Some(id) = id.as_str().filter(|id| identifier(id)) {
                 answer.insert("provider".into(), json!({ "id": id, "source": user }));
             }
         }
@@ -577,7 +507,7 @@ pub fn read(params: &Value, places: &Places) -> Result<Value, FunctionError> {
     let listed = model
         .filter(|_| official)
         .and_then(|model| catalog.find(model));
-    let level = |key: &str, default: &str| match config[key].as_str().filter(|id| level_id(id)) {
+    let level = |key: &str, default: &str| match config[key].as_str().filter(|id| code_word(id)) {
         Some(id) => Some(json!({ "id": id, "source": user })),
         None => listed
             .and_then(|model| model[default].as_str())
@@ -638,7 +568,7 @@ impl Provider {
         }
         let id = provider["id"]
             .as_str()
-            .filter(|id| provider_id(id))
+            .filter(|id| identifier(id))
             .ok_or_else(invalid_params)?;
         let name = provider["name"]
             .as_str()
@@ -672,61 +602,6 @@ impl Provider {
     }
 }
 
-/// 密钥怎么变。`Set` 里的值只在内存里，不进回答、错误和日志。
-enum Key {
-    Keep,
-    Set(String),
-    Clear,
-}
-
-/// 修改里的一个请求头：名字，和新值（没有就留着原来的值）。值只在内存里，
-/// 不进回答、错误和日志。
-struct HeaderInput {
-    name: String,
-    value: Option<String>,
-}
-
-impl HeaderInput {
-    /// 修改里的 `headers`：没有是 `None`（不碰请求头），有就是改完之后的
-    /// 整组请求头，名字不分大小写不重复，最多 64 个。
-    fn list(headers: &Value) -> Result<Option<Vec<Self>>, FunctionError> {
-        let items = match headers {
-            Value::Null => return Ok(None),
-            Value::Array(items) if items.len() <= MAX_HEADERS => items,
-            _ => return Err(invalid_params()),
-        };
-        let mut seen = BTreeSet::new();
-        let mut list = Vec::with_capacity(items.len());
-        for item in items {
-            let object = item.as_object().ok_or_else(invalid_params)?;
-            // Core 读回的 `valueSet` 可以原样带回来，不算数。
-            if object
-                .keys()
-                .any(|key| !["name", "value", "valueSet"].contains(&key.as_str()))
-            {
-                return Err(invalid_params());
-            }
-            let name = item["name"]
-                .as_str()
-                .filter(|name| header_name(name))
-                .ok_or_else(invalid_params)?;
-            if !seen.insert(name.to_ascii_lowercase()) {
-                return Err(invalid_params());
-            }
-            let value = match &item["value"] {
-                Value::Null => None,
-                Value::String(value) if header_value(value) => Some(value.clone()),
-                _ => return Err(invalid_params()),
-            };
-            list.push(Self {
-                name: name.to_string(),
-                value,
-            });
-        }
-        Ok(Some(list))
-    }
-}
-
 enum Change {
     Add(Provider, Key, Option<Vec<HeaderInput>>),
     Update(Provider, Key, Option<Vec<HeaderInput>>),
@@ -749,39 +624,11 @@ enum Change {
 
 impl Change {
     fn of(change: &Value) -> Result<Self, FunctionError> {
-        let object = change.as_object().ok_or_else(invalid_params)?;
-        let only = |keys: &[&str]| -> Result<(), FunctionError> {
-            if object
-                .keys()
-                .all(|key| key == "op" || keys.contains(&key.as_str()))
-            {
-                Ok(())
-            } else {
-                Err(invalid_params())
-            }
-        };
-        let id = || {
-            change["id"]
-                .as_str()
-                .filter(|id| provider_id(id))
-                .map(str::to_string)
-                .ok_or_else(invalid_params)
-        };
+        let only = |keys: &[&str]| only(change, keys);
+        let id = || provider_id(change);
         let level = |key: &str| match &change[key] {
             Value::Null => Ok(None),
-            Value::String(id) if level_id(id) => Ok(Some(id.clone())),
-            _ => Err(invalid_params()),
-        };
-        let key = || match (&change["key"], &change["clearKey"]) {
-            (Value::Null, Value::Null | Value::Bool(false)) => Ok(Key::Keep),
-            (Value::Null, Value::Bool(true)) => Ok(Key::Clear),
-            (Value::String(key), Value::Null | Value::Bool(false))
-                if !key.is_empty()
-                    && key.len() <= MAX_KEY_BYTES
-                    && !key.chars().any(char::is_control) =>
-            {
-                Ok(Key::Set(key.clone()))
-            }
+            Value::String(id) if code_word(id) => Ok(Some(id.clone())),
             _ => Err(invalid_params()),
         };
         match change["op"].as_str() {
@@ -789,7 +636,7 @@ impl Change {
                 only(&["provider", "key", "headers"])?;
                 Ok(Self::Add(
                     Provider::of(&change["provider"])?,
-                    key()?,
+                    Key::of(change)?,
                     HeaderInput::list(&change["headers"])?,
                 ))
             }
@@ -797,7 +644,7 @@ impl Change {
                 only(&["provider", "key", "clearKey", "headers"])?;
                 Ok(Self::Update(
                     Provider::of(&change["provider"])?,
-                    key()?,
+                    Key::of(change)?,
                     HeaderInput::list(&change["headers"])?,
                 ))
             }
@@ -851,46 +698,29 @@ impl Change {
 pub fn edit(params: &Value, places: &Places) -> Result<Value, FunctionError> {
     check_agent(params)?;
     let file = &params["file"];
-    let (Some(id), Some(staging), Some(exists)) = (
-        file["id"].as_str(),
-        file["staging"].as_str(),
-        file["exists"].as_bool(),
-    ) else {
-        return Err(invalid_params());
-    };
+    let id = file["id"].as_str().ok_or_else(invalid_params)?;
+    let staged = Staged::of(file)?;
     match id {
         CONFIG | CATALOG => {}
         HOOKS => return Err(wrong_file()),
         _ => return Err(unknown_file()),
     }
-    let staging = PathBuf::from(staging);
-    if !staging.is_absolute() {
-        return Err(invalid_params());
-    }
     let change = Change::of(&params["change"])?;
-    let text = if exists {
-        match read_text(&staging, MAX_FILE) {
-            Ok(text) => text.unwrap_or_default(),
-            Err(Failure::Invalid) => return Err(invalid_file()),
-            Err(Failure::TooLarge | Failure::Unreadable) => return Err(unreadable_file()),
-        }
-    } else {
-        String::new()
-    };
+    let text = staged_text(&staged, MAX_FILE).map_err(refused)?;
     let edited = match (id, &change) {
         (CATALOG, Change::Models { id, models }) => {
             let home = places.codex.as_deref().ok_or_else(unreadable_file)?;
             let config = user_config(&home.join("config.toml"))?;
-            apply_catalog(exists.then_some(text.as_str()), &config, id, models)?
+            apply_catalog(staged.exists.then_some(text.as_str()), &config, id, models)?
         }
         (CONFIG, _) => apply(&text, &change, places)?,
         _ => return Err(invalid_params()),
     };
     let changed = edited != text;
     if changed {
-        fs::write(&staging, edited).map_err(|_| write_failed())?;
+        fs::write(&staged.path, edited).map_err(|_| write_failed())?;
     }
-    Ok(json!({ "format": "litheAgentProvidersEdit", "version": 0, "changed": changed }))
+    Ok(providers_edited(changed))
 }
 
 /// `text` 改过之后的样子。
@@ -1033,7 +863,7 @@ fn parse_catalog(text: &str) -> Result<Value, FunctionError> {
     if !root["models"].is_array()
         || providers
             .iter()
-            .any(|(id, models)| !provider_id(id) || is_builtin(id) || model_list(models).is_none())
+            .any(|(id, models)| !identifier(id) || is_builtin(id) || model_list(models).is_none())
     {
         return Err(invalid_file());
     }
@@ -1067,7 +897,7 @@ fn apply_catalog(
         None => DEFAULT_PROVIDER,
         Some(value) => value
             .as_str()
-            .filter(|id| provider_id(id))
+            .filter(|id| identifier(id))
             .ok_or_else(invalid_file)?,
     };
     let mut root = match text {
@@ -1082,7 +912,7 @@ fn apply_catalog(
     serde_json::to_string(&root).map_err(|_| invalid_file())
 }
 
-fn codex_models(provider_id: &str, models: &[Value]) -> Vec<Value> {
+fn codex_models(identifier: &str, models: &[Value]) -> Vec<Value> {
     let mut entries = Vec::with_capacity(models.len());
     for model in models {
         let model_id = model["id"].as_str().expect("validated model ID");
@@ -1095,7 +925,7 @@ fn codex_models(provider_id: &str, models: &[Value]) -> Vec<Value> {
         entry.insert("display_name".into(), name.into());
         entry.insert(
             "description".into(),
-            format!("{name} · {provider_id} via Lithe").into(),
+            format!("{name} · {identifier} via Lithe").into(),
         );
         entry.insert(
             "base_instructions".into(),
@@ -1320,19 +1150,13 @@ fn fill_fields(entry: &mut dyn TableLike, provider: &Provider) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     /// 一个测试独用的目录，测试结束就删掉。
-    struct Scratch(PathBuf);
+    struct Scratch(crate::scratch::Scratch);
 
     impl Scratch {
         fn new() -> Self {
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "lithe-codex-providers-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
+            let dir = crate::scratch::Scratch::new("codex-providers");
             fs::create_dir_all(dir.join("codex")).expect("scratch");
             Self(dir)
         }
@@ -1426,12 +1250,6 @@ mod tests {
         }
     }
 
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     fn code(error: &FunctionError) -> String {
         let text = format!("{error:?}");
         text.split('"')
@@ -1470,7 +1288,7 @@ mod tests {
         };
         let mut names = BTreeSet::new();
         object.keys().all(|key| known.contains(&key.as_str()))
-            && preset["id"].as_str().is_some_and(provider_id)
+            && preset["id"].as_str().is_some_and(identifier)
             && preset["name"].as_str().is_some_and(name_ok)
             && optional("description", &|text| {
                 !text.contains('\0') && text.chars().count() <= MAX_DESCRIPTION_CHARS
@@ -1554,7 +1372,7 @@ mod tests {
         }
         if !answer["provider"].is_null() {
             known(&answer["provider"], &["id", "name", "source"]);
-            assert!(provider_id(answer["provider"]["id"].as_str().expect("id")));
+            assert!(identifier(answer["provider"]["id"].as_str().expect("id")));
             source(&answer["provider"]["source"]);
         }
         let providers = answer["providers"].as_array().expect("providers");
@@ -1596,7 +1414,7 @@ mod tests {
                 }
             }
             let id = provider["id"].as_str().expect("id");
-            assert!(provider_id(id) && ids.insert(id.to_string()));
+            assert!(identifier(id) && ids.insert(id.to_string()));
             assert!(name_ok(provider["name"].as_str().expect("name")));
             if let Some(url) = provider["baseUrl"].as_str() {
                 assert!(endpoint(url), "{url}");
@@ -1607,7 +1425,7 @@ mod tests {
             assert!(provider["keySet"].is_null() || provider["keySet"].is_boolean());
             for key in ["headerNames", "queryParameterNames"] {
                 for name in provider[key].as_array().into_iter().flatten() {
-                    assert!(provider_id(name.as_str().expect("name")));
+                    assert!(identifier(name.as_str().expect("name")));
                 }
             }
             source(&provider["source"]);
@@ -1659,7 +1477,7 @@ mod tests {
                     assert!(["id", "name"].contains(&key.as_str()), "{key}");
                 }
                 let id = level["id"].as_str().expect("id");
-                assert!(level_id(id) && ids.insert(id.to_string()), "{id}");
+                assert!(code_word(id) && ids.insert(id.to_string()), "{id}");
                 if let Some(name) = level["name"].as_str() {
                     assert!(name_ok(name));
                 }
@@ -1670,7 +1488,7 @@ mod tests {
         let speeds = levels("speeds");
         for current in ["effort", "speed"] {
             if !answer[current].is_null() {
-                assert!(level_id(answer[current]["id"].as_str().expect("id")));
+                assert!(code_word(answer[current]["id"].as_str().expect("id")));
             }
         }
         let models = answer["models"].as_array().expect("models");

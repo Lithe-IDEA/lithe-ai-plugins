@@ -18,32 +18,26 @@
 //! cannot read it, and reports the degradation. With `PI_OFFLINE` set, Pi
 //! makes no version lookup, and neither does this function.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use lithe_plugin_sdk::{FunctionError, PluginError};
-use serde_json::{json, Value};
+use lithe_plugin_sdk::FunctionError;
+use serde_json::Value;
 
+use crate::files::read_text;
 use crate::jsonc::{self, Syntax};
-use crate::launch::AGENT;
-use crate::network::{self, Budget, Failure, Network};
+use crate::lookup::{answer, asked, fetch, refusal};
+use crate::names::code_word;
+use crate::network::Network;
+use crate::node_lookup::{extra_roots, Found, MAX_SETTINGS, UNREADABLE_SETTINGS};
 
 pub const FUNCTION: &str = "pi.latestVersion";
-/// Reported when Pi's `settings.json` cannot be read, and no `httpProxy`
-/// of it is used.
-pub const UNREADABLE_SETTINGS: &str = "latestVersion.unreadableSettings";
-/// Reported when `NODE_EXTRA_CA_CERTS` names a file that cannot be read,
-/// and the system's roots are used without it.
-pub const UNREADABLE_CERTIFICATES: &str = "latestVersion.unreadableCertificates";
 
-/// The `format` of a latest-version answer.
-const FORMAT: &str = "litheAgentLatestVersion";
+/// The CLI's name in messages.
+pub(crate) const NAME: &str = "Pi";
 /// Sent with every request, as the place asks clients to name themselves.
 pub(crate) const USER_AGENT: &str = concat!("lithe-pi-plugin/", env!("CARGO_PKG_VERSION"));
 /// Where Pi's changes are written, version by version.
 const RELEASE_NOTES: &str = "https://pi.dev/changelog";
-/// The largest settings file read.
-const MAX_SETTINGS: u64 = 16 * 1024 * 1024;
 
 /// The address asked. Tests point it at a local server.
 pub struct Places {
@@ -65,71 +59,11 @@ pub struct Settings {
     pub http_proxy: Option<String>,
 }
 
-/// An answer and the degradations to report with it.
-pub struct Found {
-    pub answer: Value,
-    pub degraded: Vec<&'static str>,
-}
-
-fn refusal(code: &'static str, message: &'static str) -> FunctionError {
-    PluginError::new(code, message).into()
-}
-
-fn unknown_agent() -> FunctionError {
-    refusal(
-        "pi.latestVersion.unknownAgent",
-        "This plugin looks up only the pi agent's version.",
-    )
-}
-
-fn invalid_params() -> FunctionError {
-    refusal(
-        "pi.latestVersion.invalidParams",
-        "The request does not carry the agent, tool path and budget as Core sends them.",
-    )
-}
-
 fn disabled() -> FunctionError {
     refusal(
-        "pi.latestVersion.disabled",
+        "disabled",
         "Pi is set to work offline (PI_OFFLINE), so its version is not looked up.",
     )
-}
-
-fn invalid_response() -> FunctionError {
-    refusal(
-        "pi.latestVersion.invalidResponse",
-        "The place Pi is published did not answer with a version.",
-    )
-}
-
-fn failed(failure: Failure) -> FunctionError {
-    match failure {
-        Failure::InvalidProxy => refusal(
-            "pi.latestVersion.invalidProxy",
-            "The proxy Pi is set to use is not a proxy URL.",
-        ),
-        Failure::Unreachable => refusal(
-            "pi.latestVersion.unreachable",
-            "The place Pi is published could not be reached.",
-        ),
-        Failure::Timeout => refusal(
-            "pi.latestVersion.timeout",
-            "The place Pi is published did not answer in time.",
-        ),
-        Failure::RateLimited => refusal(
-            "pi.latestVersion.rateLimited",
-            "The place Pi is published refused the request for its rate limit.",
-        ),
-        Failure::HttpStatus => refusal(
-            "pi.latestVersion.httpStatus",
-            "The place Pi is published answered with an error status.",
-        ),
-        Failure::TooLarge => refusal(
-            "pi.latestVersion.tooLarge",
-            "The answer was larger than Lithe allows.",
-        ),
-    }
 }
 
 /// Pi's `settings.json`: in `PI_CODING_AGENT_DIR` (a leading `~` is the
@@ -154,16 +88,10 @@ pub fn read_settings(path: Option<&Path>) -> Result<Settings, Settings> {
     let Some(path) = path else {
         return Ok(Settings::default());
     };
-    match fs::metadata(path) {
-        Ok(metadata) if metadata.len() > MAX_SETTINGS => return Err(Settings::default()),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Settings::default())
-        }
+    let text = match read_text(path, MAX_SETTINGS) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(Settings::default()),
         Err(_) => return Err(Settings::default()),
-    }
-    let Ok(text) = fs::read_to_string(path) else {
-        return Err(Settings::default());
     };
     let Some(root) = jsonc::object(&text, Syntax::Json) else {
         return Err(Settings::default());
@@ -187,23 +115,7 @@ pub fn latest_version(
     settings: impl FnOnce() -> Result<Settings, Settings>,
     places: &Places,
 ) -> Result<Found, FunctionError> {
-    if params["agentID"] != AGENT {
-        return Err(unknown_agent());
-    }
-    let budget = Budget::of(params).ok_or_else(invalid_params)?;
-    if !matches!(params.get("toolPath"), None | Some(Value::Null))
-        && !params["toolPath"]
-            .as_str()
-            .is_some_and(|path| Path::new(path).is_absolute())
-    {
-        return Err(invalid_params());
-    }
-    if !matches!(
-        params.get("installedVersion"),
-        None | Some(Value::Null | Value::String(_))
-    ) {
-        return Err(invalid_params());
-    }
+    let (budget, _) = asked(params)?;
     let set = |name: &str| env(name).filter(|value| !value.trim().is_empty());
     if set("PI_OFFLINE").is_some() {
         return Err(disabled());
@@ -214,18 +126,15 @@ pub fn latest_version(
         settings
     });
     let network = network_of(&set, settings, &mut degraded);
-    let body = network::get(
+    let version = fetch(
         &places.latest,
         &[("Accept", "application/json")],
         &network,
         budget,
-        USER_AGENT,
-    )
-    .map_err(failed)?;
-    let version = read(&body).ok_or_else(invalid_response)?;
+        read,
+    )?;
     Ok(Found {
-        answer: json!({ "format": FORMAT, "version": 0, "latest": version,
-            "releaseNotesUrl": RELEASE_NOTES }),
+        answer: Value::Object(answer(&version, RELEASE_NOTES)),
         degraded,
     })
 }
@@ -243,19 +152,12 @@ pub(crate) fn network_of(
         .or(settings.http_proxy)
         .or_else(|| set("http_proxy"))
         .or_else(|| set("HTTP_PROXY"));
-    let extra_roots = match set("NODE_EXTRA_CA_CERTS") {
-        Some(path) => network::certificates(Path::new(path.trim())).unwrap_or_else(|_| {
-            degraded.push(UNREADABLE_CERTIFICATES);
-            Vec::new()
-        }),
-        None => Vec::new(),
-    };
     Network {
         proxy: proxy.map(|proxy| proxy.trim().to_string()),
         no_proxy: set("no_proxy")
             .or_else(|| set("NO_PROXY"))
             .unwrap_or_default(),
-        extra_roots,
+        extra_roots: extra_roots(set, degraded),
     }
 }
 
@@ -264,23 +166,18 @@ pub(crate) fn network_of(
 fn read(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
     let version = value["version"].as_str()?.trim();
-    is_version(version).then(|| version.to_string())
-}
-
-/// A version as the contract writes it: 1–64 bytes of ASCII letters,
-/// digits, `.`, `-`, `_` and `+`.
-pub fn is_version(version: &str) -> bool {
-    (1..=64).contains(&version.len())
-        && version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    code_word(version).then(|| version.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::tests::{response, Scratch, Server};
+    use crate::network::tests::{response, Server};
+    use crate::node_lookup::UNREADABLE_CERTIFICATES;
+    use crate::scratch::Scratch;
+    use serde_json::json;
     use std::collections::HashMap;
+    use std::fs;
 
     fn code(error: &FunctionError) -> String {
         let text = format!("{error:?}");
@@ -534,8 +431,8 @@ mod tests {
 
     #[test]
     fn settings_give_the_proxy_and_unreadable_ones_are_reported() {
-        let scratch = Scratch::new("settings");
-        let root = &scratch.0;
+        let scratch = Scratch::new("pi-settings");
+        let root = &scratch;
         let path = root.join("settings.json");
         assert_eq!(read_settings(Some(&path)), Ok(Settings::default()));
         fs::write(
@@ -575,15 +472,5 @@ mod tests {
             [UNREADABLE_SETTINGS, UNREADABLE_CERTIFICATES]
         );
         server.seen();
-    }
-
-    #[test]
-    fn versions_follow_the_contract() {
-        for good in ["1.8.0", "v2.0.0-rc.1", "1.0.0+build.7", "nightly_2026"] {
-            assert!(is_version(good), "{good}");
-        }
-        for bad in ["", "1.0 beta", "1,0", "é", &"1".repeat(65)] {
-            assert!(!is_version(bad), "{bad}");
-        }
     }
 }

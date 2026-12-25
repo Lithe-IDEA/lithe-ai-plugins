@@ -40,56 +40,25 @@
 //! an error or a log: the answer holds the category, the status, the
 //! server's error code and the time taken.
 
-use std::collections::BTreeSet;
-use std::time::Instant;
-
 use lithe_plugin_sdk::{FunctionError, PluginError};
 use serde_json::{json, Map, Value};
 
-use crate::configuration::{check_agent, invalid_params, MODELS, SETTINGS};
-use crate::latest_version::{network_of, Settings, USER_AGENT};
-use crate::network::{self, Answer, Budget, ProbeFailure, Request};
-use crate::providers::{
-    api_name, endpoint, environment_name, identifier, model_name, object_of, variable_reference,
-};
+use crate::configuration::{check_agent, given};
+use crate::jsonc::Syntax;
+use crate::latest_version::{network_of, Settings};
+use crate::names::{code_word, key_ok, name_ok};
+use crate::network::{Budget, Network, Request};
+use crate::percent::encode;
+use crate::probe_answer::{listed_models, Outcome, Probe};
+use crate::probe_request::{optional, send, Asked};
+use crate::provider_headers::{environment_name, header_name, header_value, HeaderInput};
+use crate::providers::{endpoint, object_of, variable_reference};
+use crate::server_code::server_code;
 
 pub const FUNCTION: &str = "pi.providers.probe";
 
-/// The probes the manifest declares; the tests check the manifest lists
-/// exactly these.
-#[cfg(test)]
-pub const PROBES: [&str; 2] = ["fetchModels", "testConnection"];
-
-const FORMAT: &str = "litheAgentProvidersProbe";
-/// Core's limits on an answer.
-const MAX_DURATION_MS: u64 = 30_000;
-const MAX_MODELS: usize = 2048;
-const MAX_CONTEXT_WINDOW: u64 = 1_000_000_000;
-const MAX_CODE_BYTES: usize = 64;
-/// Core's limits on a request's key and headers.
-const MAX_KEY_BYTES: usize = 1024;
-const MAX_HEADERS: usize = 64;
-const MAX_HEADER_VALUE_BYTES: usize = 8192;
-/// Headers an HTTP client sets itself (lowercase); Core never sends them.
-const CLIENT_HEADERS: [&str; 9] = [
-    "host",
-    "connection",
-    "content-length",
-    "transfer-encoding",
-    "proxy-authorization",
-    "proxy-connection",
-    "upgrade",
-    "trailer",
-    "te",
-];
 /// What Anthropic's SDK sends as `anthropic-version`.
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Probe {
-    FetchModels,
-    TestConnection,
-}
 
 /// The wire protocols Pi speaks and this probe knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,34 +78,6 @@ impl Wire {
             "google-generative-ai" => Some(Self::Gemini),
             _ => None,
         }
-    }
-}
-
-/// A probe's result: its category, status and server code, and the models
-/// listed.
-struct Outcome {
-    category: &'static str,
-    status: Option<u16>,
-    code: Option<String>,
-    duration_ms: u64,
-    models: Option<Vec<Value>>,
-}
-
-impl Outcome {
-    /// A result with nothing sent.
-    fn unsent(category: &'static str) -> Self {
-        Self {
-            category,
-            status: None,
-            code: None,
-            duration_ms: 0,
-            models: None,
-        }
-    }
-
-    fn with_status(mut self, status: Option<u16>) -> Self {
-        self.status = status;
-        self
     }
 }
 
@@ -166,34 +107,22 @@ fn resolve(value: &str, env: &dyn Fn(&str) -> Option<String>) -> Resolved {
 /// maximumResponseBytes, key?, headers?}`.
 pub fn probe(params: &Value, env: &dyn Fn(&str) -> Option<String>) -> Result<Value, FunctionError> {
     check_agent(params)?;
-    let probe = match params["probe"].as_str() {
-        Some("fetchModels") => Probe::FetchModels,
-        Some("testConnection") => Probe::TestConnection,
-        _ => return Err(invalid_params()),
-    };
-    let budget = Budget::of_probe(params).ok_or_else(invalid_params)?;
-    let existing = params["existing"].as_bool().ok_or_else(invalid_params)?;
-    let provider = &params["provider"];
-    let fields = provider.as_object().ok_or_else(invalid_params)?;
-    if fields
-        .keys()
-        .any(|key| !["id", "baseUrl", "protocol", "keyVariable", "model"].contains(&key.as_str()))
-    {
-        return Err(invalid_params());
-    }
-    let id = optional(provider, "id", identifier)?;
-    let base_url = provider["baseUrl"]
-        .as_str()
-        .filter(|url| endpoint(url))
-        .ok_or_else(invalid_params)?;
-    let protocol = optional(provider, "protocol", api_name)?;
-    let key_variable = optional(provider, "keyVariable", environment_name)?;
-    let model = optional(provider, "model", model_name)?;
-    let typed_key = optional(params, "key", key_ok)?;
-    let typed_headers = typed_headers(&params["headers"])?;
+    let Asked {
+        probe,
+        budget,
+        existing,
+        id,
+        base_url,
+        model,
+        key: typed_key,
+        headers: typed_headers,
+    } = Asked::of(params, endpoint)?;
+    let protocol = optional(&params["provider"], "protocol", code_word)?;
+    let key_variable = optional(&params["provider"], "keyVariable", environment_name)?;
 
-    let models_file = object_of(params, MODELS)?.unwrap_or_default();
-    let settings = object_of(params, SETTINGS)?.unwrap_or_default();
+    let [_, models_file, settings_file] = given(params)?;
+    let models_file = object_of(models_file, Syntax::Models)?.unwrap_or_default();
+    let settings = object_of(settings_file, Syntax::Json)?.unwrap_or_default();
     let no_entry = Map::new();
     let entry = match id {
         Some(id) if existing => models_file
@@ -235,7 +164,7 @@ pub fn probe(params: &Value, env: &dyn Fn(&str) -> Option<String>) -> Result<Val
                     .map(str::to_string);
                 // A certificate file Pi cannot read Pi skips; so does this.
                 let network = network_of(&set, Settings { http_proxy }, &mut Vec::new());
-                send(
+                ask(
                     wire,
                     probe,
                     base_url,
@@ -250,95 +179,7 @@ pub fn probe(params: &Value, env: &dyn Fn(&str) -> Option<String>) -> Result<Val
         },
     };
 
-    let mut result = Map::new();
-    result.insert("category".into(), outcome.category.into());
-    if let Some(status) = outcome.status {
-        result.insert("status".into(), status.into());
-    }
-    if let Some(code) = outcome.code {
-        result.insert("code".into(), code.into());
-    }
-    result.insert("durationMs".into(), outcome.duration_ms.into());
-    if let Some(model) = asked_model {
-        result.insert("model".into(), model.into());
-    }
-    let mut answer = Map::new();
-    answer.insert("format".into(), FORMAT.into());
-    answer.insert("version".into(), 0.into());
-    answer.insert("result".into(), Value::Object(result));
-    if let Some(models) = outcome.models {
-        answer.insert("models".into(), models.into());
-    }
-    Ok(Value::Object(answer))
-}
-
-/// `value[field]`: `None` when absent, else a string `valid` takes.
-fn optional<'a>(
-    value: &'a Value,
-    field: &str,
-    valid: fn(&str) -> bool,
-) -> Result<Option<&'a str>, FunctionError> {
-    match &value[field] {
-        Value::Null => Ok(None),
-        Value::String(text) if valid(text) => Ok(Some(text)),
-        _ => Err(invalid_params()),
-    }
-}
-
-/// Core's rule for a key: 1–1024 bytes without a control character.
-fn key_ok(key: &str) -> bool {
-    !key.is_empty() && key.len() <= MAX_KEY_BYTES && !key.chars().any(char::is_control)
-}
-
-/// Core's rule for a header name: the provider ID rule, and none an HTTP
-/// client sets itself.
-fn header_name(name: &str) -> bool {
-    identifier(name) && !CLIENT_HEADERS.contains(&name.to_ascii_lowercase().as_str())
-}
-
-/// Core's rule for a header value: 1–8192 bytes without a control character.
-fn header_value(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_HEADER_VALUE_BYTES
-        && !value.chars().any(char::is_control)
-}
-
-/// A header's name and the value the user gave, `None` for none.
-type TypedHeader = (String, Option<String>);
-
-/// The headers the user gave: names unique ignoring ASCII case, at most 64.
-/// `None` when the request has none.
-fn typed_headers(headers: &Value) -> Result<Option<Vec<TypedHeader>>, FunctionError> {
-    let items = match headers {
-        Value::Null => return Ok(None),
-        Value::Array(items) if items.len() <= MAX_HEADERS => items,
-        _ => return Err(invalid_params()),
-    };
-    let mut seen = BTreeSet::new();
-    let mut list = Vec::with_capacity(items.len());
-    for item in items {
-        let object = item.as_object().ok_or_else(invalid_params)?;
-        if object
-            .keys()
-            .any(|key| !["name", "value", "valueSet"].contains(&key.as_str()))
-        {
-            return Err(invalid_params());
-        }
-        let name = item["name"]
-            .as_str()
-            .filter(|name| header_name(name))
-            .ok_or_else(invalid_params)?;
-        if !seen.insert(name.to_ascii_lowercase()) {
-            return Err(invalid_params());
-        }
-        let value = match &item["value"] {
-            Value::Null => None,
-            Value::String(value) if header_value(value) => Some(value.clone()),
-            _ => return Err(invalid_params()),
-        };
-        list.push((name.to_string(), value));
-    }
-    Ok(Some(list))
+    Ok(outcome.answer(asked_model.as_deref()))
 }
 
 fn unknown_header() -> FunctionError {
@@ -359,14 +200,14 @@ fn provider_model(
     let default = settings
         .get("defaultModel")
         .and_then(Value::as_str)
-        .filter(|model| in_use && model_name(model));
+        .filter(|model| in_use && name_ok(model));
     let listed = || {
         entry
             .get("models")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .find_map(|model| model["id"].as_str().filter(|id| model_name(id)))
+            .find_map(|model| model["id"].as_str().filter(|id| name_ok(id)))
     };
     default.or_else(listed).map(str::to_string)
 }
@@ -383,7 +224,7 @@ fn prepare(
     typed_key: Option<&str>,
     key_variable: Option<&str>,
     entry: &Map<String, Value>,
-    typed: Option<&[TypedHeader]>,
+    typed: Option<&[HeaderInput]>,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Prepared, FunctionError> {
     let key = match typed_key {
@@ -418,7 +259,7 @@ fn prepare(
     let mut headers = Vec::new();
     match typed {
         Some(typed) => {
-            for (name, value) in typed {
+            for HeaderInput { name, value } in typed {
                 match (value, own_value(name)) {
                     (Some(value), _) => headers.push((name.clone(), value.clone())),
                     (None, None) => return Err(unknown_header()),
@@ -450,7 +291,7 @@ fn prepare(
 
 /// Sends the probe's request and sorts the provider's answer.
 #[allow(clippy::too_many_arguments)]
-fn send(
+fn ask(
     wire: Wire,
     probe: Probe,
     base_url: &str,
@@ -458,7 +299,7 @@ fn send(
     key: Option<&str>,
     user_headers: &[(String, String)],
     model: Option<&str>,
-    network: &network::Network,
+    network: &Network,
     budget: Budget,
 ) -> Outcome {
     let base = base_url.trim_end_matches('/');
@@ -535,165 +376,54 @@ fn send(
         headers: &headers,
         body: body.as_deref(),
     };
-    let started = Instant::now();
-    let exchanged = network::exchange(&request, network, budget, USER_AGENT);
-    let duration_ms = u64::try_from(started.elapsed().as_millis())
-        .unwrap_or(u64::MAX)
-        .min(MAX_DURATION_MS);
-    let mut outcome = match exchanged {
-        Ok(answer) => classify(wire, probe, &answer),
-        Err(failure) => {
-            let (category, status) = match failure {
-                ProbeFailure::Timeout => ("timeout", None),
-                ProbeFailure::DnsFailed => ("dnsFailed", None),
-                ProbeFailure::ConnectFailed => ("connectFailed", None),
-                ProbeFailure::TlsFailed => ("tlsFailed", None),
-                ProbeFailure::TooLarge(status) => ("responseTooLarge", status),
-            };
-            Outcome::unsent(category).with_status(status)
-        }
-    };
-    outcome.duration_ms = duration_ms;
-    outcome
-}
-
-/// The category of the provider's answer: its status, and for a 2xx whether
-/// the answer is what the protocol answers.
-fn classify(wire: Wire, probe: Probe, answer: &Answer) -> Outcome {
-    let status = answer.status;
-    let category = match status {
-        200..=299 => {
-            let body: Option<Value> = serde_json::from_slice(&answer.body).ok();
-            let read = match probe {
-                Probe::FetchModels => body.as_ref().and_then(|body| models(wire, body)).map(Some),
-                Probe::TestConnection => body.filter(Value::is_object).map(|_| None),
-            };
-            return match read {
-                Some(models) => Outcome {
-                    category: "ok",
-                    status: Some(status),
-                    code: None,
-                    duration_ms: 0,
-                    models,
-                },
-                None => Outcome::unsent("invalidResponse").with_status(Some(status)),
-            };
-        }
-        300..=399 => "redirected",
-        401 | 403 => "unauthorized",
-        404 => "notFound",
-        429 => "rateLimited",
-        400..=499 => "requestRejected",
-        500..=599 => "serverError",
-        // Any other status is no HTTP answer.
-        _ => return Outcome::unsent("connectFailed"),
-    };
-    let code = (status >= 400).then(|| error_code(&answer.body)).flatten();
-    Outcome {
-        category,
-        status: Some(status),
-        code,
-        duration_ms: 0,
-        models: None,
-    }
+    send(
+        probe,
+        &request,
+        network,
+        budget,
+        |body| models(wire, body),
+        // Gemini names its codes `status`, Anthropic and OpenAI `type`.
+        |body| server_code(body, &["code", "status", "type"]),
+    )
 }
 
 /// The models of a listing: OpenAI's and Anthropic's `{data: [{id, ...}]}`,
-/// Gemini's `{models: [{name: "models/<id>", ...}]}`. An ID or name Core
-/// does not take is skipped, an ID listed again is skipped, at most 2048.
-/// `None` when the list is not there.
+/// Gemini's `{models: [{name: "models/<id>", ...}]}`. `None` when the list is
+/// not there.
 fn models(wire: Wire, body: &Value) -> Option<Vec<Value>> {
-    let items = match wire {
-        Wire::Gemini => body["models"].as_array()?,
-        _ => body["data"].as_array()?,
-    };
-    let mut seen = BTreeSet::new();
-    let mut models = Vec::new();
-    for item in items {
-        if models.len() >= MAX_MODELS {
-            break;
-        }
-        let id = match wire {
-            Wire::Gemini => item["name"]
-                .as_str()
-                .map(|name| name.strip_prefix("models/").unwrap_or(name)),
-            _ => item["id"].as_str(),
-        };
-        let Some(id) = id.filter(|id| model_name(id)) else {
-            continue;
-        };
-        if !seen.insert(id.to_string()) {
-            continue;
-        }
-        let mut model = Map::new();
-        model.insert("id".into(), id.into());
-        if let Some(name) = ["display_name", "displayName", "name"]
-            .iter()
-            .filter(|key| !(wire == Wire::Gemini && **key == "name"))
-            .find_map(|key| {
-                item[*key]
+    const WINDOWS: [&str; 5] = [
+        "context_window",
+        "context_length",
+        "max_context_length",
+        "inputTokenLimit",
+        "max_input_tokens",
+    ];
+    Some(match wire {
+        Wire::Gemini => listed_models(
+            body["models"].as_array()?,
+            |item| {
+                item["name"]
                     .as_str()
-                    .filter(|name| model_name(name) && *name != id)
-            })
-        {
-            model.insert("name".into(), name.into());
-        }
-        if let Some(tokens) = [
-            "context_window",
-            "context_length",
-            "max_context_length",
-            "inputTokenLimit",
-            "max_input_tokens",
-        ]
-        .iter()
-        .find_map(|key| item[*key].as_u64())
-        .filter(|tokens| (1..=MAX_CONTEXT_WINDOW).contains(tokens))
-        {
-            model.insert("contextWindow".into(), tokens.into());
-        }
-        models.push(Value::Object(model));
-    }
-    Some(models)
-}
-
-/// The server's error code in an error answer: `error.code`, `error.status`
-/// (Gemini) or `error.type` (Anthropic, OpenAI), only one Core's code rule
-/// takes (1–64 bytes of letters, digits and `-_.+`); never its message.
-fn error_code(body: &[u8]) -> Option<String> {
-    let body: Value = serde_json::from_slice(body).ok()?;
-    let error = &body["error"];
-    let token = |code: &str| {
-        !code.is_empty()
-            && code.len() <= MAX_CODE_BYTES
-            && code
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
-    };
-    ["code", "status", "type"]
-        .iter()
-        .find_map(|key| error[*key].as_str().filter(|code| token(code)))
-        .map(str::to_string)
-        .or_else(|| error["code"].as_i64().map(|code| code.to_string()))
-}
-
-/// A path segment: ASCII letters, digits and `-._~` as they are, every other
-/// byte percent-encoded.
-fn encode(text: &str) -> String {
-    let mut encoded = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(byte as char);
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
+                    .map(|name| name.strip_prefix("models/").unwrap_or(name))
+            },
+            &["display_name", "displayName"],
+            &WINDOWS,
+        ),
+        _ => listed_models(
+            body["data"].as_array()?,
+            |item| item["id"].as_str(),
+            &["display_name", "displayName", "name"],
+            &WINDOWS,
+        ),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::tests::{response, Scratch, Server};
+    use crate::configuration::{MODELS, SETTINGS};
+    use crate::network::tests::{response, Server};
+    use crate::scratch::Scratch;
     use std::fs;
     use std::path::Path;
 
@@ -750,10 +480,10 @@ mod tests {
                 &br#"{"models":[{"name":"models/model-a","displayName":"Model A","inputTokenLimit":1048576},{"name":"models/model-b"}]}"#[..],
             ),
         ] {
-            let scratch = Scratch::new("probe-models");
+            let scratch = Scratch::new("pi-probe-models");
             let server = Server::answer(response("200 OK", &[], body));
             fs::write(
-                scratch.0.join("models.json"),
+                scratch.join("models.json"),
                 format!(
                     r#"{{"providers":{{"lab":{{"baseUrl":"{}/v1","api":"{api}","apiKey":"$LAB_KEY",
                         "headers":{{"X-Team":"team-not-real","X-Org":"$LAB_ORG"}}}}}}}}"#,
@@ -762,7 +492,7 @@ mod tests {
             )
             .expect("models");
             let mut params = params(
-                &scratch.0,
+                &scratch,
                 "fetchModels",
                 json!({ "id": "lab", "baseUrl": format!("{}/v1", server.url), "protocol": api,
                     "keyVariable": "LAB_KEY" }),
@@ -817,16 +547,16 @@ mod tests {
                     "generationConfig": { "maxOutputTokens": 1 } }),
             ),
         ] {
-            let scratch = Scratch::new("probe-test");
+            let scratch = Scratch::new("pi-probe-test");
             let server = Server::answer(response("200 OK", &[], br#"{"id":"x"}"#));
             // The model in use comes from settings.json.
             fs::write(
-                scratch.0.join("settings.json"),
+                scratch.join("settings.json"),
                 r#"{"defaultProvider":"lab","defaultModel":"model-a"}"#,
             )
             .expect("settings");
             fs::write(
-                scratch.0.join("models.json"),
+                scratch.join("models.json"),
                 format!(
                     r#"{{"providers":{{"lab":{{"baseUrl":"{}","api":"{api}"}}}}}}"#,
                     server.url
@@ -834,7 +564,7 @@ mod tests {
             )
             .expect("models");
             let mut params = params(
-                &scratch.0,
+                &scratch,
                 "testConnection",
                 json!({ "id": "lab", "baseUrl": server.url, "protocol": api }),
             );
@@ -880,14 +610,14 @@ mod tests {
             ("openai-responses", "302 Found", &b""[..], "redirected", None),
             ("openai-responses", "503 Service Unavailable", &b"busy"[..], "serverError", None),
         ] {
-            let scratch = Scratch::new("probe-errors");
+            let scratch = Scratch::new("pi-probe-errors");
             let server = Server::answer(response(
                 status,
                 &[("Location", "https://elsewhere.example.com/")],
                 body,
             ));
             let mut params = params(
-                &scratch.0,
+                &scratch,
                 "testConnection",
                 json!({ "baseUrl": server.url, "protocol": api, "model": "model-a" }),
             );
@@ -903,9 +633,9 @@ mod tests {
 
     #[test]
     fn nothing_is_sent_without_a_key_or_a_request_pi_would_make() {
-        let scratch = Scratch::new("probe-unsent");
+        let scratch = Scratch::new("pi-probe-unsent");
         fs::write(
-            scratch.0.join("models.json"),
+            scratch.join("models.json"),
             r#"{"providers":{
                 "cmd":{"apiKey":"!op read secret-item","api":"openai-completions"},
                 "header-cmd":{"api":"openai-completions","headers":{"X-Team":"!op read team"}},
@@ -938,7 +668,7 @@ mod tests {
             ),
             ("none", json!({ "baseUrl": base }), "unsupported"),
         ] {
-            let mut params = params(&scratch.0, "fetchModels", provider);
+            let mut params = params(&scratch, "fetchModels", provider);
             params["existing"] = true.into();
             let answer = probe(&params, &no_env).expect("answer");
             assert_eq!(
@@ -949,7 +679,7 @@ mod tests {
         }
         // A test without a model to ask for.
         let params = params(
-            &scratch.0,
+            &scratch,
             "testConnection",
             json!({ "baseUrl": base, "protocol": "openai-responses" }),
         );
@@ -959,7 +689,7 @@ mod tests {
 
     #[test]
     fn requests_breaking_cores_rules_are_refused() {
-        let scratch = Scratch::new("probe-refused");
+        let scratch = Scratch::new("pi-probe-refused");
         let base = json!({ "baseUrl": "https://gateway.example.com/v1", "protocol": "openai-completions" });
         for (field, value) in [
             ("probe", json!("listEverything")),
@@ -975,12 +705,12 @@ mod tests {
             ("headers", json!([{ "name": "Host", "value": "x" }])),
             ("existing", json!("yes")),
         ] {
-            let mut params = params(&scratch.0, "fetchModels", base.clone());
+            let mut params = params(&scratch, "fetchModels", base.clone());
             params[field] = value;
             let error = probe(&params, &no_env).expect_err("refused");
             assert_eq!(code(&error), "pi.configuration.invalidParams", "{field}");
         }
-        let mut unknown = params(&scratch.0, "fetchModels", base);
+        let mut unknown = params(&scratch, "fetchModels", base);
         unknown["headers"] = json!([{ "name": "X-Missing" }]);
         let error = probe(&unknown, &no_env).expect_err("refused");
         assert_eq!(code(&error), "pi.providers.unknownHeader");

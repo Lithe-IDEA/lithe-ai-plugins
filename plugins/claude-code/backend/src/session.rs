@@ -1,12 +1,6 @@
-//! One native session: the translator's effects sent through the host.
-//!
-//! Lines go to the CLI and events to Core in batches of 256, the most one
-//! request takes. Core refuses a whole batch when one event is wrong; the
-//! events are then sent one at a time, so the rest still reach the user, and
-//! a refused permission request is denied to the CLI instead of left waiting.
-//! Diagnostics carry only a category code, once per code and session.
+//! One native session: what the user does goes to the translator, and what it
+//! asks for goes to the CLI and to Core.
 
-use std::collections::HashSet;
 use std::fs;
 
 use lithe_plugin_sdk::{
@@ -16,22 +10,18 @@ use lithe_plugin_sdk::{
 
 use crate::images::{self, Limits, Unusable};
 use crate::launch::AGENT;
-use crate::translate::{Effects, Translator};
+use crate::outbox::{Effects, Outbox};
+use crate::references::prompt_text;
+use crate::translate::Translator;
 
-/// Lines or events one host request takes.
-const BATCH: usize = 256;
-/// Core's answer when the session already ended.
-const SESSION_GONE: i64 = -32016;
 /// What the user is told when an image is gone or not one this plugin reads.
 const IMAGE_UNREADABLE: &str = "An image of this prompt could not be read.";
 /// What the user is told when an image has more pixels than can be scaled.
 const IMAGE_TOO_LARGE: &str = "An image of this prompt is too large to scale down for Claude Code.";
 
 pub struct ClaudeSession {
-    handle: AgentSessionHandle,
-    diagnostics: Diagnostics,
+    outbox: Outbox,
     translator: Translator,
-    noted: HashSet<&'static str>,
 }
 
 impl ClaudeSession {
@@ -50,55 +40,19 @@ impl ClaudeSession {
             .into());
         }
         let mut session = Self {
-            handle,
-            diagnostics,
+            outbox: Outbox::new(handle, diagnostics),
             translator: Translator::new(start.tool_commands)
                 .with_composer_items(start.composer_items),
-            noted: HashSet::new(),
         };
         let initialize = session.translator.initialize();
-        session.write(&[initialize])?;
+        session.outbox.write(&[initialize])?;
         Ok(Box::new(session))
     }
 
-    fn note(&mut self, code: &'static str) {
-        if self.noted.insert(code) {
-            // A diagnostic that cannot be sent has nowhere else to go.
-            let _ = self.diagnostics.degraded("notification", code, None);
-        }
-    }
-
-    fn write(&mut self, lines: &[String]) -> Result<(), FunctionError> {
-        for batch in lines.chunks(BATCH) {
-            if let Err(error) = self.handle.write(batch) {
-                if error.rpc_code() == Some(SESSION_GONE) {
-                    return Ok(());
-                }
-                self.note("session.writeFailed");
-                return Err(error.into());
-            }
-        }
-        Ok(())
-    }
-
+    /// Sends `effects`; the CLI is denied a permission request Core refused.
     fn apply(&mut self, effects: Effects) -> Result<(), FunctionError> {
-        self.write(&effects.writes)?;
-        let mut denials = Vec::new();
-        for batch in effects.events.chunks(BATCH) {
-            let Err(error) = self.handle.report(batch) else {
-                continue;
-            };
-            if error.rpc_code() == Some(SESSION_GONE) {
-                return Ok(());
-            }
-            self.note("session.eventRefused");
-            for event in batch {
-                if self.handle.report(std::slice::from_ref(event)).is_err() {
-                    denials.extend(self.translator.refused(event).writes);
-                }
-            }
-        }
-        self.write(&denials)
+        let translator = &mut self.translator;
+        self.outbox.send(effects, |event| translator.refused(event))
     }
 }
 
@@ -131,6 +85,11 @@ impl ClaudeSession {
     }
 }
 
+/// The prompt as Claude Code takes it: a skill is run like a command.
+fn translated(text: &str, references: &[AgentReference]) -> String {
+    prompt_text(text, references, |skill| format!("/{skill}"))
+}
+
 impl AgentSession for ClaudeSession {
     fn prompt_references(
         &mut self,
@@ -139,7 +98,7 @@ impl AgentSession for ClaudeSession {
         attachments: Vec<AgentAttachment>,
         references: Vec<AgentReference>,
     ) -> Result<(), FunctionError> {
-        let text = crate::composer::prompt_text(&text, &references);
+        let text = translated(&text, &references);
         self.prompt_attachments(turn, text, attachments)
     }
 
@@ -151,7 +110,7 @@ impl AgentSession for ClaudeSession {
         attachments: Vec<AgentAttachment>,
         references: Vec<AgentReference>,
     ) -> Result<(), FunctionError> {
-        let text = crate::composer::prompt_text(&text, &references);
+        let text = translated(&text, &references);
         // Claude's stream-json session advertises steering: false. Preserve
         // the SDK's refusal/recovery path instead of starting another turn.
         self.steer(turn, input, text, attachments)
@@ -186,7 +145,7 @@ impl AgentSession for ClaudeSession {
                     Unusable::Unreadable => ("session.imageUnreadable", IMAGE_UNREADABLE),
                     Unusable::TooLarge => ("session.imageTooLarge", IMAGE_TOO_LARGE),
                 };
-                self.note(code);
+                self.outbox.note(code);
                 let effects = self.translator.refuse_prompt(turn, message);
                 return self.apply(effects);
             }
@@ -232,11 +191,8 @@ impl AgentSession for ClaudeSession {
     }
 
     fn exited(&mut self, _exit_code: Option<i64>) {
-        let effects = self.translator.exited();
-        if !effects.events.is_empty() {
-            // The session is over; a refusal has no one left to tell.
-            let _ = self.handle.report(&effects.events);
-        }
+        // The session is over; a refusal has no one left to tell.
+        self.outbox.report(&self.translator.exited().events);
     }
 }
 
@@ -248,6 +204,37 @@ mod tests {
     use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 
     use super::*;
+    use lithe_plugin_sdk::AgentComposerKind;
+    use serde_json::Value;
+
+    fn selected(kind: AgentComposerKind, name: &str) -> AgentReference {
+        AgentReference {
+            kind,
+            id: "opaque-selection".into(),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn prompt_references_translate_only_selected_complete_tokens() {
+        let references = vec![
+            selected(AgentComposerKind::Command, "plan"),
+            selected(AgentComposerKind::Skill, "review"),
+            selected(AgentComposerKind::Mcp, "docs"),
+        ];
+        let text =
+            "/plan  $review\t$docs\n$review, $reviewer x$review $unselected 中文\u{3000}$review";
+        let native = translated(text, &references);
+        assert_eq!(native, "/plan  /review\t[MCP server: docs]\n$review, $reviewer x$review $unselected 中文\u{3000}/review");
+        assert_eq!(translated(text, &[]), text);
+        let mut translator = crate::translate::Translator::new(false);
+        let effects =
+            translator.prompt_images(1, &native, &[("image/png".into(), "image-bytes".into())]);
+        let request: Value = serde_json::from_str(&effects.writes[0]).unwrap();
+        assert_eq!(request["message"]["content"][1]["text"], native);
+        assert_eq!(request["message"]["content"][0]["type"], "image");
+        assert!(request.get("references").is_none());
+    }
 
     fn attachment(path: &std::path::Path, mime_type: Option<&str>) -> AgentAttachment {
         let path = path.to_str().expect("path").to_string();

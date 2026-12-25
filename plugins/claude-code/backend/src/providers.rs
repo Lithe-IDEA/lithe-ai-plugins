@@ -36,19 +36,25 @@
 //! 自己的进程环境：那不是 CLI 运行时的环境。密钥只写不读出：不进回答、错误
 //! 和日志，凭据服务里存的只是本插件自己的。
 
-use std::collections::BTreeSet;
-use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
-use lithe_plugin_sdk::{Credentials, FunctionError};
+use lithe_plugin_sdk::FunctionError;
 use serde_json::{json, Map, Value};
 
 use crate::configuration::{
-    check_agent, given_files, indent_of, invalid_file, invalid_params, json_object, json_text,
-    name_ok, read_text, refusal, unknown_file, unreadable_file, write_failed, Failure, MAX_FILE,
-    MAX_STATE, SETTINGS, STATE,
+    check_agent, given, invalid_file, invalid_params, refusal, refused, unknown_file, write_failed,
+    MAX_FILE, MAX_STATE, SETTINGS, STATE,
 };
-use crate::models::{self, level_id};
+use crate::endpoint::endpoint;
+use crate::files::{read_text, staged_text, Failure};
+use crate::given::Given;
+use crate::json_file::{indent_of, json_object, json_text};
+use crate::models;
+use crate::names::{code_word, identifier, name_ok};
+use crate::provider_changes::{only, provider_id, Key};
+use crate::provider_headers::environment_name;
+use crate::saved_providers::{credential_key, model_names, KeyStore, Saved};
+use crate::staging::{providers_edited, Staged};
 
 pub const READ: &str = "claude.providers.read";
 pub const EDIT: &str = "claude.providers.edit";
@@ -81,12 +87,6 @@ pub(crate) const TOKEN: &str = "ANTHROPIC_AUTH_TOKEN";
 /// CLI 的另一个密钥变量：`X-Api-Key: <值>`。
 pub(crate) const API_KEY: &str = "ANTHROPIC_API_KEY";
 const KEY_VARIABLES: [&str; 2] = [TOKEN, API_KEY];
-/// 凭据键名的前缀，后面接供应商 ID。
-const CREDENTIAL_PREFIX: &str = "provider:";
-/// 宿主凭据键名最长 128 字节。
-const MAX_CREDENTIAL_KEY: usize = 128;
-/// Core 对密钥的限制：1–1024 字节，没有控制字符。
-pub(crate) const MAX_KEY_BYTES: usize = 1024;
 
 /// 内置供应商：CLI 里的 ID、显示名、选中它的变量，以及它的接口地址变量
 /// （按 CLI 查找的先后）。
@@ -136,10 +136,6 @@ pub(crate) const BUILT_IN: [(&str, &str, Option<&str>, &[&str]); 7] = [
 ];
 
 const MAX_NAMES: usize = 64;
-const MAX_ID_BYTES: usize = 128;
-const MAX_URL_BYTES: usize = 2048;
-/// Core 给的菜单最多这么多个模型。
-const MAX_MENU: usize = 512;
 
 fn wrong_file() -> FunctionError {
     refusal(
@@ -162,7 +158,7 @@ fn cloud_provider_on() -> FunctionError {
     )
 }
 
-fn id_too_long() -> FunctionError {
+pub(crate) fn id_too_long() -> FunctionError {
     refusal(
         "claude.providers.idTooLong",
         "Lithe keeps a key only for a provider ID of at most 119 bytes.",
@@ -174,89 +170,6 @@ fn credentials_failed() -> FunctionError {
         "claude.providers.credentialsFailed",
         "The provider's key could not be kept in the system's credential store.",
     )
-}
-
-// ---------------------------------------------------------------------------
-// 本插件自己的凭据。
-
-/// 存密钥的地方：宿主的凭据服务，测试里换成内存。失败只说失败，不带
-/// 宿主的消息，免得任何文字跟着密钥走。
-pub trait KeyStore {
-    fn get(&self, key: &str) -> Result<Option<String>, ()>;
-    fn set(&self, key: &str, secret: &str) -> Result<(), ()>;
-    fn delete(&self, key: &str) -> Result<(), ()>;
-}
-
-impl KeyStore for Credentials {
-    fn get(&self, key: &str) -> Result<Option<String>, ()> {
-        Credentials::get(self, key).map_err(drop)
-    }
-
-    fn set(&self, key: &str, secret: &str) -> Result<(), ()> {
-        Credentials::set(self, key, secret).map_err(drop)
-    }
-
-    fn delete(&self, key: &str) -> Result<(), ()> {
-        Credentials::delete(self, key).map_err(drop)
-    }
-}
-
-/// 供应商密钥的凭据键名：`provider:<ID>`。ID 只有 ASCII 字母、数字、`-`、
-/// `_`、`.`，都是凭据键名允许的字符；键名最长 128 字节，所以 ID 最长 119。
-pub(crate) fn credential_key(id: &str) -> Result<String, FunctionError> {
-    let key = format!("{CREDENTIAL_PREFIX}{id}");
-    if key.len() > MAX_CREDENTIAL_KEY {
-        return Err(id_too_long());
-    }
-    Ok(key)
-}
-
-// ---------------------------------------------------------------------------
-// Core 对回答的检查，照抄过来：回答里的每一项都要先过这些检查。
-
-/// 供应商 ID 或请求头名：1–128 字节的 ASCII 字母、数字、`-`、`_`、`.`。
-pub(crate) fn provider_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_ID_BYTES
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
-/// 环境变量名：ASCII 字母或 `_` 开头，后面是 ASCII 字母、数字、`_`，最多
-/// 128 字节。
-pub(crate) fn environment_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && name.len() <= MAX_ID_BYTES
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// 可以回答的接口地址：`http` 或 `https`，有主机，没有用户名、密码、查询串
-/// 和片段，没有空白或控制字符，最多 2048 字节。别的地址可能带着凭据，
-/// 一律不回答。
-pub(crate) fn endpoint(url: &str) -> bool {
-    if url.len() > MAX_URL_BYTES
-        || url
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == '?' || c == '#')
-    {
-        return false;
-    }
-    let Some(rest) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-    else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or_default();
-    let host = authority.strip_prefix('[').map_or_else(
-        || authority.split(':').next().unwrap_or_default(),
-        |v6| v6.split(']').next().unwrap_or_default(),
-    );
-    !authority.contains('@') && !host.is_empty()
 }
 
 /// CLI 判断开关变量的方式。
@@ -276,9 +189,7 @@ pub(crate) fn truthy(value: &Value) -> bool {
 
 /// 读 `settings.json`；CLI 会跳过解析不了的设置文件，这里也当它是空的。
 /// 第二项是它能否修改。
-pub(crate) fn settings(
-    file: Option<&crate::configuration::Given>,
-) -> Result<(Map<String, Value>, bool), FunctionError> {
+pub(crate) fn settings(file: Option<&Given>) -> Result<(Map<String, Value>, bool), FunctionError> {
     let Some(file) = file else {
         return Ok((Map::new(), false));
     };
@@ -289,13 +200,13 @@ pub(crate) fn settings(
         Ok(text) => Ok(json_object(text.as_deref().unwrap_or_default())
             .map_or((Map::new(), false), |root| (root, true))),
         Err(Failure::Invalid) => Ok((Map::new(), false)),
-        Err(Failure::TooLarge | Failure::Unreadable) => Err(unreadable_file()),
+        Err(failure) => Err(refused(failure)),
     }
 }
 
 /// `.claude.json` 的内容，只读：没有这个文件时是空的；读不了或不是 JSON
 /// 对象时是 `None`，账号和额外模型就不给，不让整个读取失败。
-fn state(file: Option<&crate::configuration::Given>) -> Option<Map<String, Value>> {
+fn state(file: Option<&Given>) -> Option<Map<String, Value>> {
     let Some(file) = file.filter(|file| file.exists) else {
         return Some(Map::new());
     };
@@ -349,7 +260,7 @@ fn key_set(env: &Map<String, Value>) -> bool {
 /// `.claude.json` 时是 `None`）。
 fn read_with_extras(params: &Value) -> Result<(Value, Option<Vec<models::Extra>>), FunctionError> {
     check_agent(params)?;
-    let (state_file, settings_file) = given_files(params)?;
+    let [state_file, settings_file] = given(params)?;
     let (settings, editable) = settings(settings_file.as_ref())?;
     let state = state(state_file.as_ref());
     let extras = state.as_ref().map(models::extras);
@@ -538,7 +449,7 @@ fn header_names(text: &str) -> Vec<String> {
             continue;
         };
         let name = name.trim();
-        if names.len() < MAX_NAMES && provider_id(name) && !names.iter().any(|n| n == name) {
+        if names.len() < MAX_NAMES && identifier(name) && !names.iter().any(|n| n == name) {
             names.push(name.to_string());
         }
     }
@@ -547,77 +458,6 @@ fn header_names(text: &str) -> Vec<String> {
 
 // ---------------------------------------------------------------------------
 // 修改。
-
-/// Lithe 保存的供应商，修改里给出的样子：`{id, name, baseUrl, protocol?,
-/// model?}`。Claude Code 只有一种协议，`protocol` 不写进配置。
-struct Saved {
-    id: String,
-    base_url: String,
-    model: Option<String>,
-    models: Option<Vec<String>>,
-}
-
-impl Saved {
-    fn of(provider: &Value) -> Result<Self, FunctionError> {
-        let object = provider.as_object().ok_or_else(invalid_params)?;
-        if object.keys().any(|key| {
-            !["id", "name", "baseUrl", "protocol", "model", "models"].contains(&key.as_str())
-        }) {
-            return Err(invalid_params());
-        }
-        let text = |key: &str, valid: fn(&str) -> bool| {
-            provider[key]
-                .as_str()
-                .filter(|text| valid(text))
-                .map(str::to_string)
-        };
-        let id = text("id", provider_id).ok_or_else(invalid_params)?;
-        text("name", name_ok).ok_or_else(invalid_params)?;
-        let base_url = text("baseUrl", endpoint).ok_or_else(invalid_params)?;
-        if !matches!(provider["protocol"], Value::Null | Value::String(_)) {
-            return Err(invalid_params());
-        }
-        let model = match &provider["model"] {
-            Value::Null => None,
-            _ => Some(text("model", name_ok).ok_or_else(invalid_params)?),
-        };
-        let models = match &provider["models"] {
-            Value::Null => None,
-            Value::Array(items) => {
-                if items.len() > 512 {
-                    return Err(invalid_params());
-                }
-                let mut seen = BTreeSet::new();
-                let mut models = Vec::new();
-                for item in items {
-                    let model = item
-                        .as_str()
-                        .filter(|model| name_ok(model))
-                        .ok_or_else(invalid_params)?;
-                    if !seen.insert(model) {
-                        return Err(invalid_params());
-                    }
-                    models.push(model.to_string());
-                }
-                Some(models)
-            }
-            _ => return Err(invalid_params()),
-        };
-        Ok(Self {
-            id,
-            base_url,
-            model,
-            models,
-        })
-    }
-}
-
-/// 密钥怎么变。`Set` 里的值只在内存里，`Debug` 也不打印它。
-enum Key {
-    Keep,
-    Set(String),
-    Clear,
-}
 
 enum Change {
     Add {
@@ -651,86 +491,53 @@ enum Change {
 
 impl Change {
     fn of(change: &Value) -> Result<Self, FunctionError> {
-        let object = change.as_object().ok_or_else(invalid_params)?;
-        let only = |keys: &[&str]| {
-            if object
-                .keys()
-                .all(|key| key == "op" || keys.contains(&key.as_str()))
-            {
-                Ok(())
-            } else {
-                Err(invalid_params())
-            }
-        };
-        let key = || match &change["key"] {
-            Value::Null => Ok(None),
-            Value::String(key)
-                if !key.is_empty()
-                    && key.len() <= MAX_KEY_BYTES
-                    && !key.chars().any(char::is_control) =>
-            {
-                Ok(Some(key.clone()))
-            }
-            _ => Err(invalid_params()),
-        };
         let flag = |name: &str| match &change[name] {
             Value::Null => Ok(false),
             Value::Bool(on) => Ok(*on),
             _ => Err(invalid_params()),
         };
-        let id = || {
-            change["id"]
-                .as_str()
-                .filter(|id| provider_id(id))
-                .map(str::to_string)
-                .ok_or_else(invalid_params)
-        };
         let level = |key: &str| match &change[key] {
             Value::Null => Ok(None),
-            Value::String(id) if level_id(id) => Ok(Some(id.clone())),
+            Value::String(id) if code_word(id) => Ok(Some(id.clone())),
             _ => Err(invalid_params()),
         };
         match change["op"].as_str() {
             Some("addProvider") => {
-                only(&["provider", "key"])?;
-                let provider = Saved::of(&change["provider"])?;
+                only(change, &["provider", "key"])?;
                 Ok(Self::Add {
-                    id: provider.id,
-                    key: key()?,
+                    id: Saved::of(&change["provider"], endpoint)?.id,
+                    key: match Key::of(change)? {
+                        Key::Set(key) => Some(key),
+                        Key::Keep | Key::Clear => None,
+                    },
                 })
             }
             Some("updateProvider") => {
-                only(&["provider", "key", "clearKey", "active"])?;
-                let key = match (key()?, flag("clearKey")?) {
-                    (Some(_), true) => return Err(invalid_params()),
-                    (Some(key), false) => Key::Set(key),
-                    (None, true) => Key::Clear,
-                    (None, false) => Key::Keep,
-                };
+                only(change, &["provider", "key", "clearKey", "active"])?;
                 Ok(Self::Update {
-                    provider: Saved::of(&change["provider"])?,
-                    key,
+                    provider: Saved::of(&change["provider"], endpoint)?,
+                    key: Key::of(change)?,
                     active: flag("active")?,
                 })
             }
             Some("removeProvider") => {
-                only(&["id"])?;
-                id().map(Self::Remove)
+                only(change, &["id"])?;
+                provider_id(change).map(Self::Remove)
             }
             Some("setProvider") => {
-                only(&["id", "provider"])?;
-                let id = id()?;
+                only(change, &["id", "provider"])?;
+                let id = provider_id(change)?;
                 if change["provider"].is_null() {
                     return Ok(Self::UseOther(id));
                 }
-                let provider = Saved::of(&change["provider"])?;
+                let provider = Saved::of(&change["provider"], endpoint)?;
                 if provider.id != id {
                     return Err(invalid_params());
                 }
                 Ok(Self::UseSaved(provider))
             }
             Some("setModel") => {
-                only(&["model", "effort", "speed"])?;
+                only(change, &["model", "effort", "speed"])?;
                 let model = change["model"]
                     .as_str()
                     .filter(|model| name_ok(model))
@@ -742,52 +549,24 @@ impl Change {
                 })
             }
             Some("setEffort") => {
-                only(&["effort"])?;
+                only(change, &["effort"])?;
                 level("effort")?
                     .map(Self::Effort)
                     .ok_or_else(invalid_params)
             }
             Some("setSpeed") => {
-                only(&["speed"])?;
+                only(change, &["speed"])?;
                 level("speed")?.map(Self::Speed).ok_or_else(invalid_params)
             }
             Some("setProviderModels") => {
-                only(&["id", "models"])?;
-                let _ = id()?;
-                let items = change["models"].as_array().ok_or_else(invalid_params)?;
-                if items.len() > 512 {
-                    return Err(invalid_params());
-                }
-                let mut seen = BTreeSet::new();
-                let mut models = Vec::new();
-                for item in items {
-                    let id = item
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|id| name_ok(id))
-                        .ok_or_else(invalid_params)?;
-                    if !seen.insert(id) {
-                        return Err(invalid_params());
-                    }
-                    models.push(id.to_string());
-                }
-                Ok(Self::ProviderModels(models))
+                only(change, &["id", "models"])?;
+                provider_id(change)?;
+                model_names(&change["models"], |model| model["id"].as_str())
+                    .map(Self::ProviderModels)
             }
             Some("setModelMenu") => {
-                only(&["models"])?;
-                let ids = change["models"].as_array().ok_or_else(invalid_params)?;
-                let mut models: Vec<String> = Vec::new();
-                for id in ids {
-                    let id = id
-                        .as_str()
-                        .filter(|id| name_ok(id))
-                        .ok_or_else(invalid_params)?;
-                    if models.iter().any(|known| known == id) || models.len() >= MAX_MENU {
-                        return Err(invalid_params());
-                    }
-                    models.push(id.to_string());
-                }
-                Ok(Self::Menu(models))
+                only(change, &["models"])?;
+                model_names(&change["models"], Value::as_str).map(Self::Menu)
             }
             Some("setProviderEnabled" | "setProfile") => Err(unsupported_change()),
             _ => Err(invalid_params()),
@@ -803,33 +582,15 @@ fn edit(
     extras: Option<&[models::Extra]>,
 ) -> Result<Value, FunctionError> {
     check_agent(params)?;
-    let file = &params["file"];
-    let (Some(id), Some(staging), Some(exists)) = (
-        file["id"].as_str(),
-        file["staging"].as_str(),
-        file["exists"].as_bool(),
-    ) else {
-        return Err(invalid_params());
-    };
-    match id {
-        SETTINGS => {}
-        STATE => return Err(wrong_file()),
-        _ => return Err(unknown_file()),
+    match params["file"]["id"].as_str() {
+        Some(SETTINGS) => {}
+        Some(STATE) => return Err(wrong_file()),
+        Some(_) => return Err(unknown_file()),
+        None => return Err(invalid_params()),
     }
-    let staging = PathBuf::from(staging);
-    if !staging.is_absolute() {
-        return Err(invalid_params());
-    }
+    let staged = Staged::of(&params["file"])?;
     let change = Change::of(&params["change"])?;
-    let text = if exists {
-        match read_text(&staging, MAX_FILE) {
-            Ok(text) => text.unwrap_or_default(),
-            Err(Failure::Invalid) => return Err(invalid_file()),
-            Err(Failure::TooLarge | Failure::Unreadable) => return Err(unreadable_file()),
-        }
-    } else {
-        String::new()
-    };
+    let text = staged_text(&staged, MAX_FILE).map_err(refused)?;
     let mut root = json_object(&text).ok_or_else(invalid_file)?;
     let before = root.clone();
 
@@ -840,11 +601,11 @@ fn edit(
             if let Some(key) = key {
                 put_key(keys, &credential_key(id)?, Some(key))?;
             }
-            return answer(false);
+            return Ok(providers_edited(false));
         }
         Change::Remove(id) => {
             put_key(keys, &credential_key(id)?, None)?;
-            return answer(false);
+            return Ok(providers_edited(false));
         }
         Change::Update {
             provider,
@@ -864,7 +625,7 @@ fn edit(
                 // 指定了菜单中的模型时初始化，不覆盖用户当前的选择。
                 if let Some(models) = &provider.models {
                     models::set_provider_menu(&mut root, models)?;
-                    if !exists {
+                    if !staged.exists {
                         if let Some(model) =
                             provider.model.as_ref().filter(|id| models.contains(id))
                         {
@@ -959,7 +720,7 @@ fn edit(
     if changed {
         let line_break = text.trim().is_empty() || text.ends_with('\n');
         let written = json_text(root, &indent_of(&text), line_break)
-            .and_then(|written| std::fs::write(&staging, written).map_err(|_| write_failed()));
+            .and_then(|written| std::fs::write(&staged.path, written).map_err(|_| write_failed()));
         if let Err(error) = written {
             if let Some((name, old)) = stored {
                 // 改回去也失败时，报的仍是写文件失败：用户要看的是这一次
@@ -969,11 +730,7 @@ fn edit(
             return Err(error);
         }
     }
-    answer(changed)
-}
-
-fn answer(changed: bool) -> Result<Value, FunctionError> {
-    Ok(json!({ "format": "litheAgentProvidersEdit", "version": 0, "changed": changed }))
+    Ok(providers_edited(changed))
 }
 
 /// 存或删一个密钥。
@@ -1049,61 +806,23 @@ fn write_model(root: &mut Map<String, Value>, model: &str) -> Result<(), Functio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
-    use std::collections::{BTreeMap, BTreeSet};
+    use crate::keys::Keys;
+    use std::collections::BTreeSet;
     use std::fs;
-    use std::path::Path;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::path::{Path, PathBuf};
 
     /// 合成的密钥，绝不是真的；它不能出现在任何回答、错误或文件之外的地方。
     const KEY: &str = "test-key-not-real";
 
-    /// 内存里的凭据服务；`broken` 时每个请求都失败。
-    #[derive(Default)]
-    struct Memory {
-        keys: RefCell<BTreeMap<String, String>>,
-        broken: bool,
-    }
-
-    impl KeyStore for Memory {
-        fn get(&self, key: &str) -> Result<Option<String>, ()> {
-            if self.broken {
-                return Err(());
-            }
-            Ok(self.keys.borrow().get(key).cloned())
-        }
-
-        fn set(&self, key: &str, secret: &str) -> Result<(), ()> {
-            if self.broken {
-                return Err(());
-            }
-            self.keys.borrow_mut().insert(key.into(), secret.into());
-            Ok(())
-        }
-
-        fn delete(&self, key: &str) -> Result<(), ()> {
-            if self.broken {
-                return Err(());
-            }
-            self.keys.borrow_mut().remove(key);
-            Ok(())
-        }
-    }
-
     /// 一个测试独用的目录，测试结束就删掉；带着它自己的两个函数，记的
     /// 额外模型不和别的测试共用。
-    struct Scratch(PathBuf, Memory, Providers);
+    struct Scratch(crate::scratch::Scratch, Keys, Providers);
 
     impl Scratch {
         fn new() -> Self {
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "lithe-claude-providers-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
+            let dir = crate::scratch::Scratch::new("claude-providers");
             fs::create_dir_all(dir.join(".claude")).expect("scratch");
-            Self(dir, Memory::default(), Providers::default())
+            Self(dir, Keys::default(), Providers::default())
         }
 
         fn settings(&self) -> PathBuf {
@@ -1167,13 +886,7 @@ mod tests {
         }
 
         fn stored(&self, id: &str) -> Option<String> {
-            self.1.keys.borrow().get(&format!("provider:{id}")).cloned()
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            self.1.kept.borrow().get(&format!("provider:{id}")).cloned()
         }
     }
 
@@ -1297,7 +1010,7 @@ mod tests {
             );
             assert_eq!(preset["wire"], "anthropicMessages");
             let id = preset["id"].as_str().expect("id");
-            assert!(provider_id(id) && preset_ids.insert(id.to_string()), "{id}");
+            assert!(identifier(id) && preset_ids.insert(id.to_string()), "{id}");
             assert!(name_ok(preset["name"].as_str().expect("name")));
         }
         assert_eq!(answer["version"], 0);
@@ -1308,7 +1021,7 @@ mod tests {
         }
         if !answer["provider"].is_null() {
             known(&answer["provider"], &["id", "name", "source"]);
-            assert!(provider_id(answer["provider"]["id"].as_str().expect("id")));
+            assert!(identifier(answer["provider"]["id"].as_str().expect("id")));
             source(&answer["provider"]["source"]);
         }
         if !answer["account"].is_null() {
@@ -1336,7 +1049,7 @@ mod tests {
                 ],
             );
             let id = provider["id"].as_str().expect("id");
-            assert!(provider_id(id) && ids.insert(id.to_string()));
+            assert!(identifier(id) && ids.insert(id.to_string()));
             assert!(name_ok(provider["name"].as_str().expect("name")));
             if let Some(url) = provider["baseUrl"].as_str() {
                 assert!(endpoint(url), "{url}");
@@ -1351,14 +1064,14 @@ mod tests {
             if answer["provider"]["id"] == id {
                 let models = provider["models"].as_array().expect("provider models");
                 let mut seen = BTreeSet::new();
-                assert!(models.len() <= MAX_MENU);
+                assert!(models.len() <= 512);
                 for model in models {
                     let model = model.as_str().expect("model ID");
                     assert!(name_ok(model) && seen.insert(model));
                 }
             }
             for name in provider["headerNames"].as_array().into_iter().flatten() {
-                assert!(provider_id(name.as_str().expect("name")));
+                assert!(identifier(name.as_str().expect("name")));
             }
             source(&provider["source"]);
         }
@@ -1392,7 +1105,7 @@ mod tests {
                     assert!(["id", "name"].contains(&key.as_str()), "{key}");
                 }
                 let id = level["id"].as_str().expect("id");
-                assert!(level_id(id) && ids.insert(id.to_string()), "{id}");
+                assert!(code_word(id) && ids.insert(id.to_string()), "{id}");
                 if let Some(name) = level["name"].as_str() {
                     assert!(name_ok(name));
                 }
@@ -1403,7 +1116,7 @@ mod tests {
         let speeds = levels("speeds");
         for current in ["effort", "speed"] {
             if !answer[current].is_null() {
-                assert!(level_id(answer[current]["id"].as_str().expect("id")));
+                assert!(code_word(answer[current]["id"].as_str().expect("id")));
             }
         }
         let models = answer["models"].as_array().expect("models");
@@ -1861,9 +1574,9 @@ mod tests {
     fn a_failed_credential_store_changes_nothing() {
         let scratch = Scratch::new();
         fs::write(scratch.settings(), "{}\n").expect("settings");
-        let broken = Memory {
+        let broken = Keys {
             broken: true,
-            ..Memory::default()
+            ..Keys::default()
         };
         for change in [
             json!({ "op": "addProvider", "provider": gateway(), "key": KEY }),
@@ -1959,7 +1672,7 @@ mod tests {
             wrong.map(|_| ()).map_err(|error| code(&error)),
             Err("claude.providers.wrongFile".into())
         );
-        assert!(scratch.1.keys.borrow().is_empty());
+        assert!(scratch.1.kept.borrow().is_empty());
         assert_eq!(scratch.text(), "{}\n");
     }
 

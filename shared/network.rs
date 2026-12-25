@@ -400,6 +400,7 @@ fn failure(error: ureq::Error) -> Failure {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::scratch::Scratch;
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc;
@@ -607,33 +608,10 @@ pub(crate) mod tests {
         assert!(!bypasses(" , ", "registry.npmjs.org", 443));
     }
 
-    /// A directory of its own for one test, removed after it.
-    pub(crate) struct Scratch(pub(crate) std::path::PathBuf);
-
-    impl Scratch {
-        pub(crate) fn new(name: &str) -> Self {
-            use std::sync::atomic::{AtomicU32, Ordering};
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "lithe-network-{name}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&dir).expect("scratch");
-            Self(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn certificate_files_hold_certificates() {
         let scratch = Scratch::new("certificates");
-        let directory = &scratch.0;
+        let directory = &scratch;
         let missing = directory.join("missing.pem");
         assert_eq!(certificates(&missing).err(), Some(UnreadableCertificates));
         let empty = directory.join("empty.pem");

@@ -23,6 +23,8 @@ image = { version = "0.25", default-features = false, features = ["gif", "jpeg",
 lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "8cf65850a6512465c2bf415da8b8f6b09ba00517" }
 # Read-only lookup of agy's conversation_summaries.db for titles, workspaces and parent threads.
 rusqlite = { version = "0.32", features = ["bundled"] }
+# A configuration file is written through its serializer, with the indent it had.
+serde = "1"
 # Config files are rewritten preserving key order and exact number formatting.
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 # Provider probes (fetchModels / testConnection) for custom Gemini API endpoints.

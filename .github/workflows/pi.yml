@@ -4,12 +4,14 @@ on:
   pull_request:
     paths:
       - plugins/pi/**
+      - shared/**
       - .github/workflows/pi.yml
       - .github/workflows/plugin.yml
   push:
     branches: [main]
     paths:
       - plugins/pi/**
+      - shared/**
       - .github/workflows/pi.yml
       - .github/workflows/plugin.yml
 

@@ -42,7 +42,8 @@ use lithe_plugin_sdk::{FunctionError, PluginError};
 use serde_json::{json, Map, Value};
 
 use crate::launch::AGENT;
-use crate::text::{head, project_key, timestamp_ms, token};
+use crate::line_range::Range;
+use crate::text::{head, timestamp_ms, token};
 use crate::translate::{tool_result_details, tool_title, tool_use_details};
 use crate::usage;
 
@@ -114,6 +115,15 @@ fn is_subagent_file(path: &str) -> bool {
         .and_then(Path::file_name)
         .is_some_and(|name| name == "subagents");
     named && parent
+}
+
+/// The directory Claude Code keeps a project's sessions and memory in, under
+/// `projects/`: the project's path with every character but an ASCII letter
+/// or digit replaced by `-`.
+pub(crate) fn project_key(path: &str) -> String {
+    path.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
 }
 
 fn string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -334,24 +344,7 @@ impl State {
     }
 }
 
-/// One line's place in the file.
-#[derive(Clone, Copy)]
-struct Range {
-    start: u64,
-    end: u64,
-}
-
 impl Range {
-    fn of(line: &Value) -> Option<Self> {
-        let start = line["offset"].as_u64()?;
-        let end = start.checked_add(line["length"].as_u64()?)?;
-        (start < end).then_some(Self { start, end })
-    }
-
-    fn json(self) -> Value {
-        json!({ "start": self.start, "end": self.end })
-    }
-
     /// A range the state kept.
     fn load(value: &Value) -> Option<Self> {
         let start = value["start"].as_u64()?;

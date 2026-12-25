@@ -27,19 +27,20 @@
 //! not start with an unreadable file there, and the check fails the same way.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use lithe_plugin_sdk::{FunctionError, PluginError};
-use serde_json::{json, Map, Value};
+use lithe_plugin_sdk::FunctionError;
+use serde_json::Value;
 
-use crate::launch::AGENT;
-use crate::network::{self, Budget, Failure, Network};
+use crate::lookup::{answer, asked, fetch, refusal};
+use crate::names::code_word;
+use crate::network::{self, Network};
 use crate::text::timestamp_ms;
 
 pub const FUNCTION: &str = "codex.latestVersion";
 
-/// The `format` of a latest-version answer.
-const FORMAT: &str = "litheAgentLatestVersion";
+/// The CLI's name in messages.
+pub(crate) const NAME: &str = "Codex";
 /// Sent with every request, as the places ask clients to name themselves.
 pub(crate) const USER_AGENT: &str = concat!("lithe-codex-plugin/", env!("CARGO_PKG_VERSION"));
 /// The release tag of a Codex version is this prefix and the version.
@@ -72,65 +73,11 @@ impl Places {
     }
 }
 
-fn refusal(code: &'static str, message: &'static str) -> FunctionError {
-    PluginError::new(code, message).into()
-}
-
-fn unknown_agent() -> FunctionError {
-    refusal(
-        "codex.latestVersion.unknownAgent",
-        "This plugin looks up only the codex agent's version.",
-    )
-}
-
-fn invalid_params() -> FunctionError {
-    refusal(
-        "codex.latestVersion.invalidParams",
-        "The request does not carry the agent, tool path and budget as Core sends them.",
-    )
-}
-
 fn unreadable_certificates() -> FunctionError {
     refusal(
-        "codex.latestVersion.unreadableCertificates",
+        "unreadableCertificates",
         "The certificate file Codex is set to trust cannot be read or holds no certificate.",
     )
-}
-
-fn invalid_response() -> FunctionError {
-    refusal(
-        "codex.latestVersion.invalidResponse",
-        "The place Codex is published did not answer with a version.",
-    )
-}
-
-fn failed(failure: Failure) -> FunctionError {
-    match failure {
-        Failure::InvalidProxy => refusal(
-            "codex.latestVersion.invalidProxy",
-            "The proxy Codex is set to use is not a proxy URL.",
-        ),
-        Failure::Unreachable => refusal(
-            "codex.latestVersion.unreachable",
-            "The place Codex is published could not be reached.",
-        ),
-        Failure::Timeout => refusal(
-            "codex.latestVersion.timeout",
-            "The place Codex is published did not answer in time.",
-        ),
-        Failure::RateLimited => refusal(
-            "codex.latestVersion.rateLimited",
-            "The place Codex is published refused the request for its rate limit.",
-        ),
-        Failure::HttpStatus => refusal(
-            "codex.latestVersion.httpStatus",
-            "The place Codex is published answered with an error status.",
-        ),
-        Failure::TooLarge => refusal(
-            "codex.latestVersion.tooLarge",
-            "The answer was larger than Lithe allows.",
-        ),
-    }
 }
 
 /// Answers `{agentID, installedVersion?, toolPath?, timeoutMilliseconds,
@@ -140,21 +87,7 @@ pub fn latest_version(
     env: &dyn Fn(&str) -> Option<String>,
     places: &Places,
 ) -> Result<Value, FunctionError> {
-    if params["agentID"] != AGENT {
-        return Err(unknown_agent());
-    }
-    let budget = Budget::of(params).ok_or_else(invalid_params)?;
-    let tool_path = match params.get("toolPath") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(path)) if Path::new(path).is_absolute() => Some(PathBuf::from(path)),
-        Some(_) => return Err(invalid_params()),
-    };
-    if !matches!(
-        params.get("installedVersion"),
-        None | Some(Value::Null | Value::String(_))
-    ) {
-        return Err(invalid_params());
-    }
+    let (budget, tool_path) = asked(params)?;
     let network = network_of(env)?;
     let source = source(tool_path.as_deref());
     let (url, headers): (&str, &[(&str, &str)]) = match source {
@@ -168,21 +101,15 @@ pub fn latest_version(
             ],
         ),
     };
-    let body = network::get(url, headers, &network, budget, USER_AGENT).map_err(failed)?;
-    let (version, published_at_ms) = read(source, &body).ok_or_else(invalid_response)?;
-    let mut answer = Map::new();
-    answer.insert("format".into(), json!(FORMAT));
-    answer.insert("version".into(), json!(0));
-    answer.insert("latest".into(), json!(version));
-    if let Some(at) = published_at_ms {
-        answer.insert("publishedAtMs".into(), json!(at));
-    }
-    answer.insert(
-        "releaseNotesUrl".into(),
-        json!(format!(
-            "https://github.com/openai/codex/releases/tag/{TAG_PREFIX}{version}"
-        )),
+    let (version, published_at_ms) =
+        fetch(url, headers, &network, budget, |body| read(source, body))?;
+    let mut answer = answer(
+        &version,
+        &format!("https://github.com/openai/codex/releases/tag/{TAG_PREFIX}{version}"),
     );
+    if let Some(at) = published_at_ms {
+        answer.insert("publishedAtMs".into(), at.into());
+    }
     Ok(Value::Object(answer))
 }
 
@@ -253,22 +180,15 @@ fn read(source: Source, body: &[u8]) -> Option<(String, Option<i64>)> {
                 .filter(|at| (1..=MAX_SAFE_INTEGER).contains(at)),
         ),
     };
-    is_version(version).then(|| (version.to_string(), published))
-}
-
-/// A version as the contract writes it: 1–64 bytes of ASCII letters,
-/// digits, `.`, `-`, `_` and `+`.
-pub fn is_version(version: &str) -> bool {
-    (1..=64).contains(&version.len())
-        && version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    code_word(version).then(|| (version.to_string(), published))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::tests::{response, Scratch, Server};
+    use crate::network::tests::{response, Server};
+    use crate::scratch::Scratch;
+    use serde_json::json;
     use std::collections::HashMap;
 
     fn code(error: &FunctionError) -> String {
@@ -319,8 +239,8 @@ mod tests {
 
     #[test]
     fn the_installation_decides_where_codex_is_looked_up() {
-        let scratch = Scratch::new("sources");
-        let root = &scratch.0;
+        let scratch = Scratch::new("codex-sources");
+        let root = &scratch;
         let write = |path: &str| {
             let path = root.join(path);
             fs::create_dir_all(path.parent().expect("parent")).expect("dir");
@@ -359,8 +279,8 @@ mod tests {
 
     #[test]
     fn each_source_answers_its_newest_version_and_release_notes() {
-        let scratch = Scratch::new("answers");
-        let root = &scratch.0;
+        let scratch = Scratch::new("codex-answers");
+        let root = &scratch;
         let cask = root.join("Caskroom/codex/0.173.0/codex");
         fs::create_dir_all(cask.parent().expect("parent")).expect("dir");
         fs::write(&cask, "").expect("write");
@@ -531,15 +451,5 @@ mod tests {
         )
         .expect_err("invalid proxy");
         assert_eq!(code(&error), "codex.latestVersion.invalidProxy");
-    }
-
-    #[test]
-    fn versions_follow_the_contract() {
-        for good in ["0.173.0", "v2.0.0-rc.1", "1.0.0+build.7", "nightly_2026"] {
-            assert!(is_version(good), "{good}");
-        }
-        for bad in ["", "1.0 beta", "1,0", "é", &"1".repeat(65)] {
-            assert!(!is_version(bad), "{bad}");
-        }
     }
 }

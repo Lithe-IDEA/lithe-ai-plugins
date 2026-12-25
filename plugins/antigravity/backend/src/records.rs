@@ -15,6 +15,7 @@ use lithe_plugin_sdk::{FunctionError, PluginError};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 
+use crate::line_range::Range;
 use crate::text::{head, label, one_line, timestamp_ms, token};
 use crate::usage::Counts;
 
@@ -34,24 +35,6 @@ const MAX_TOOL_NAME: usize = 256;
 const MAX_CALL_LABEL: usize = 1000;
 const MAX_CWD: usize = 4096;
 const MAX_TOOL_USES: usize = 1024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Range {
-    start: u64,
-    end: u64,
-}
-
-impl Range {
-    fn of(line: &Value) -> Option<Self> {
-        let start = line["offset"].as_u64()?;
-        let end = start.checked_add(line["length"].as_u64()?)?;
-        (start < end).then_some(Self { start, end })
-    }
-
-    fn json(self) -> Value {
-        json!({ "start": self.start, "end": self.end })
-    }
-}
 
 fn valid_cwd(cwd: &str) -> bool {
     !cwd.is_empty() && cwd.len() <= MAX_CWD && !cwd.chars().any(char::is_control)
@@ -773,23 +756,11 @@ fn push_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    fn scratch_dir() -> PathBuf {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "lithe-agy-records-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).expect("dir");
-        dir
-    }
+    use crate::scratch::Scratch;
 
     #[test]
     fn enriches_session_from_readonly_sqlite_and_degrades_without_it() {
-        let root = scratch_dir();
+        let root = Scratch::new("agy-records");
         let session_id = "bd211e43-ab95-4951-bbfd-17414dcf6c6a";
         let parent_id = "11111111-2222-3333-4444-555555555555";
         let db_path = root.join("conversation_summaries.db");
@@ -878,8 +849,6 @@ mod tests {
         .expect("read title");
         assert_eq!(titled.as_object().expect("object").len(), 1);
         assert_eq!(titled["items"][0]["title"], "Build Antigravity Plugin");
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

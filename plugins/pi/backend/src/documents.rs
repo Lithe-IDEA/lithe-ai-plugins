@@ -12,29 +12,19 @@
 //! it starts variables, so the manifest declares commands alone.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::io::Read as _;
-use std::path::{Path, PathBuf};
 
 use lithe_plugin_sdk::{FunctionError, PluginError};
-use serde_json::{json, Map, Value};
-use serde_yaml_ng::Value as Yaml;
+use serde_json::{json, Value};
+use serde_yaml_ng::{Mapping, Value as Yaml};
 
 use crate::configuration::{check_agent, invalid_params};
-
-/// The largest document file Core reads.
-const MAX_FILE: u64 = 1024 * 1024;
-/// The most commands a read reports.
-const MAX_REPORTED: usize = 512;
-/// The longest name of a library document, in bytes.
-const MAX_NAME_BYTES: usize = 64;
-/// The longest description listed, and the longest given whole.
-const MAX_LISTED_DESCRIPTION: usize = 1024;
-const MAX_DESCRIPTION: usize = 8192;
-/// The longest body, in bytes.
-const MAX_BODY_BYTES: usize = 128 * 1024;
-/// The longest text of a field, in characters.
-const MAX_FIELD_CHARS: usize = 512;
+use crate::files::Failure;
+use crate::library_documents::{
+    body_ok, document_name, entry, field_line, put_body, put_description, read_listed, rewrite,
+    some_text, MAX_REPORTED,
+};
+use crate::markdown::{blocks, mapping, yaml_scalar};
+use crate::staging::Staged;
 
 /// The category the manifest declares.
 const COMMANDS: &str = "commands";
@@ -60,71 +50,19 @@ fn unreadable_file() -> FunctionError {
     )
 }
 
-fn write_failed() -> FunctionError {
+pub(crate) fn write_failed() -> FunctionError {
     refusal(
         "pi.configuration.writeFailed",
         "The staged copy could not be written.",
     )
 }
 
-/// Why a bounded read failed.
-enum Failure {
-    /// Larger than the bound, or not text.
-    Unusable,
-    /// Anything else, a directory included.
-    Unreadable,
-}
-
-/// The text of the file at `path`, following links; `None` when nothing is
-/// there.
-fn read_text(path: &Path) -> Result<Option<String>, Failure> {
-    let file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(Failure::Unreadable),
-    };
-    if !file.metadata().map_err(|_| Failure::Unreadable)?.is_file() {
-        return Err(Failure::Unreadable);
+/// Why a command file that could not be read fails the change.
+pub(crate) fn refused(failure: Failure) -> FunctionError {
+    match failure {
+        Failure::TooLarge | Failure::Invalid => invalid_file(),
+        Failure::Unreadable => unreadable_file(),
     }
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| Failure::Unreadable)?;
-    if bytes.len() as u64 > MAX_FILE {
-        return Err(Failure::Unusable);
-    }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| Failure::Unusable)
-}
-
-/// A library name: 1 to 64 bytes of lowercase ASCII letters, digits, `-`
-/// and `_`, starting and ending with a letter or digit, and no Windows
-/// device name, so it names the same file everywhere.
-fn document_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    let edge = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    let device = matches!(name, "con" | "prn" | "aux" | "nul")
-        || (name.len() == 4
-            && (name.starts_with("com") || name.starts_with("lpt"))
-            && matches!(bytes[3], b'1'..=b'9'));
-    !name.is_empty()
-        && name.len() <= MAX_NAME_BYTES
-        && bytes.first().is_some_and(edge)
-        && bytes.last().is_some_and(edge)
-        && bytes
-            .iter()
-            .all(|byte| edge(byte) || *byte == b'-' || *byte == b'_')
-        && !device
-}
-
-/// One line of a field: 1 to 512 characters without surrounding spaces or
-/// control characters.
-fn field_line(text: &str) -> bool {
-    !text.is_empty()
-        && text.trim() == text
-        && text.chars().count() <= MAX_FIELD_CHARS
-        && !text.chars().any(char::is_control)
 }
 
 // ---------------------------------------------------------------------------
@@ -158,62 +96,10 @@ fn split(text: &str) -> Split {
     }
 }
 
-/// The front matter's keys and values; `None` when Pi cannot parse it,
-/// and then loads no command from the file.
-fn mapping(front: &str) -> Option<serde_yaml_ng::Mapping> {
-    if front.trim().is_empty() {
-        return Some(serde_yaml_ng::Mapping::new());
-    }
-    match serde_yaml_ng::from_str::<Yaml>(front).ok()? {
-        Yaml::Mapping(mapping) => Some(mapping),
-        Yaml::Null => Some(serde_yaml_ng::Mapping::new()),
-        _ => None,
-    }
-}
-
-/// The text of a YAML scalar as Pi reads it back: plain when YAML gives the
-/// same string back, otherwise double-quoted.
-fn yaml_scalar(text: &str) -> String {
-    let plain = !text.is_empty()
-        && !text.contains(['\n', '\r'])
-        && matches!(
-            serde_yaml_ng::from_str::<Yaml>(&format!("k: {text}")),
-            Ok(Yaml::Mapping(mapping)) if mapping.get("k") == Some(&Yaml::String(text.into()))
-        );
-    if plain {
-        text.to_string()
-    } else {
-        // JSON's escapes are YAML's double-quoted ones.
-        serde_json::to_string(text).unwrap_or_default()
-    }
-}
-
-/// The top-level entries of front matter text: each a key, or `None` for a
-/// comment or blank line, with its lines, the value's own lines following a
-/// key's.
-fn blocks(front: &str) -> Vec<(Option<String>, Vec<&str>)> {
-    let mut blocks: Vec<(Option<String>, Vec<&str>)> = Vec::new();
-    for line in front.lines() {
-        let top =
-            !line.is_empty() && !line.starts_with([' ', '\t', '-', '#']) && line.contains(':');
-        if top {
-            let key = line.split(':').next().unwrap_or_default().trim();
-            let key = key.trim_matches(['"', '\'']).to_string();
-            blocks.push((Some(key), vec![line]));
-        } else if line.starts_with([' ', '\t', '-']) && !blocks.is_empty() {
-            blocks.last_mut().expect("a block").1.push(line);
-        } else {
-            blocks.push((None, vec![line]));
-        }
-    }
-    blocks
-}
-
 // ---------------------------------------------------------------------------
 // Reading.
 
 /// The commands the listed files hold.
-#[derive(Default)]
 pub(crate) struct Documents {
     pub(crate) commands: Vec<Value>,
     /// Files that could not be read.
@@ -228,35 +114,21 @@ fn command(file: &str, text: &str, content: bool) -> Option<Value> {
     let parts = split(text);
     let front = match &parts.front {
         Some(front) => mapping(front)?,
-        None => serde_yaml_ng::Mapping::new(),
+        None => Mapping::new(),
     };
     let name = file.strip_suffix(".md")?;
     if !document_name(name) {
         return None;
     }
-    let mut document = Map::new();
-    document.insert("file".into(), file.into());
-    document.insert("name".into(), name.into());
     // Pi shows the body's first line when there is no description; the
     // library keeps only the one the user wrote.
-    if let Some(description) = front
+    let description = front
         .get("description")
         .and_then(Yaml::as_str)
-        .filter(|text| !text.trim().is_empty() && !text.contains('\0'))
-    {
-        let description = if content {
-            if description.chars().count() > MAX_DESCRIPTION {
-                return None;
-            }
-            description.to_string()
-        } else {
-            description.chars().take(MAX_LISTED_DESCRIPTION).collect()
-        };
-        document.insert("description".into(), description.into());
-    }
-    document.insert("origin".into(), "user".into());
+        .filter(|text| some_text(text));
+    let mut document = entry(file, name, description, content)?;
     if content {
-        if parts.body.len() > MAX_BODY_BYTES || parts.body.contains('\0') {
+        if !body_ok(&parts.body) {
             return None;
         }
         document.insert("body".into(), parts.body.clone().into());
@@ -276,47 +148,23 @@ fn command(file: &str, text: &str, content: bool) -> Option<Value> {
 /// The commands of the files `{documents: [{category, file, path}],
 /// content?}` lists.
 pub(crate) fn read(params: &Value) -> Result<Documents, FunctionError> {
-    let content = match &params["content"] {
-        Value::Null => false,
-        Value::Bool(content) => *content,
-        _ => return Err(invalid_params()),
-    };
-    let listed = match &params["documents"] {
-        Value::Null => return Ok(Documents::default()),
-        Value::Array(listed) => listed,
-        _ => return Err(invalid_params()),
-    };
-    let mut found = Documents::default();
-    for document in listed {
-        let (Some(COMMANDS), Some(file), Some(path)) = (
-            document["category"].as_str(),
-            document["file"].as_str(),
-            document["path"].as_str(),
-        ) else {
-            return Err(invalid_params());
-        };
-        let path = PathBuf::from(path);
-        if !path.is_absolute() || file.is_empty() {
-            return Err(invalid_params());
-        }
-        let text = match read_text(&path) {
-            Ok(Some(text)) => text,
-            Ok(None) => continue,
-            Err(Failure::Unusable) => {
-                found.skipped += 1;
-                continue;
+    let mut commands = Vec::new();
+    let left = read_listed(
+        params,
+        |category| (category == COMMANDS).then_some(()),
+        |(), listed| match command(listed.file, &listed.text, listed.content) {
+            Some(command) if commands.len() < MAX_REPORTED => {
+                commands.push(command);
+                true
             }
-            Err(Failure::Unreadable) => {
-                found.unreadable += 1;
-                continue;
-            }
-        };
-        match command(file, &text, content) {
-            Some(command) if found.commands.len() < MAX_REPORTED => found.commands.push(command),
-            _ => found.skipped += 1,
-        }
-    }
-    Ok(found)
+            _ => false,
+        },
+    )?;
+    Ok(Documents {
+        commands,
+        unreadable: left.unreadable,
+        skipped: left.skipped,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -340,21 +188,10 @@ impl Put {
         }
         let description = match &document["description"] {
             Value::Null => None,
-            Value::String(text)
-                if !text.trim().is_empty()
-                    && text.chars().count() <= MAX_DESCRIPTION
-                    && !text.contains('\0') =>
-            {
-                Some(text.clone())
-            }
+            Value::String(text) if put_description(text) => Some(text.clone()),
             _ => return Err(invalid_params()),
         };
-        let body = document["body"]
-            .as_str()
-            .filter(|body| {
-                !body.trim().is_empty() && body.len() <= MAX_BODY_BYTES && !body.contains('\0')
-            })
-            .ok_or_else(invalid_params)?;
+        let body = put_body(document)?;
         let argument_hint = match &document["fields"] {
             Value::Null => None,
             Value::Object(fields) => {
@@ -442,33 +279,12 @@ impl Put {
 pub(crate) fn edit(params: &Value) -> Result<Value, FunctionError> {
     check_agent(params)?;
     let document = &params["document"];
-    let (Some(COMMANDS), Some(staging), Some(exists)) = (
-        document["category"].as_str(),
-        document["staging"].as_str(),
-        document["exists"].as_bool(),
-    ) else {
-        return Err(invalid_params());
-    };
-    let staging = PathBuf::from(staging);
-    if !staging.is_absolute() {
+    if document["category"] != COMMANDS {
         return Err(invalid_params());
     }
+    let staged = Staged::of(document)?;
     let put = Put::of(&params["change"])?;
-    let old = if exists {
-        match read_text(&staging) {
-            Ok(text) => text.unwrap_or_default(),
-            Err(Failure::Unusable) => return Err(invalid_file()),
-            Err(Failure::Unreadable) => return Err(unreadable_file()),
-        }
-    } else {
-        String::new()
-    };
-    let text = put.text(&old)?;
-    let changed = text != old;
-    if changed {
-        fs::write(&staging, text).map_err(|_| write_failed())?;
-    }
-    Ok(json!({ "format": "litheAgentConfigurationEdit", "version": 0, "changed": changed }))
+    rewrite(&staged, |old| put.text(old))
 }
 
 #[cfg(test)]

@@ -4,32 +4,70 @@
 
 #![allow(clippy::result_large_err)]
 
-mod composer;
 mod configuration;
 #[cfg(test)]
 mod core_cache;
-mod images;
 mod launch;
 mod probe;
 mod providers;
 mod questions;
 mod records;
 mod session;
-mod text;
 mod translate;
 mod usage;
 
-use lithe_plugin_sdk::{Backend, Context, SdkError};
+// What this plugin shares with the others; `shared/README.md` says how.
+#[path = "../../../../shared/composer.rs"]
+mod composer;
+#[path = "../../../../shared/hooks.rs"]
+mod hooks;
+#[path = "../../../../shared/images.rs"]
+mod images;
+#[path = "../../../../shared/json_file.rs"]
+mod json_file;
+#[cfg(test)]
+#[path = "../../../../shared/testing/keys.rs"]
+mod keys;
+#[path = "../../../../shared/limits.rs"]
+mod limits;
+#[path = "../../../../shared/line_range.rs"]
+mod line_range;
+#[path = "../../../../shared/names.rs"]
+mod names;
+#[path = "../../../../shared/outbox.rs"]
+mod outbox;
+#[path = "../../../../shared/probe_answer.rs"]
+mod probe_answer;
+#[path = "../../../../shared/provider_changes.rs"]
+mod provider_changes;
+#[path = "../../../../shared/references.rs"]
+mod references;
+#[path = "../../../../shared/saved_providers.rs"]
+mod saved_providers;
+#[cfg(test)]
+#[path = "../../../../shared/testing/scratch.rs"]
+mod scratch;
+#[path = "../../../../shared/server_code.rs"]
+mod server_code;
+#[path = "../../../../shared/servers.rs"]
+mod servers;
+#[path = "../../../../shared/snapshot.rs"]
+mod snapshot;
+#[path = "../../../../shared/staging.rs"]
+mod staging;
+#[cfg(test)]
+#[path = "../../../../shared/testing/store.rs"]
+mod store;
+#[path = "../../../../shared/text.rs"]
+mod text;
+#[path = "../../../../shared/variable_tables.rs"]
+mod variable_tables;
+#[path = "../../../../shared/variables.rs"]
+mod variables;
+
+use lithe_plugin_sdk::{Backend, SdkError};
 
 use crate::session::AntigravitySession;
-
-fn note(context: &Context, code: &str, count: u64) {
-    if count > 0 {
-        let _ = context
-            .diagnostics()
-            .degraded(configuration::READ, code, Some(count));
-    }
-}
 
 fn backend() -> Result<Backend, SdkError> {
     let mut backend = Backend::new("antigravity").version(env!("CARGO_PKG_VERSION"));
@@ -45,29 +83,23 @@ fn backend() -> Result<Backend, SdkError> {
         .suppress_success_diagnostics(records::READ)?
         .function(configuration::READ, |params, context| {
             let snapshot = configuration::read(&params)?;
-            note(
-                context,
-                "configuration.unreadableFiles",
-                snapshot.unreadable,
-            );
-            note(context, "configuration.skippedItems", snapshot.skipped);
-            Ok(snapshot.answer)
+            Ok(snapshot.logged(context, "configuration.skippedItems"))
         })?
         .function(configuration::EDIT, |params, _| {
             configuration::edit(&params)
         })?
         .function(providers::READ, |params, context| {
             let creds = context.credentials();
-            providers::read(&params, Some(&creds as &dyn providers::KeyStore))
+            providers::read(&params, Some(&creds))
         })?
         .function(providers::EDIT, |params, context| {
             let creds = context.credentials();
-            providers::edit(&params, Some(&creds as &dyn providers::KeyStore))
+            providers::edit(&params, Some(&creds))
         })?
         .function(probe::FUNCTION, |params, context| {
             context.check_cancelled()?;
             let creds = context.credentials();
-            probe::probe(&params, Some(&creds as &dyn providers::KeyStore))
+            probe::probe(&params, Some(&creds))
         })?
         .on_agent_sessions(move |start, handle| {
             AntigravitySession::start(start, handle, diagnostics.clone())
@@ -125,7 +157,7 @@ mod tests {
         assert_eq!(cfg["providers"]["edit"], providers::EDIT);
         assert_eq!(cfg["providers"]["operations"], json!(providers::OPERATIONS));
         assert_eq!(cfg["providers"]["probe"], probe::FUNCTION);
-        assert_eq!(cfg["providers"]["probes"], json!(probe::PROBES));
+        assert_eq!(cfg["providers"]["probes"], json!(probe_answer::PROBES));
 
         // Verify icon files exist in the package.
         let pkg = concat!(

@@ -56,7 +56,7 @@
 use serde_json::{json, Map, Value};
 
 use crate::configuration::SETTINGS;
-use crate::providers::model_name;
+use crate::names::name_ok;
 use crate::settings::{known_level, level_name, LEVELS};
 
 /// Pi 1.8.0's built-in providers: `builtinProviders()` of pi-ai's
@@ -207,7 +207,7 @@ fn listed_model(
     model.insert("id".into(), id.into());
     if let Some(name) = field("name")
         .and_then(Value::as_str)
-        .filter(|name| model_name(name))
+        .filter(|name| name_ok(name))
     {
         model.insert("name".into(), name.into());
     }
@@ -296,7 +296,7 @@ pub fn listed(file: &Map<String, Value>, provider: &str) -> Vec<Value> {
     }
     models
         .into_iter()
-        .filter(|(id, _)| model_name(id))
+        .filter(|(id, _)| name_ok(id))
         .take(MAX_MODELS)
         .map(|(id, definition)| {
             let over = overrides

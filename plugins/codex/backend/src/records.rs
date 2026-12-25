@@ -50,6 +50,7 @@ use lithe_plugin_sdk::{FunctionError, PluginError};
 use serde_json::{json, Map, Value};
 
 use crate::launch::AGENT;
+use crate::line_range::Range;
 use crate::text::{head, one_line, timestamp_ms, token};
 use crate::usage::{self, Counts};
 
@@ -259,24 +260,7 @@ impl State {
     }
 }
 
-/// One line's place in the file.
-#[derive(Clone, Copy)]
-struct Range {
-    start: u64,
-    end: u64,
-}
-
 impl Range {
-    fn of(line: &Value) -> Option<Self> {
-        let start = line["offset"].as_u64()?;
-        let end = start.checked_add(line["length"].as_u64()?)?;
-        (start < end).then_some(Self { start, end })
-    }
-
-    fn json(self) -> Value {
-        json!({ "start": self.start, "end": self.end })
-    }
-
     /// A range the state kept.
     fn load(value: &Value) -> Option<Self> {
         let start = value["start"].as_u64()?;

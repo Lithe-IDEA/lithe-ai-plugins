@@ -27,17 +27,19 @@
 //! describes; a change that cannot keep them is refused and writes nothing.
 
 use std::fs;
-use std::path::{Path, PathBuf};
 
 use lithe_plugin_sdk::{FunctionError, PluginError};
 use serde_json::{json, Map, Value};
 
-use crate::configuration::{
-    check_agent, declared_file, invalid_params, MAX_FILE, MODELS, SETTINGS,
-};
+use crate::configuration::{check_agent, given, invalid_params, MAX_FILE, MODELS, SETTINGS};
+use crate::files::{read_text, staged_text};
+use crate::given::Given;
 use crate::jsonc::{self, json_text, Syntax};
 use crate::models;
+use crate::names::{code_word, identifier, key_ok, name_ok};
+use crate::provider_headers::environment_name;
 use crate::settings::known_level;
+use crate::staging::{providers_edited, Staged};
 
 pub const READ: &str = "pi.providers.read";
 pub const EDIT: &str = "pi.providers.edit";
@@ -62,9 +64,6 @@ const MAX_NAMES: usize = 64;
 /// window.
 const MAX_LISTED: usize = 512;
 const MAX_CONTEXT_WINDOW: u64 = 1_000_000_000;
-/// Core's limits on a key and a model name.
-const MAX_KEY: usize = 1024;
-const MAX_MODEL: usize = 128;
 /// Core's limit on an endpoint.
 const MAX_URL: usize = 2048;
 
@@ -139,15 +138,6 @@ fn unknown_provider() -> FunctionError {
 // ---------------------------------------------------------------------------
 // Names and values, checked the way Core checks them.
 
-/// A provider ID or header name: 1–128 bytes of ASCII letters, digits, `-`,
-/// `_` and `.`.
-pub(crate) fn identifier(name: &str) -> bool {
-    (1..=128).contains(&name.len())
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-}
-
 /// The presets Lithe offers when the user adds a provider: one for each basic
 /// protocol Pi speaks, by pi-ai 1.8.0's `KnownApi` names, without an address
 /// or a key, which the user gives. No vendor or relay is listed. `wire` is
@@ -175,35 +165,6 @@ fn presets() -> Vec<Value> {
     .into_iter()
     .map(|(api, name, wire)| json!({ "id": api, "name": name, "protocol": api, "wire": wire }))
     .collect()
-}
-
-/// A protocol name Pi takes as `api`: 1–64 bytes of ASCII letters, digits,
-/// `-`, `_`, `.` and `+`.
-pub(crate) fn api_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
-}
-
-/// An environment variable name: an ASCII letter or `_`, then ASCII letters,
-/// digits and `_`, at most 128 bytes.
-pub(crate) fn environment_name(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && name.len() <= 128
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
-/// A model name: 1–128 characters, no leading or trailing space, no control
-/// character.
-pub(crate) fn model_name(name: &str) -> bool {
-    name.trim() == name
-        && (1..=MAX_MODEL).contains(&name.chars().count())
-        && !name.chars().any(char::is_control)
 }
 
 /// An endpoint Lithe may show and Pi may use: `http` or `https` with a host,
@@ -249,16 +210,6 @@ fn classify(value: &str) -> (Option<&str>, bool) {
 // ---------------------------------------------------------------------------
 // Files.
 
-/// How Pi reads the file with this ID: `models.json` takes `//` comments
-/// and trailing commas, `settings.json` is strict JSON.
-fn syntax_of(id: &str) -> Syntax {
-    if id == MODELS {
-        Syntax::Models
-    } else {
-        Syntax::Json
-    }
-}
-
 /// A declared file's contents as a JSON object, read the way Pi reads the
 /// file: empty when it has no text, refused when Pi refuses it or it is not
 /// an object.
@@ -266,29 +217,21 @@ fn object_text(text: &str, syntax: Syntax) -> Result<Map<String, Value>, Functio
     jsonc::object(text, syntax).ok_or_else(invalid_file)
 }
 
-/// A file's text, empty when it does not exist.
-fn read_file(path: &Path) -> Result<String, FunctionError> {
-    match fs::metadata(path) {
-        Ok(metadata) if metadata.len() > MAX_FILE => return Err(unreadable()),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
-        Err(_) => return Err(unreadable()),
-    }
-    fs::read_to_string(path).map_err(|_| unreadable())
-}
-
 /// A declared file as a JSON object; `None` when Core did not pass the file.
 pub(crate) fn object_of(
-    params: &Value,
-    id: &str,
+    file: Option<Given>,
+    syntax: Syntax,
 ) -> Result<Option<Map<String, Value>>, FunctionError> {
-    let Some((path, exists)) = declared_file(params, id)? else {
+    let Some(file) = file else {
         return Ok(None);
     };
-    if !exists {
+    if !file.exists {
         return Ok(Some(Map::new()));
     }
-    Ok(Some(object_text(&read_file(&path)?, syntax_of(id))?))
+    let text = read_text(&file.path, MAX_FILE)
+        .map_err(|_| unreadable())?
+        .unwrap_or_default();
+    Ok(Some(object_text(&text, syntax)?))
 }
 
 // ---------------------------------------------------------------------------
@@ -309,7 +252,7 @@ fn provider_answer(id: &str, entry: &Map<String, Value>) -> Value {
     if let Some(api) = entry
         .get("api")
         .and_then(Value::as_str)
-        .filter(|api| api_name(api))
+        .filter(|api| code_word(api))
     {
         provider.insert("protocol".into(), api.into());
     }
@@ -338,7 +281,7 @@ fn provider_answer(id: &str, entry: &Map<String, Value>) -> Value {
         for id in definitions
             .iter()
             .filter_map(|definition| definition.get("id").and_then(Value::as_str))
-            .filter(|id| model_name(id))
+            .filter(|id| name_ok(id))
         {
             if ids.len() == MAX_LISTED {
                 break;
@@ -359,8 +302,9 @@ fn provider_answer(id: &str, entry: &Map<String, Value>) -> Value {
 /// in `models.json`.
 pub fn read(params: &Value) -> Result<Value, FunctionError> {
     check_agent(params)?;
-    let models_file = object_of(params, MODELS)?.unwrap_or_default();
-    let settings = object_of(params, SETTINGS)?;
+    let [_, models_file, settings_file] = given(params)?;
+    let models_file = object_of(models_file, Syntax::Models)?.unwrap_or_default();
+    let settings = object_of(settings_file, Syntax::Json)?;
 
     let providers: Vec<Value> = models_file
         .get("providers")
@@ -386,7 +330,7 @@ pub fn read(params: &Value) -> Result<Value, FunctionError> {
         let model = settings
             .get("defaultModel")
             .and_then(Value::as_str)
-            .filter(|model| model_name(model));
+            .filter(|model| name_ok(model));
         if let Some(model) = model {
             answer.insert(
                 "model".into(),
@@ -431,33 +375,24 @@ pub fn read(params: &Value) -> Result<Value, FunctionError> {
 pub fn edit(params: &Value) -> Result<Value, FunctionError> {
     check_agent(params)?;
     let file = &params["file"];
-    let (Some(id), Some(staging), Some(exists)) = (
-        file["id"].as_str(),
-        file["staging"].as_str(),
-        file["exists"].as_bool(),
-    ) else {
-        return Err(invalid_params());
-    };
-    let staging = PathBuf::from(staging);
-    if !staging.is_absolute() {
-        return Err(invalid_params());
-    }
+    let id = file["id"].as_str().ok_or_else(invalid_params)?;
+    let staged = Staged::of(file)?;
     let change = &params["change"];
     let op = change["op"].as_str().ok_or_else(invalid_change)?;
-    let target = match op {
-        "addProvider" | "updateProvider" | "removeProvider" | "setProviderModels" => MODELS,
-        "setModel" | "setEffort" | "setProvider" => SETTINGS,
+    // Pi reads `//` comments and trailing commas in models.json, and
+    // settings.json as strict JSON.
+    let (target, syntax) = match op {
+        "addProvider" | "updateProvider" | "removeProvider" | "setProviderModels" => {
+            (MODELS, Syntax::Models)
+        }
+        "setModel" | "setEffort" | "setProvider" => (SETTINGS, Syntax::Json),
         _ => return Err(invalid_change()),
     };
     if id != target {
         return Err(wrong_file());
     }
-    let text = if exists {
-        read_file(&staging)?
-    } else {
-        String::new()
-    };
-    let mut root = object_text(&text, syntax_of(target))?;
+    let text = staged_text(&staged, MAX_FILE).map_err(|_| unreadable())?;
+    let mut root = object_text(&text, syntax)?;
     // What Pi read, for a models.json that is changed in place.
     let before = (target == MODELS).then(|| root.clone());
     let changed = match op {
@@ -468,7 +403,7 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
         "setModel" => {
             let model = change["model"]
                 .as_str()
-                .filter(|model| model_name(model))
+                .filter(|model| name_ok(model))
                 .ok_or_else(invalid_change)?;
             let effort = level_of(change)?;
             let mut changed = set_text(&mut root, "defaultModel", model);
@@ -496,13 +431,9 @@ pub fn edit(params: &Value) -> Result<Value, FunctionError> {
             }
             None => json_text(Value::Object(root), &text),
         };
-        fs::write(&staging, new).map_err(|_| write_failed())?;
+        fs::write(&staged.path, new).map_err(|_| write_failed())?;
     }
-    Ok(json!({
-        "format": "litheAgentProvidersEdit",
-        "version": 0,
-        "changed": changed,
-    }))
+    Ok(providers_edited(changed))
 }
 
 /// The thinking level a change gives in `effort`, if any: one Pi offers.
@@ -547,11 +478,7 @@ fn provider_of(change: &Value) -> Result<(&str, &Map<String, Value>), FunctionEr
 fn key_of(change: &Value) -> Result<Option<&str>, FunctionError> {
     match change.get("key") {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(key))
-            if (1..=MAX_KEY).contains(&key.len()) && !key.chars().any(char::is_control) =>
-        {
-            Ok(Some(key.as_str()))
-        }
+        Some(Value::String(key)) if key_ok(key) => Ok(Some(key.as_str())),
         Some(_) => Err(invalid_key()),
     }
 }
@@ -572,7 +499,7 @@ fn set_endpoint(
         }
     }
     match provider.get("protocol") {
-        Some(Value::String(api)) if api_name(api) => {
+        Some(Value::String(api)) if code_word(api) => {
             entry.insert("api".into(), api.as_str().into());
         }
         Some(_) => return Err(invalid_change()),
@@ -623,7 +550,7 @@ fn set_model(
     let Some(model) = provider.get("model") else {
         return Ok(());
     };
-    let Some(model) = model.as_str().filter(|model| model_name(model)) else {
+    let Some(model) = model.as_str().filter(|model| name_ok(model)) else {
         return Err(invalid_change());
     };
     let models = entry
@@ -680,11 +607,11 @@ fn listed_model(model: &Value) -> Result<(&str, Option<&str>, Option<u64>), Func
     let id = model
         .get("id")
         .and_then(Value::as_str)
-        .filter(|id| model_name(id))
+        .filter(|id| name_ok(id))
         .ok_or_else(invalid_change)?;
     let name = match model.get("name") {
         None => None,
-        Some(Value::String(name)) if model_name(name) => Some(name.as_str()),
+        Some(Value::String(name)) if name_ok(name) => Some(name.as_str()),
         Some(_) => return Err(invalid_change()),
     };
     let window = match model.get("contextWindow") {
@@ -775,21 +702,14 @@ fn remove_provider(root: &mut Map<String, Value>, change: &Value) -> Result<bool
 mod tests {
     use super::*;
     use crate::launch::AGENT;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::path::{Path, PathBuf};
 
     /// A scratch agent directory with `models.json` and `settings.json`.
-    struct Scratch(PathBuf);
+    struct Scratch(crate::scratch::Scratch);
 
     impl Scratch {
         fn new() -> Self {
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "lithe-pi-providers-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&dir).expect("scratch");
-            Self(dir)
+            Self(crate::scratch::Scratch::new("pi-providers"))
         }
 
         fn models(&self) -> PathBuf {
@@ -811,12 +731,6 @@ mod tests {
             edit(&json!({ "agentID": AGENT, "file": {
                 "id": id, "staging": path, "exists": path.exists(),
             }, "change": change }))
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
@@ -1107,7 +1021,7 @@ mod tests {
             let id = preset["id"].as_str().expect("id");
             assert!(identifier(id) && preset_ids.insert(id.to_string()), "{id}");
             assert!(!preset["name"].as_str().expect("name").is_empty());
-            assert!(api_name(preset["protocol"].as_str().expect("protocol")));
+            assert!(code_word(preset["protocol"].as_str().expect("protocol")));
         }
         let level = |id: &str| {
             !id.is_empty()
@@ -1130,7 +1044,7 @@ mod tests {
                     .collect();
                 assert!(listed.len() <= 512);
                 for (index, model) in listed.iter().enumerate() {
-                    assert!(model_name(model) && !listed[..index].contains(model));
+                    assert!(name_ok(model) && !listed[..index].contains(model));
                 }
             }
         }
@@ -1167,10 +1081,10 @@ mod tests {
                 ],
             );
             let id = model["id"].as_str().expect("model ID");
-            assert!(model_name(id) && !ids.contains(&id), "{id}");
+            assert!(name_ok(id) && !ids.contains(&id), "{id}");
             ids.push(id);
             if let Some(name) = model["name"].as_str() {
-                assert!(model_name(name));
+                assert!(name_ok(name));
             }
             if let Some(provider) = model["provider"].as_str() {
                 assert!(providers.contains(&provider), "{provider}");
@@ -1755,14 +1669,14 @@ mod tests {
         let mut identical = 0;
         let mut present = 0;
         let (mut comments, mut commas) = (0, 0);
-        for (id, bytes) in [(MODELS, &before.0), (SETTINGS, &before.1)] {
+        for (syntax, bytes) in [(Syntax::Models, &before.0), (Syntax::Json, &before.1)] {
             let Some(bytes) = bytes else {
                 continue;
             };
             present += 1;
             let text = String::from_utf8(bytes.clone()).expect("UTF-8");
-            let root = object_text(&text, syntax_of(id)).expect("a JSON object");
-            let written = if id == MODELS {
+            let root = object_text(&text, syntax).expect("a JSON object");
+            let written = if matches!(syntax, Syntax::Models) {
                 let (file_comments, file_commas) = jsonc::extras(&text);
                 comments += file_comments;
                 commas += file_commas;
