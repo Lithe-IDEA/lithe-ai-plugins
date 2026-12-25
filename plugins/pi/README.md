@@ -227,9 +227,10 @@ Lithe 读取服务器名、命令、参数、URL，以及 stdio 服务器 `env` 
 ```bash
 cd plugins/pi
 (cd backend && cargo test --locked && cargo clippy --all-targets --locked -- -D warnings && cargo fmt --check)
-node scripts/build-backend.mjs darwin                       # 写到 .artifacts/backend-darwin/
-node scripts/package.mjs --platforms darwin                 # 写到 dist/
-node --test --test-timeout=60000 scripts/package/*.test.mjs  # 核对 dist/ 里的每个包
+node ../../shared/scripts/build-backend.mjs darwin        # 写到 .artifacts/backend-darwin/
+node ../../shared/scripts/package.mjs --platforms darwin  # 写到 dist/
+# 核对 dist/ 里的每个包和清单
+node --test --test-timeout=60000 ../../shared/scripts/*.test.mjs scripts/package/*.test.mjs
 ```
 
 后端测试包含一个端到端的原生会话：模拟 Core 启动会话、回答 `get_state` / 模型 / 思考等级，

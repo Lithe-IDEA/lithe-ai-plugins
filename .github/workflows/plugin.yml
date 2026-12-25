@@ -60,7 +60,7 @@ jobs:
         working-directory: plugins/${{ inputs.directory }}/backend
         run: cargo test --locked
       - name: Build the backend
-        run: node scripts/build-backend.mjs ${{ matrix.platform }}
+        run: node ../../shared/scripts/build-backend.mjs ${{ matrix.platform }}
       - uses: actions/upload-artifact@v4
         with:
           name: backend-${{ matrix.platform }}
@@ -90,12 +90,12 @@ jobs:
           set -o pipefail
           if [[ -n "$TAG" ]]; then
             mkdir -p "$RUNNER_TEMP/release"
-            node scripts/package.mjs --expect-tag "$TAG" | tee "$RUNNER_TEMP/release/checksums.txt"
+            node ../../shared/scripts/package.mjs --expect-tag "$TAG" | tee "$RUNNER_TEMP/release/checksums.txt"
           else
-            node scripts/package.mjs
+            node ../../shared/scripts/package.mjs
           fi
       - name: Verify the archives
-        run: node --test --test-timeout=60000 scripts/package/*.test.mjs
+        run: node --test --test-timeout=60000 ../../shared/scripts/*.test.mjs scripts/package/*.test.mjs
       - name: Validate against Lithe Store rules
         env:
           PACKAGE: ${{ inputs.package }}

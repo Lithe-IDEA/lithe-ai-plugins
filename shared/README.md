@@ -1,9 +1,25 @@
-# 插件共用的 Rust 源文件
+# 插件共用的代码
 
-几个插件的后端都要做的事写在这里：读写 Core 传来的暂存副本、检查 MCP 服务器和钩子、回答供应商探测、
-把事件报给 Core，等等。新插件先看这里有没有，再写自己的。
+- `*.rs` 和 `testing/`：几个插件的后端都要做的事，例如读写 Core 传来的暂存副本、检查 MCP 服务器和钩子、
+  回答供应商探测、把事件报给 Core。新插件先看这里有没有，再写自己的。
+- `scripts/`：所有插件的构建和打包脚本。
 
-这里没有 `Cargo.toml`，不是单独的库。插件在 `backend/src/main.rs` 里按路径引用要用的文件，编进自己的后端：
+## 构建和打包脚本
+
+在插件目录里运行，以 `plugins/codex` 为例：
+
+```bash
+node ../../shared/scripts/build-backend.mjs darwin        # 写到 .artifacts/backend-darwin/
+node ../../shared/scripts/package.mjs --platforms darwin  # 写到 dist/
+node --test ../../shared/scripts/*.test.mjs scripts/package/*.test.mjs
+```
+
+脚本里没有插件名：插件 ID、版本和显示名称取自 `plugin.json`，压缩包和发版标签的前缀就是插件在 `plugins/` 下的目录名。
+只属于一个插件的检查写在它自己的 `scripts/package/manifest.test.mjs` 里，每个插件都要有这个文件。
+
+## Rust 源文件
+
+没有 `Cargo.toml`，不是单独的库。插件在 `backend/src/main.rs` 里按路径引用要用的文件，编进自己的后端：
 
 ```rust
 // What this plugin shares with the others; `shared/README.md` says how.
@@ -16,7 +32,7 @@ mod scratch;
 
 这样每个插件仍然用自己固定的 SDK 版本、自己的 `Cargo.lock` 单独构建和发布，也不多出一份要写进许可清单的库。
 
-## 规则
+### 规则
 
 - **只放两个以上插件用同一写法的代码。** 某个 CLI 自己的格式、命令、文案和错误码留在那个插件里。
   文件里不出现按插件名或 CLI 名走的分支；有差别的地方由调用方传参数或闭包。
@@ -26,7 +42,7 @@ mod scratch;
   它们的 CI 在 `shared/` 改动时都会运行。
 - **改了行为，用到它的插件都算改了**，发版时各自升版本。
 
-## 插件要提供的
+### 插件要提供的
 
 插件的错误码以自己的 ID 开头，所以共用文件不自己写错误，而是调用插件里固定名字的函数。用到哪个文件才需要哪些：
 

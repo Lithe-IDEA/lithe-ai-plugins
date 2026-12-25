@@ -1,13 +1,27 @@
 #!/usr/bin/env node
-// Builds the Antigravity plugin's Rust backend into .artifacts/backend-<platform>/
-// for scripts/package.mjs, along with THIRD_PARTY_LICENSES.txt.
+// Builds a plugin's backend, the Rust program in its backend/, for one platform
+// into .artifacts/backend-<platform>/, where package.mjs takes it from:
 //
-// Usage: node scripts/build-backend.mjs <darwin|windows-x64|windows-arm64>
+//   darwin          backend, a universal binary of aarch64- and x86_64-apple-darwin
+//                   joined with lipo and signed ad hoc, which Apple Silicon needs
+//                   to run it. macOS only.
+//   windows-x64     backend.exe for x86_64-pc-windows-msvc. Windows only.
+//   windows-arm64   backend.exe for aarch64-pc-windows-msvc, cross-built on x64
+//                   Windows with the MSVC ARM64 tools. Windows only.
+//
+// Next to the program it writes THIRD_PARTY_LICENSES.txt: every crate linked
+// into that platform's build, its license, and the license files it ships, read
+// from `cargo metadata`; crates only the tests use are left out. The targets
+// must be installed (`rustup target add`).
+//
+// Usage, in the plugin's directory:
+//   node ../../shared/scripts/build-backend.mjs <darwin|windows-x64|windows-arm64>
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { manifest } from "./plugin.mjs";
 
 const PLATFORMS = {
   darwin: { host: "darwin", targets: ["aarch64-apple-darwin", "x86_64-apple-darwin"], program: "backend" },
@@ -19,8 +33,8 @@ const CARGO_TIMEOUT_MS = 20 * 60_000;
 
 const platform = process.argv[2];
 const spec = PLATFORMS[platform];
-if (!spec) {
-  console.error(`usage: node scripts/build-backend.mjs <${Object.keys(PLATFORMS).join("|")}>`);
+if (!Object.hasOwn(PLATFORMS, platform)) {
+  console.error(`usage: node ../../shared/scripts/build-backend.mjs <${Object.keys(PLATFORMS).join("|")}>`);
   process.exit(2);
 }
 if (process.platform !== spec.host) {
@@ -43,6 +57,8 @@ if (built.length === 1) {
   copyFileSync(built[0], program);
 } else {
   execFileSync("lipo", ["-create", ...built, "-output", program], { stdio: "inherit", timeout: 60_000 });
+  // The linker signs only the arm64 slice. An ad-hoc signature without a
+  // timestamp covers both and is the same for the same bytes.
   execFileSync("codesign", ["--sign", "-", "--force", "--timestamp=none", program], { stdio: "inherit", timeout: 60_000 });
   execFileSync("codesign", ["--verify", "--strict", program], { stdio: "inherit", timeout: 60_000 });
 }
@@ -51,6 +67,13 @@ writeFileSync(join(output, "THIRD_PARTY_LICENSES.txt"), notices(spec.targets));
 const sha256 = createHash("sha256").update(readFileSync(program)).digest("hex");
 console.log(`.artifacts/backend-${platform}/${spec.program} ${sha256}`);
 
+/**
+ * The license notices of every crate a build for `targets` links, the backend
+ * itself left out. A crate that ships no license file, such as the plugin SDK,
+ * whose repository keeps none, is covered by the Apache License 2.0 text at
+ * the end, kept in licenses/Apache-2.0.txt beside this script: the plugin's
+ * own license is MIT and covers none of them.
+ */
 function notices(targets) {
   const crates = new Map();
   for (const target of targets) {
@@ -59,6 +82,9 @@ function notices(targets) {
     ], { cwd: BACKEND, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 5 * 60_000 }));
     const packages = new Map(metadata.packages.map((entry) => [entry.id, entry]));
     const nodes = new Map(metadata.resolve.nodes.map((node) => [node.id, node]));
+    // What the program links: normal dependencies followed from the backend.
+    // Dev-dependencies, which only the tests link, and build-script
+    // dependencies are left out.
     const linked = [metadata.resolve.root];
     for (let index = 0; index < linked.length; index += 1) {
       for (const dependency of nodes.get(linked[index]).deps) {
@@ -73,7 +99,7 @@ function notices(targets) {
   }
   const sorted = [...crates.values()].sort((a, b) => a.name.localeCompare(b.name));
   const lines = [
-    "Third-party software in the Antigravity backend",
+    `Third-party software in the ${manifest.displayName} backend`,
     "",
     "The backend program links these crates. Each line gives the crate, its",
     "version, its license and its source; the license files the crates ship follow.",
@@ -109,13 +135,13 @@ function notices(targets) {
     }
   }
   if (needsApache) {
-    const license = resolve("scripts/licenses/Apache-2.0.txt");
-    if (!existsSync(license)) throw new Error("scripts/licenses/Apache-2.0.txt, the Apache License 2.0 text, is missing");
+    const license = new URL("licenses/Apache-2.0.txt", import.meta.url);
     lines.push("", "==== Apache License 2.0 ====", "", lf(readFileSync(license, "utf8")).trimEnd());
   }
   return `${lines.join("\n")}\n`;
 }
 
+/** `text` with LF line ends, which a Windows checkout's CRLF files lack. */
 function lf(text) {
   return text.replace(/\r\n/g, "\n");
 }
