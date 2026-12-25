@@ -5,15 +5,20 @@
 //!
 //! The plugins share this file by path, since each pins a plugin SDK of its own.
 
-use lithe_plugin_sdk::{Backend, PluginChannel, SdkError};
+use lithe_plugin_sdk::{Backend, FunctionError, PluginChannel, PluginError, SdkError};
 use std::io::{self, Cursor, Read, Write};
 
 /// The extension point the plugin's manifest extends.
 pub const POINT: &str = "lithe.agentAdapter";
 
+/// Where the CLI of an agent is. Lithe tells only the plugin whose manifest
+/// lists the tool, so Lithe Agent Manager asks for it here.
+const RESOLVE_TOOL: &str = "agentAdapter.resolveTool";
+
 /// A backend whose only work is to run `backend` on every channel.
 pub fn over_channels(name: &'static str, backend: fn() -> Result<Backend, SdkError>) -> Backend {
     let mut plugin = Backend::new(name).version(env!("CARGO_PKG_VERSION"));
+    let lithe = plugin.handle().host();
     plugin.on_channel(move |channel| {
         if channel.point() == POINT {
             let messages = Messages {
@@ -24,11 +29,31 @@ pub fn over_channels(name: &'static str, backend: fn() -> Result<Backend, SdkErr
                 channel,
                 bytes: Vec::new(),
             };
-            backend()?.serve(messages, frames);
+            let mut backend = backend()?;
+            let lithe = lithe.clone();
+            backend.function(RESOLVE_TOOL, move |params, _| {
+                lithe
+                    .request("lithe/host/tools/resolve", params)
+                    .map_err(unresolved)
+            })?;
+            backend.serve(messages, frames);
         }
         Ok(())
     });
     plugin
+}
+
+/// Why Lithe names no program for a tool, as the protocol says it. The code
+/// `tool.notFound` has the user install the CLI.
+fn unresolved(refused: SdkError) -> FunctionError {
+    let reason = refused
+        .details()
+        .and_then(|details| details.get("reason")?.as_str());
+    let code = match reason {
+        Some("notFound") => "tool.notFound",
+        _ => refused.code(),
+    };
+    PluginError::new(code, refused.message()).into()
 }
 
 /// The manifest with its agents declared as Lithe Agent Manager reads them from
