@@ -1,15 +1,16 @@
-// Integration checks of the release archives, after scripts/package.mjs. They
-// check every archive dist/ holds, so a local run that packaged only darwin
-// checks that one; CI and the release package all three.
+// Checks of a plugin's release archives, after package.mjs. They check every
+// archive dist/ holds, so a local run that packaged only darwin checks that
+// one; CI and the release package all three.
+//
+// Usage, in the plugin's directory:
+//   node --test ../../shared/scripts/archives.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readdirSync } from "node:fs";
+import { relative, resolve } from "node:path";
+import { archive as archiveName, id, manifest as source } from "./plugin.mjs";
 
-const id = "io.github.lithe-idea.magpie";
-const source = JSON.parse(readFileSync(`${id}/plugin.json`, "utf8"));
-const version = source.version;
 const UNIVERSAL = 0xcafebabe;
 const CPU_X86_64 = 0x01000007;
 const CPU_ARM64 = 0x0100000c;
@@ -18,27 +19,21 @@ const archives = [
   { platform: "windows-x64", program: "bin/backend.exe", machine: 0x8664 },
   { platform: "windows-arm64", program: "bin/backend.exe", machine: 0xaa64 },
 ]
-  .map((archive) => ({ ...archive, path: resolve(`dist/magpie-${version}-${archive.platform}.zip`) }))
+  .map((archive) => ({ ...archive, path: resolve("dist", archiveName(archive.platform)) }))
   .filter((archive) => existsSync(archive.path));
+
+// The backend's tests check that the icons plugin.json names are among them.
+const packaged = readdirSync(id, { recursive: true, withFileTypes: true })
+  .filter((entry) => entry.isFile() && entry.name !== ".DS_Store")
+  .map((entry) => relative(id, resolve(entry.parentPath, entry.name)));
 
 const unzip = (archive, args) => execFileSync("unzip", [...args, archive.path], { timeout: 10_000, maxBuffer: 16 * 1024 * 1024 });
 const read = (archive, path) => execFileSync("unzip", ["-p", archive.path, `${id}/${path}`], { timeout: 10_000, maxBuffer: 16 * 1024 * 1024 });
 const entries = (archive) => unzip(archive, ["-Z1"]).toString("utf8").trim().split("\n");
 
-test("dist holds the requested archives", () => {
-  assert.ok(archives.length > 0, `no dist/magpie-${version}-*.zip; run node scripts/package.mjs`);
+test("dist holds the archives to check", () => {
+  assert.ok(archives.length > 0, `no dist/${archiveName("*")}; run node ../../shared/scripts/package.mjs`);
   if (process.env.GITHUB_ACTIONS === "true") assert.equal(archives.length, 3);
-});
-
-test("Magpie launches the installed CLI in TUI mode on each platform", () => {
-  const agent = source.agents.find((entry) => entry.id === "magpie");
-  assert.equal(agent.tool, `${id}:magpie`);
-  assert.ok(source.requiresTools.includes(agent.tool));
-  assert.deepEqual(agent.terminal.arguments, ["tui"]);
-  const tool = source.toolDefinitions.find((entry) => entry.id === agent.tool);
-  for (const [platform, path] of [["macos", "bin/magpie"], ["windows", "bin/magpie.exe"]]) {
-    assert.ok(tool.executableLayouts.some((layout) => layout.path === path && layout.platforms.includes(platform)), platform);
-  }
 });
 
 for (const archive of archives) {
@@ -69,12 +64,9 @@ for (const archive of archives) {
     assert.ok(!entries(archive).some((entry) => entry.includes("backend/") || entry.endsWith(".rs")), "no backend sources");
   });
 
-  test(`${archive.platform}: the agent's icons are in the archive, with their license`, () => {
+  test(`${archive.platform}: the package's files are in the archive, with the icons' license`, () => {
     const names = new Set(entries(archive));
-    const icon = source.agents[0].icon;
-    for (const file of [icon.path, icon.darkPath, "icons/LICENSE.txt"]) {
-      assert.ok(names.has(`${id}/${file}`), file);
-    }
+    for (const file of [...packaged, "icons/LICENSE.txt"]) assert.ok(names.has(`${id}/${file}`), file);
   });
 }
 

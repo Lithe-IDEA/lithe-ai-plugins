@@ -255,9 +255,10 @@ app-server 不列出 TUI 斜杠命令，所以不报告静态命令。
 
 ```bash
 cd backend && cargo test --locked && cargo clippy --all-targets -- -D warnings && cd ..
-node scripts/build-backend.mjs darwin          # 写到 .artifacts/backend-darwin/
-node scripts/package.mjs --platforms darwin    # CI 三个平台都打
-node --test scripts/package/*.test.mjs         # 核对 dist/ 里的每个包
+node ../../shared/scripts/build-backend.mjs darwin        # 写到 .artifacts/backend-darwin/
+node ../../shared/scripts/package.mjs --platforms darwin  # CI 三个平台都打
+# 核对 dist/ 里的每个包和清单
+node --test ../../shared/scripts/*.test.mjs scripts/package/*.test.mjs
 ```
 
 后端测试包括：
@@ -284,7 +285,7 @@ cd backend && CODEX_DIR=~/.codex cargo test real_ -- --ignored --nocapture
 
 输出 `dist/codex-<版本>-<平台>.zip` 和它们的 SHA-256。每个包带 `bin/backend`（Windows 是 `bin/backend.exe`）和列出后端所用 crate
 许可证的 `THIRD_PARTY_LICENSES.txt`；只在测试里用到的 crate 不列入。没带许可证文件的 Apache-2.0 crate（插件 SDK）
-附 `scripts/licenses/Apache-2.0.txt` 的全文。
+附 `shared/scripts/licenses/Apache-2.0.txt` 的全文。
 
 ## 功能矩阵
 

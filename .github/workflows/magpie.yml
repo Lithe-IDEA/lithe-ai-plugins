@@ -4,12 +4,14 @@ on:
   pull_request:
     paths:
       - plugins/magpie/**
+      - shared/scripts/**
       - .github/workflows/magpie.yml
       - .github/workflows/plugin.yml
   push:
     branches: [main]
     paths:
       - plugins/magpie/**
+      - shared/scripts/**
       - .github/workflows/magpie.yml
       - .github/workflows/plugin.yml
 

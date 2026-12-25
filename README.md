@@ -13,8 +13,8 @@
 > Agent tool window, hand their session records to Lithe Core, and read and edit the CLIs' own MCP server and hook
 > settings, and their model and providers, through the agent configuration contract. Each plugin builds, tests and installs on its own.
 
-插件之间互不依赖：各自的 `plugin.json`、Rust 后端和 `Cargo.lock`、打包脚本、测试、功能矩阵和截图都在自己的目录里，
-可以单独构建和安装。几个后端都要用的 Rust 代码只写一份，放在 [`shared/`](shared/README.md)，由各插件编进自己的后端。
+插件之间互不依赖：各自的 `plugin.json`、Rust 后端和 `Cargo.lock`、测试、功能矩阵和截图都在自己的目录里，
+可以单独构建和安装。几个后端都要用的 Rust 代码和所有插件的构建、打包脚本只写一份，放在 [`shared/`](shared/README.md)。
 
 Lithe 的 AI 管理界面（用量、请求、会话、资源库、模型与供应商）由宿主自己画，不认识具体的 Agent：
 
@@ -82,17 +82,19 @@ Claude Code 和 ACP 不支持运行中插入提示，仍走 SDK 的拒绝和输�
 ```bash
 cd plugins/codex
 (cd backend && cargo test --locked && cargo clippy --all-targets --locked -- -D warnings && cargo fmt --check)
-node scripts/build-backend.mjs darwin                       # 写到 .artifacts/backend-darwin/
-node scripts/package.mjs --platforms darwin                 # 写到 dist/
-node --test --test-timeout=60000 scripts/package/*.test.mjs  # 核对 dist/ 里的每个包
+node ../../shared/scripts/build-backend.mjs darwin        # 写到 .artifacts/backend-darwin/
+node ../../shared/scripts/package.mjs --platforms darwin  # 写到 dist/
+# 核对 dist/ 里的每个包和清单
+node --test --test-timeout=60000 ../../shared/scripts/*.test.mjs scripts/package/*.test.mjs
 ```
 
 ## CI
 
 [`.github/workflows/plugin.yml`](.github/workflows/plugin.yml) 为一个插件在 macOS、Windows x64、Windows ARM64 上测试和构建后端，
-再打包、核对包内容，并按 Lithe Store 的规则检查清单。`codex.yml`、`claude-code.yml`、`pi.yml`、`antigravity.yml`
-只在对应插件目录、`shared/` 或工作流本身改动时调用它。新增插件时照现有目录的结构放进 `plugins/<目录>/`，
-后端先用 `shared/` 里已有的代码，再照这些文件加一个调用工作流。
+再打包、核对包内容，并按 Lithe Store 的规则检查清单。`codex.yml`、`claude-code.yml`、`pi.yml`、`antigravity.yml` 和 `magpie.yml`
+只在对应插件目录、用到的 `shared/` 内容（Magpie 只用 `shared/scripts/`）或工作流本身改动时调用它。
+
+新增插件时照现有目录的结构放进 `plugins/<目录>/`，后端先用 `shared/` 里已有的代码，再照这些文件加一个调用工作流。
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送发版标签时运行：按标签找到插件，
 用 `plugin.yml` 测试、构建和打包，核对标签和 `plugin.json` 的版本一致，再把各平台 ZIP 和 SHA-256 发布成 GitHub Release。
@@ -100,7 +102,7 @@ node --test --test-timeout=60000 scripts/package/*.test.mjs  # 核对 dist/ 里�
 
 ## 版本
 
-版本写在每个插件的 `plugin.json` 和 `backend/Cargo.toml`，两处必须一致（`scripts/package.mjs` 会检查）。
+版本写在每个插件的 `plugin.json` 和 `backend/Cargo.toml`，两处必须一致（`shared/scripts/package.mjs` 会检查）。
 修复升修订号，加功能升次版本号。
 
 发版标签是 `<目录>-v<版本>`，例如 `codex-v0.0.1`、`claude-code-v0.0.1`、`pi-v0.0.1`。一个仓库发布多个插件，
