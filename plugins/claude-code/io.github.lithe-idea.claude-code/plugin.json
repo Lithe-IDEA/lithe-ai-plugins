@@ -280,7 +280,7 @@
         "point": "lithe.agentAdapter",
         "version": 1,
         "provider": {
-          "id": "io.github.lithe-idea.agent-manager",
+          "id": "dev.lithe.agent-manager",
           "name": "Lithe Agent Manager"
         },
         "data": {

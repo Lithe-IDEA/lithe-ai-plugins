@@ -149,7 +149,7 @@ pub fn agents_manifest(m: &Value) -> Value {
     assert_eq!(extension["version"], 1);
     assert_eq!(
         extension["provider"]["id"],
-        "io.github.lithe-idea.agent-manager"
+        "dev.lithe.agent-manager"
     );
     let data = &extension["data"];
     assert!(data.to_string().len() <= 16 * 1024);
