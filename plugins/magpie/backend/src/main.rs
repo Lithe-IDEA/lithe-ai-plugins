@@ -1,5 +1,7 @@
 //! Read-only Magpie gateway history for Lithe's converted session source.
 
+#[path = "../../../../shared/agent_adapter.rs"]
+mod agent_adapter;
 mod ledger;
 mod snapshot;
 
@@ -45,7 +47,31 @@ fn backend() -> Result<Backend, Box<SdkError>> {
 }
 
 fn main() {
-    std::process::exit(backend().map_or(1, |backend| backend.listen()));
+    let Ok(plugin) = backend() else {
+        std::process::exit(1)
+    };
+    std::process::exit(agent_adapter::listen(plugin, |host, channel| {
+        let mut adapter = backend().map_err(|err| *err)?;
+        adapter
+            .function("agentAdapter.resolveTool", move |params, _| {
+                host.host()
+                    .request("lithe/host/tools/resolve", params)
+                    .map_err(|err| {
+                        let missing = err
+                            .details()
+                            .and_then(|details| details.get("reason"))
+                            .is_some_and(|r| r == "notFound");
+                        PluginError::new(
+                            if missing { "tool.notFound" } else { err.code() },
+                            err.message(),
+                        )
+                        .into()
+                    })
+            })?
+            .suppress_success_diagnostics("agentAdapter.resolveTool")?;
+        agent_adapter::serve(adapter, channel, false);
+        Ok(())
+    }));
 }
 
 #[cfg(test)]

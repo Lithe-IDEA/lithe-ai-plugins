@@ -59,6 +59,11 @@ jobs:
         if: matrix.platform != 'windows-arm64'
         working-directory: plugins/${{ inputs.directory }}/backend
         run: cargo test --locked
+      - name: Test the SDK channel with a local CLI fixture
+        if: matrix.platform == 'darwin'
+        run: |
+          cargo build --manifest-path backend/Cargo.toml --locked -j1
+          node --test --test-concurrency=1 scripts/channel.test.mjs
       - name: Build the backend
         run: node ../../shared/scripts/build-backend.mjs ${{ matrix.platform }}
       - uses: actions/upload-artifact@v4

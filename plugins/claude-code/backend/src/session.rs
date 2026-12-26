@@ -4,8 +4,8 @@
 use std::fs;
 
 use lithe_plugin_sdk::{
-    text_with_links, AgentAttachment, AgentReference, AgentSession, AgentSessionHandle,
-    AgentSessionStart, Diagnostics, FunctionError, PluginError,
+    text_with_links, AgentAttachment, AgentReference, AgentSession, AgentSessionStart,
+    FunctionError, PluginError,
 };
 
 use crate::images::{self, Limits, Unusable};
@@ -29,8 +29,7 @@ impl ClaudeSession {
     /// control channel at once, before the user's first prompt.
     pub fn start(
         start: AgentSessionStart,
-        handle: AgentSessionHandle,
-        diagnostics: Diagnostics,
+        outbox: Outbox,
     ) -> Result<Box<dyn AgentSession>, FunctionError> {
         if start.agent_id != AGENT {
             return Err(PluginError::new(
@@ -40,7 +39,7 @@ impl ClaudeSession {
             .into());
         }
         let mut session = Self {
-            outbox: Outbox::new(handle, diagnostics),
+            outbox,
             translator: Translator::new(start.tool_commands)
                 .with_composer_items(start.composer_items),
         };

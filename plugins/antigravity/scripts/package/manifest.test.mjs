@@ -14,5 +14,5 @@ test("antigravity declares macOS/Linux/Windows layouts for agy", () => {
   assert.ok(tool.executableLayouts.some((l) => l.path === "bin/agy" && l.platforms?.includes("macos")));
   assert.ok(tool.executableLayouts.some((l) => l.path === "agy.exe" && l.platforms?.includes("windows")));
   assert.deepEqual(tool.commands, ["agy"]);
-  assert.equal(manifest.agents[0].install.url, "https://antigravity.google/docs/install?tab=cli");
+  assert.equal(manifest.pluginExtensions.extensions[0].data.agents[0].tool, tool.id);
 });

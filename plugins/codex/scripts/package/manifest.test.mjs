@@ -12,7 +12,7 @@ const claudeManifest = JSON.parse(
 );
 
 test("the session source declares a positive parser version", () => {
-  const source = codexManifest.agents.flatMap((agent) => agent.sessionSources ?? []).find((entry) => entry.id === "sessions");
+  const source = codexManifest.pluginExtensions.extensions[0].data.agents.flatMap((agent) => agent.sessionSources ?? []).find((entry) => entry.id === "sessions");
   assert.ok(Number.isInteger(source?.parserVersion) && source.parserVersion > 0);
 });
 
