@@ -7,7 +7,7 @@
 //! request, instead of leaving it waiting. Diagnostics carry only a category
 //! code, once per code and session.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, io::Write, process::ChildStdin};
 
 use lithe_plugin_sdk::{AgentSessionHandle, Diagnostics, FunctionError};
 use serde_json::Value;
@@ -37,14 +37,20 @@ impl Effects {
 
 /// One session's way to the CLI and to Core.
 pub struct Outbox {
+    input: Option<ChildStdin>,
     handle: AgentSessionHandle,
     diagnostics: Diagnostics,
     noted: HashSet<&'static str>,
 }
 
 impl Outbox {
-    pub fn new(handle: AgentSessionHandle, diagnostics: Diagnostics) -> Self {
+    pub fn new(
+        handle: AgentSessionHandle,
+        diagnostics: Diagnostics,
+        input: Option<ChildStdin>,
+    ) -> Self {
         Self {
+            input,
             handle,
             diagnostics,
             noted: HashSet::new(),
@@ -62,6 +68,13 @@ impl Outbox {
     /// Writes `lines` to the CLI. A session that already ended takes none,
     /// which is no fault.
     pub fn write(&mut self, lines: &[String]) -> Result<(), FunctionError> {
+        if let Some(input) = &mut self.input {
+            for line in lines {
+                input.write_all(line.as_bytes())?;
+                input.write_all(b"\n")?;
+            }
+            return Ok(());
+        }
         for batch in lines.chunks(BATCH) {
             if let Err(error) = self.handle.write(batch) {
                 if error.rpc_code() == Some(SESSION_GONE) {
