@@ -7,7 +7,7 @@ const id = "io.github.lithe-idea.magpie";
 const source = JSON.parse(readFileSync(`${id}/plugin.json`, "utf8"));
 
 test("Magpie launches the installed CLI in TUI mode on each platform", () => {
-  const agent = source.agents.find((entry) => entry.id === "magpie");
+  const agent = source.pluginExtensions.extensions[0].data.agents.find((entry) => entry.id === "magpie");
   assert.equal(agent.tool, `${id}:magpie`);
   assert.ok(source.requiresTools.includes(agent.tool));
   assert.deepEqual(agent.terminal.arguments, ["tui"]);

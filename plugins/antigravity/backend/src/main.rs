@@ -4,11 +4,17 @@
 
 #![allow(clippy::result_large_err)]
 
+#[path = "../../../../shared/agent_adapter.rs"]
+mod agent_adapter;
 mod configuration;
 #[cfg(test)]
 mod core_cache;
 mod launch;
+#[path = "../../../../shared/managed_cli.rs"]
+mod managed_cli;
 mod probe;
+#[path = "../../../../shared/process_tree.rs"]
+mod process_tree;
 mod providers;
 mod questions;
 mod records;
@@ -70,13 +76,21 @@ use lithe_plugin_sdk::{Backend, SdkError};
 use crate::session::AntigravitySession;
 
 fn backend() -> Result<Backend, SdkError> {
+    build(None)
+}
+
+fn build(outer: Option<lithe_plugin_sdk::BackendHandle>) -> Result<Backend, SdkError> {
     let mut backend = Backend::new("antigravity").version(env!("CARGO_PKG_VERSION"));
     let diagnostics = backend.handle().diagnostics();
+    let services = outer.clone().unwrap_or_else(|| backend.handle());
+    let editor_host = services.clone();
+    if outer.is_none() {
+        backend.function("antigravity.launch", |params, context| {
+            launch::launch(&params, Some(&context.credentials()))
+        })?;
+    }
+    let reader_host = services.clone();
     backend
-        .function("antigravity.launch", |params, context| {
-            let creds = context.credentials();
-            launch::launch(&params, Some(&creds))
-        })?
         .function(records::SCAN, |params, _| records::scan(&params))?
         .function(records::READ, |params, _| records::read(&params))?
         .suppress_success_diagnostics(records::SCAN)?
@@ -88,28 +102,36 @@ fn backend() -> Result<Backend, SdkError> {
         .function(configuration::EDIT, |params, _| {
             configuration::edit(&params)
         })?
-        .function(providers::READ, |params, context| {
-            let creds = context.credentials();
+        .function(providers::READ, move |params, _| {
+            let creds = reader_host.credentials();
             providers::read(&params, Some(&creds))
         })?
-        .function(providers::EDIT, |params, context| {
-            let creds = context.credentials();
+        .function(providers::EDIT, move |params, _| {
+            let creds = editor_host.credentials();
             providers::edit(&params, Some(&creds))
         })?
-        .function(probe::FUNCTION, |params, context| {
+        .function(probe::FUNCTION, move |params, context| {
             context.check_cancelled()?;
-            let creds = context.credentials();
+            let creds = services.credentials();
             probe::probe(&params, Some(&creds))
         })?
         .on_agent_sessions(move |start, handle| {
-            AntigravitySession::start(start, handle, diagnostics.clone())
+            AntigravitySession::start(
+                start,
+                outbox::Outbox::new(handle, diagnostics.clone(), None),
+            )
         });
     Ok(backend)
 }
 
 fn main() {
     match backend() {
-        Ok(backend) => std::process::exit(backend.listen()),
+        Ok(backend) => std::process::exit(managed_cli::listen(
+            backend,
+            build,
+            |params, host| launch::launch(params, Some(&host.credentials())),
+            AntigravitySession::start,
+        )),
         Err(_) => std::process::exit(1),
     }
 }
@@ -128,6 +150,8 @@ mod tests {
         let manifest: Value =
             serde_json::from_str(&std::fs::read_to_string(path).expect("plugin.json"))
                 .expect("JSON");
+        let package_manifest = manifest;
+        let manifest = agent_adapter::agents_manifest(&package_manifest);
 
         lithe_plugin_manifest::validate_manifest_value(manifest.clone())
             .expect("manifest must pass Core validation");
@@ -135,15 +159,7 @@ mod tests {
         let agent = &manifest["agents"][0];
         assert_eq!(agent["id"], launch::AGENT);
         assert_eq!(agent["tool"], launch::TOOL);
-        assert_eq!(agent["native"]["function"], "antigravity.launch");
-        assert_eq!(
-            agent["terminal"]["resumeArguments"],
-            json!(["--conversation", "${sessionID}"])
-        );
-        assert!(lithe_plugin_agents::is_page_url(
-            agent["install"]["url"].as_str().expect("install.url")
-        ));
-
+        assert_eq!(agent["native"]["function"], "agentAdapter.lease");
         let sources = agent["sessionSources"].as_array().expect("sources");
         assert_eq!(sources.len(), records::SOURCES.len());
         assert_eq!(sources[0]["id"], records::SOURCES[0]);
@@ -158,16 +174,5 @@ mod tests {
         assert_eq!(cfg["providers"]["operations"], json!(providers::OPERATIONS));
         assert_eq!(cfg["providers"]["probe"], probe::FUNCTION);
         assert_eq!(cfg["providers"]["probes"], json!(probe_answer::PROBES));
-
-        // Verify icon files exist in the package.
-        let pkg = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../io.github.lithe-idea.antigravity"
-        );
-        for key in ["path", "darkPath"] {
-            if let Some(file) = agent["icon"][key].as_str() {
-                assert!(std::path::Path::new(pkg).join(file).is_file(), "{file}");
-            }
-        }
     }
 }

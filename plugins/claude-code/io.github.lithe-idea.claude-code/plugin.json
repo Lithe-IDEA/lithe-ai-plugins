@@ -5,9 +5,9 @@
   "version": "0.1.0",
   "pluginAPIVersion": 0,
   "requires": {
-    "agents": 0,
     "backend": 0,
     "commandInstallers": 0,
+    "pluginExtensions": 0,
     "toolDefinitions": 1
   },
   "requiresTools": [
@@ -21,171 +21,10 @@
   },
   "repository": "https://github.com/Lithe-IDEA/lithe-ai-plugins",
   "permissions": [
-    "agents.configuration",
-    "agents.native",
-    "agents.run",
-    "agents.sessions.read",
     "backend.launch",
     "commands.install",
-    "credentials.store"
-  ],
-  "activationEvents": [
-    "onAgent:claude"
-  ],
-  "agents": [
-    {
-      "id": "claude",
-      "displayName": "Claude Code",
-      "icon": {
-        "path": "icons/claude-code.svg",
-        "mode": "original"
-      },
-      "tool": "io.github.lithe-idea.claude-code:claude",
-      "native": {
-        "function": "claude.launch",
-        "imageTypes": [
-          "image/png",
-          "image/jpeg",
-          "image/gif",
-          "image/webp"
-        ]
-      },
-      "terminal": {
-        "arguments": [],
-        "resumeArguments": ["--resume", "${sessionID}"]
-      },
-      "update": {
-        "arguments": [
-          "update"
-        ]
-      },
-      "latestVersion": {
-        "function": "claude.latestVersion"
-      },
-      "install": {
-        "url": "https://code.claude.com/docs/en/setup"
-      },
-      "sessionSources": [
-        {
-          "id": "projects",
-          "parserVersion": 1,
-          "roots": [
-            "${env:CLAUDE_CONFIG_DIR}/projects",
-            "${userHome}/.claude/projects"
-          ],
-          "include": [
-            "**/*.jsonl"
-          ],
-          "format": "jsonLines",
-          "scan": "claude.sessions.scan",
-          "read": "claude.sessions.read"
-        }
-      ],
-      "usage": { "customPrices": true, "rateLimitAlerts": true },
-      "configuration": {
-        "instructions": {
-          "roots": [
-            "${env:CLAUDE_CONFIG_DIR}/CLAUDE.md",
-            "${userHome}/.claude/CLAUDE.md"
-          ]
-        },
-        "skills": {
-          "roots": [
-            "${env:CLAUDE_CONFIG_DIR}/skills",
-            "${userHome}/.claude/skills"
-          ]
-        },
-        "files": [
-          {
-            "id": "state",
-            "roots": [
-              "${env:CLAUDE_CONFIG_DIR}/.claude.json",
-              "${userHome}/.claude.json"
-            ]
-          },
-          {
-            "id": "settings",
-            "roots": [
-              "${env:CLAUDE_CONFIG_DIR}/settings.json",
-              "${userHome}/.claude/settings.json"
-            ]
-          }
-        ],
-        "read": "claude.configuration.read",
-        "edit": "claude.configuration.edit",
-        "mcpServers": {
-          "transports": ["stdio", "http", "sse"],
-          "fields": ["environment", "headers"]
-        },
-        "hooks": {
-          "events": {
-            "turn-end": {
-              "event": "Stop"
-            },
-            "after-tool": {
-              "event": "PostToolUse",
-              "matchers": {
-                "shell": "Bash",
-                "edit": "Edit|Write"
-              }
-            },
-            "before-tool": {
-              "event": "PreToolUse",
-              "matchers": {
-                "shell": "Bash",
-                "edit": "Edit|Write"
-              }
-            },
-            "prompt-submit": {
-              "event": "UserPromptSubmit"
-            },
-            "session-start": {
-              "event": "SessionStart",
-              "matchers": {
-                "startup": "startup",
-                "resume": "resume",
-                "clear": "clear",
-                "compact": "compact",
-                "fork": "fork"
-              }
-            }
-          }
-        },
-        "subagents": {
-          "roots": ["${env:CLAUDE_CONFIG_DIR}/agents", "${userHome}/.claude/agents"],
-          "extension": "md",
-          "fields": ["model", "effort", "tools", "skills", "mcpServers"]
-        },
-        "commands": {
-          "roots": ["${env:CLAUDE_CONFIG_DIR}/commands", "${userHome}/.claude/commands"],
-          "extension": "md",
-          "fields": ["argumentHint", "model"]
-        },
-        "rules": {
-          "roots": ["${env:CLAUDE_CONFIG_DIR}/rules", "${userHome}/.claude/rules"],
-          "extension": "md",
-          "fields": ["paths"]
-        },
-        "providers": {
-          "read": "claude.providers.read",
-          "edit": "claude.providers.edit",
-          "operations": [
-            "addProvider",
-            "updateProvider",
-            "removeProvider",
-            "setProvider",
-            "setModel",
-            "setEffort",
-            "setSpeed",
-            "setModelMenu",
-            "setProviderModels"
-          ],
-          "listKeptBy": "lithe",
-          "probe": "claude.providers.probe",
-          "probes": ["fetchModels", "testConnection"]
-        }
-      }
-    }
+    "credentials.store",
+    "workspace.metadata"
   ],
   "toolDefinitions": [
     {
@@ -434,5 +273,202 @@
       "kind": "packaged",
       "path": "bin/backend"
     }
+  },
+  "pluginExtensions": {
+    "extensions": [
+      {
+        "point": "lithe.agentAdapter",
+        "version": 1,
+        "provider": {
+          "id": "io.github.lithe-idea.agent-manager",
+          "name": "Lithe Agent Manager"
+        },
+        "data": {
+          "version": "0.1.0",
+          "permissions": [
+            "agents.configuration",
+            "agents.native",
+            "agents.run",
+            "agents.sessions.read",
+            "backend.launch"
+          ],
+          "cli": {
+            "version": 1,
+            "update": false
+          },
+          "agents": [
+            {
+              "id": "claude",
+              "displayName": "Claude Code",
+              "icon": {
+                "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path fill=\"#D97757\" fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M20.998 10.949H24v3.102h-3v3.028h-1.487V20H18v-2.921h-1.487V20H15v-2.921H9V20H7.488v-2.921H6V20H4.487v-2.921H3V14.05H0V10.95h3V5h17.998v5.949zM6 10.949h1.488V8.102H6v2.847zm10.51 0H18V8.102h-1.49v2.847z\"/></svg>"
+              },
+              "tool": "io.github.lithe-idea.claude-code:claude",
+              "native": {
+                "imageTypes": [
+                  "image/png",
+                  "image/jpeg",
+                  "image/gif",
+                  "image/webp"
+                ]
+              },
+              "sessionSources": [
+                {
+                  "id": "projects",
+                  "parserVersion": 1,
+                  "roots": [
+                    "${env:CLAUDE_CONFIG_DIR}/projects",
+                    "${userHome}/.claude/projects"
+                  ],
+                  "include": [
+                    "**/*.jsonl"
+                  ],
+                  "format": "jsonLines",
+                  "scan": "claude.sessions.scan",
+                  "read": "claude.sessions.read"
+                }
+              ],
+              "usage": {
+                "customPrices": true,
+                "rateLimitAlerts": true
+              },
+              "configuration": {
+                "instructions": {
+                  "roots": [
+                    "${env:CLAUDE_CONFIG_DIR}/CLAUDE.md",
+                    "${userHome}/.claude/CLAUDE.md"
+                  ]
+                },
+                "skills": {
+                  "roots": [
+                    "${env:CLAUDE_CONFIG_DIR}/skills",
+                    "${userHome}/.claude/skills"
+                  ]
+                },
+                "files": [
+                  {
+                    "id": "state",
+                    "roots": [
+                      "${env:CLAUDE_CONFIG_DIR}/.claude.json",
+                      "${userHome}/.claude.json"
+                    ]
+                  },
+                  {
+                    "id": "settings",
+                    "roots": [
+                      "${env:CLAUDE_CONFIG_DIR}/settings.json",
+                      "${userHome}/.claude/settings.json"
+                    ]
+                  }
+                ],
+                "read": "claude.configuration.read",
+                "edit": "claude.configuration.edit",
+                "mcpServers": {
+                  "transports": [
+                    "stdio",
+                    "http",
+                    "sse"
+                  ],
+                  "fields": [
+                    "environment",
+                    "headers"
+                  ]
+                },
+                "hooks": {
+                  "events": {
+                    "turn-end": {
+                      "event": "Stop"
+                    },
+                    "after-tool": {
+                      "event": "PostToolUse",
+                      "matchers": {
+                        "shell": "Bash",
+                        "edit": "Edit|Write"
+                      }
+                    },
+                    "before-tool": {
+                      "event": "PreToolUse",
+                      "matchers": {
+                        "shell": "Bash",
+                        "edit": "Edit|Write"
+                      }
+                    },
+                    "prompt-submit": {
+                      "event": "UserPromptSubmit"
+                    },
+                    "session-start": {
+                      "event": "SessionStart",
+                      "matchers": {
+                        "startup": "startup",
+                        "resume": "resume",
+                        "clear": "clear",
+                        "compact": "compact",
+                        "fork": "fork"
+                      }
+                    }
+                  }
+                },
+                "subagents": {
+                  "roots": [
+                    "${env:CLAUDE_CONFIG_DIR}/agents",
+                    "${userHome}/.claude/agents"
+                  ],
+                  "extension": "md",
+                  "fields": [
+                    "model",
+                    "effort",
+                    "tools",
+                    "skills",
+                    "mcpServers"
+                  ]
+                },
+                "commands": {
+                  "roots": [
+                    "${env:CLAUDE_CONFIG_DIR}/commands",
+                    "${userHome}/.claude/commands"
+                  ],
+                  "extension": "md",
+                  "fields": [
+                    "argumentHint",
+                    "model"
+                  ]
+                },
+                "rules": {
+                  "roots": [
+                    "${env:CLAUDE_CONFIG_DIR}/rules",
+                    "${userHome}/.claude/rules"
+                  ],
+                  "extension": "md",
+                  "fields": [
+                    "paths"
+                  ]
+                },
+                "providers": {
+                  "read": "claude.providers.read",
+                  "edit": "claude.providers.edit",
+                  "operations": [
+                    "addProvider",
+                    "updateProvider",
+                    "removeProvider",
+                    "setProvider",
+                    "setModel",
+                    "setEffort",
+                    "setSpeed",
+                    "setModelMenu",
+                    "setProviderModels"
+                  ],
+                  "listKeptBy": "lithe",
+                  "probe": "claude.providers.probe",
+                  "probes": [
+                    "fetchModels",
+                    "testConnection"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      }
+    ]
   }
 }

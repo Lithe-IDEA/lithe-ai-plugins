@@ -3,7 +3,7 @@
 //! MCP servers, hooks and skills Claude Code is configured with, for Lithe's
 //! agent library.
 //!
-//! Core starts and stops the CLI; this backend gives its command line,
+//! The plugin starts and stops the CLI with its existing command line,
 //! translates each line it writes into session events, and turns the
 //! user's prompts and permission answers back into lines for it. The
 //! backend keeps nothing on disk: the scan state of the session files is
@@ -13,14 +13,20 @@
 // and `SdkError` by value; their size is the SDK's to choose.
 #![allow(clippy::result_large_err)]
 
+#[path = "../../../../shared/agent_adapter.rs"]
+mod agent_adapter;
 mod configuration;
 #[cfg(test)]
 mod core_cache;
 mod documents;
 mod latest_version;
 mod launch;
+#[path = "../../../../shared/managed_cli.rs"]
+mod managed_cli;
 mod models;
 mod probe;
+#[path = "../../../../shared/process_tree.rs"]
+mod process_tree;
 mod providers;
 mod records;
 mod session;
@@ -118,13 +124,21 @@ const SCAN: &str = "claude.sessions.scan";
 const READ: &str = "claude.sessions.read";
 
 fn backend() -> Result<Backend, SdkError> {
+    build(None)
+}
+
+fn build(outer: Option<lithe_plugin_sdk::BackendHandle>) -> Result<Backend, SdkError> {
     let mut backend = Backend::new("claude-code").version(env!("CARGO_PKG_VERSION"));
     let diagnostics = backend.handle().diagnostics();
+    let services = outer.clone().unwrap_or_else(|| backend.handle());
+    let editor_host = services.clone();
     // `setModelMenu` needs the extra models the latest read found.
     let editor = Arc::new(providers::Providers::default());
     let reader = editor.clone();
+    if outer.is_none() {
+        backend.function("claude.launch", |params, _| launch::launch(&params))?;
+    }
     backend
-        .function("claude.launch", |params, _| launch::launch(&params))?
         .function(SCAN, |params, _| records::scan(&params))?
         .function(READ, |params, _| records::read(&params))?
         // Core scans every changed session file and reads titles for every
@@ -139,16 +153,16 @@ fn backend() -> Result<Backend, SdkError> {
             configuration::edit(&params)
         })?
         .function(providers::READ, move |params, _| reader.read(&params))?
-        .function(providers::EDIT, move |params, context| {
-            editor.edit(&params, &context.credentials())
+        .function(providers::EDIT, move |params, _| {
+            editor.edit(&params, &editor_host.credentials())
         })?
         // Only when the user asks to list models or test a provider.
-        .function(probe::FUNCTION, |params, context| {
+        .function(probe::FUNCTION, move |params, context| {
             context.check_cancelled()?;
             probe::probe(
                 &params,
                 &|name| std::env::var(name).ok(),
-                &context.credentials(),
+                &services.credentials(),
             )
         })?
         // Core asks at most every six hours, or when the user checks.
@@ -163,14 +177,22 @@ fn backend() -> Result<Backend, SdkError> {
             Ok(found.logged(context))
         })?
         .on_agent_sessions(move |start, handle| {
-            ClaudeSession::start(start, handle, diagnostics.clone())
+            ClaudeSession::start(
+                start,
+                outbox::Outbox::new(handle, diagnostics.clone(), None),
+            )
         });
     Ok(backend)
 }
 
 fn main() {
     match backend() {
-        Ok(backend) => std::process::exit(backend.listen()),
+        Ok(backend) => std::process::exit(managed_cli::listen(
+            backend,
+            build,
+            |params, _| launch::launch(params),
+            ClaudeSession::start,
+        )),
         Err(_) => std::process::exit(1),
     }
 }
@@ -192,6 +214,8 @@ mod tests {
         let manifest: Value =
             serde_json::from_str(&std::fs::read_to_string(path).expect("plugin.json"))
                 .expect("JSON");
+        let package_manifest = manifest;
+        let manifest = agent_adapter::agents_manifest(&package_manifest);
         let mut unknown = manifest.clone();
         unknown["permissions"]
             .as_array_mut()
@@ -207,15 +231,10 @@ mod tests {
         assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
         assert_eq!(manifest["agents"][0]["id"], launch::AGENT);
         assert_eq!(manifest["agents"][0]["tool"], launch::TOOL);
-        // `claude --resume <session-id>` continues a recorded session in the
-        // terminal; Core refuses resume arguments that do not name the session.
         assert_eq!(
-            manifest["agents"][0]["terminal"]["resumeArguments"],
-            json!(["--resume", "${sessionID}"])
+            manifest["agents"][0]["native"]["function"],
+            "agentAdapter.lease"
         );
-        let mut unnamed = manifest.clone();
-        unnamed["agents"][0]["terminal"]["resumeArguments"] = json!(["--resume"]);
-        assert!(lithe_plugin_manifest::validate_manifest_value(unnamed).is_err());
         assert_eq!(
             manifest["agents"][0]["sessionSources"][0]["id"],
             records::SOURCE
@@ -294,24 +313,16 @@ mod tests {
         let mut unknown = manifest.clone();
         unknown["agents"][0]["configuration"]["rules"]["fields"] = json!(["tools"]);
         assert!(lithe_plugin_manifest::validate_manifest_value(unknown).is_err());
-        let icon = manifest["agents"][0]["icon"]["path"]
-            .as_str()
-            .expect("icon");
-        let package = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../io.github.lithe-idea.claude-code"
-        );
-        assert!(std::path::Path::new(package).join(icon).is_file(), "{icon}");
         // The installer provides the command of the agent's tool, and the
         // npm package's entry, where an installed `claude` links, is a
         // layout of that tool: a CLI installed below a prefix resolves to it.
-        let tool = manifest["toolDefinitions"]
+        let tool = package_manifest["toolDefinitions"]
             .as_array()
             .expect("tool definitions")
             .iter()
             .find(|definition| definition["id"] == launch::TOOL)
             .expect("the agent's tool");
-        let installer = &manifest["commandInstallers"][0];
+        let installer = &package_manifest["commandInstallers"][0];
         assert_eq!(installer["commands"], tool["commands"]);
         assert_eq!(installer["targets"]["managed"]["commandDirectory"], "bin");
         assert!(tool["executableLayouts"]
@@ -320,21 +331,6 @@ mod tests {
             .iter()
             .any(|layout| layout["path"]
                 == "lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"));
-        // The newest version is looked up by the function the backend
-        // serves, and the install page is one Core takes.
-        let agent = &manifest["agents"][0];
-        assert_eq!(agent["latestVersion"]["function"], latest_version::FUNCTION);
-        assert!(lithe_plugin_agents::is_page_url(
-            agent["install"]["url"].as_str().expect("install page")
-        ));
-        // This Core knows the function and the install page: a page that is
-        // not HTTPS and a function ID that is not one are refused.
-        let mut insecure = manifest.clone();
-        insecure["agents"][0]["install"]["url"] = json!("http://code.claude.com/docs/en/setup");
-        assert!(lithe_plugin_manifest::validate_manifest_value(insecure).is_err());
-        let mut unnamed = manifest.clone();
-        unnamed["agents"][0]["latestVersion"]["function"] = json!("Latest Version");
-        assert!(lithe_plugin_manifest::validate_manifest_value(unnamed).is_err());
         // The usage features Lithe offers for the agent: the user may price the agent's models and set alerts on the rate-limit windows
         // its sessions report. This Core knows the
         // declaration: one that names no feature is refused.

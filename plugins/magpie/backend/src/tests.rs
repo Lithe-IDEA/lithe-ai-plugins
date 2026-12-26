@@ -11,16 +11,19 @@ fn manifest_and_icons_match_the_backend() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../io.github.lithe-idea.magpie");
     let manifest: Value =
         serde_json::from_slice(&fs::read(package.join("plugin.json")).unwrap()).unwrap();
-    lithe_plugin_manifest::validate_manifest_value(manifest.clone()).unwrap();
-    let agent = &manifest["agents"][0];
+    let projected = agent_adapter::agents_manifest(&manifest);
+    let agent = &projected["agents"][0];
+    assert_eq!(agent["terminal"]["arguments"], json!(["tui"]));
     let source = &agent["sessionSources"][0];
     assert_eq!(source["convert"], CONVERT);
     assert_eq!(source["scan"], SCAN);
     assert_eq!(source["read"], READ);
     assert_eq!(source["paged"], true);
     assert_eq!(source["include"], json!(["usage.jsonl"]));
-    for key in ["path", "darkPath"] {
-        let svg = fs::read_to_string(package.join(agent["icon"][key].as_str().unwrap())).unwrap();
+    let icon = &manifest["pluginExtensions"]["extensions"][0]["data"]["agents"][0]["icon"];
+    for (key, file) in [("svg", "magpie.svg"), ("darkSvg", "magpie-dark.svg")] {
+        let svg = fs::read_to_string(package.join("icons").join(file)).unwrap();
+        assert_eq!(svg.trim(), icon[key]);
         assert!(svg.starts_with("<svg") && svg.contains("<path "));
     }
     backend().unwrap();

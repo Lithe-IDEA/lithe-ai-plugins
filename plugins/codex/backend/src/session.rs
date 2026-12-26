@@ -2,8 +2,8 @@
 //! asks for goes to the app server and to Core.
 
 use lithe_plugin_sdk::{
-    text_with_links, AgentAttachment, AgentReference, AgentSession, AgentSessionHandle,
-    AgentSessionStart, Diagnostics, FunctionError, PluginError,
+    text_with_links, AgentAttachment, AgentReference, AgentSession, AgentSessionStart,
+    FunctionError, PluginError,
 };
 
 use crate::launch::{self, AGENT};
@@ -20,8 +20,7 @@ impl CodexSession {
     /// at once, so the thread is ready by the user's first prompt.
     pub fn start(
         start: AgentSessionStart,
-        handle: AgentSessionHandle,
-        diagnostics: Diagnostics,
+        outbox: Outbox,
     ) -> Result<Box<dyn AgentSession>, FunctionError> {
         if start.agent_id != AGENT {
             return Err(PluginError::new(
@@ -42,7 +41,7 @@ impl CodexSession {
             .into());
         }
         let mut session = Self {
-            outbox: Outbox::new(handle, diagnostics),
+            outbox,
             translator: Translator::new(&start.cwd, start.resume.as_deref())
                 .with_tool_commands(start.tool_commands)
                 .with_composer_items(start.composer_items),

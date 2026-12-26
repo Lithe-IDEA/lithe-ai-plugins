@@ -3,7 +3,7 @@
 
 use lithe_plugin_sdk::{
     text_with_links, AgentAttachment, AgentQuestionAnswer, AgentReference, AgentSession,
-    AgentSessionHandle, AgentSessionStart, Diagnostics, FunctionError, PluginError,
+    AgentSessionStart, FunctionError, PluginError,
 };
 use serde_json::json;
 
@@ -24,8 +24,7 @@ impl PiSession {
     /// first prompt.
     pub fn start(
         start: AgentSessionStart,
-        handle: AgentSessionHandle,
-        diagnostics: Diagnostics,
+        outbox: Outbox,
     ) -> Result<Box<dyn AgentSession>, FunctionError> {
         if start.agent_id != AGENT {
             return Err(PluginError::new(
@@ -46,7 +45,7 @@ impl PiSession {
             .into());
         }
         let mut session = Self {
-            outbox: Outbox::new(handle, diagnostics),
+            outbox,
             translator: Translator::new(&start.cwd)
                 .with_tool_commands(start.tool_commands)
                 .with_composer_items(start.composer_items),

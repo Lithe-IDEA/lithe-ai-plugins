@@ -2,7 +2,7 @@
 //! as Lithe usage records, and the MCP servers Pi is configured with, for
 //! Lithe's agent library.
 //!
-//! Core starts and stops `pi --mode rpc`; this backend gives its command
+//! The plugin starts and stops `pi --mode rpc` with its existing command
 //! line, translates each line it writes into session events, and turns the
 //! user's prompts, dialogs and setting picks back into lines for it. The
 //! backend keeps nothing on disk: the scan state of the session files is
@@ -12,6 +12,8 @@
 // and `SdkError` by value; their size is the SDK's to choose.
 #![allow(clippy::result_large_err)]
 
+#[path = "../../../../shared/agent_adapter.rs"]
+mod agent_adapter;
 mod configuration;
 #[cfg(test)]
 mod core_cache;
@@ -19,8 +21,12 @@ mod documents;
 mod jsonc;
 mod latest_version;
 mod launch;
+#[path = "../../../../shared/managed_cli.rs"]
+mod managed_cli;
 mod models;
 mod probe;
+#[path = "../../../../shared/process_tree.rs"]
+mod process_tree;
 mod providers;
 mod records;
 mod session;
@@ -90,10 +96,16 @@ use lithe_plugin_sdk::{Backend, SdkError};
 use crate::session::PiSession;
 
 fn backend() -> Result<Backend, SdkError> {
+    build(None)
+}
+
+fn build(outer: Option<lithe_plugin_sdk::BackendHandle>) -> Result<Backend, SdkError> {
     let mut backend = Backend::new("pi").version(env!("CARGO_PKG_VERSION"));
     let diagnostics = backend.handle().diagnostics();
+    if outer.is_none() {
+        backend.function("pi.launch", |params, _| launch::launch(&params))?;
+    }
     backend
-        .function("pi.launch", |params, _| launch::launch(&params))?
         .function(records::SCAN, |params, _| records::scan(&params))?
         .function(records::READ, |params, _| records::read(&params))?
         // Core scans every changed session file and reads titles for every
@@ -126,14 +138,22 @@ fn backend() -> Result<Backend, SdkError> {
             Ok(found.logged(context))
         })?
         .on_agent_sessions(move |start, handle| {
-            PiSession::start(start, handle, diagnostics.clone())
+            PiSession::start(
+                start,
+                outbox::Outbox::new(handle, diagnostics.clone(), None),
+            )
         });
     Ok(backend)
 }
 
 fn main() {
     match backend() {
-        Ok(backend) => std::process::exit(backend.listen()),
+        Ok(backend) => std::process::exit(managed_cli::listen(
+            backend,
+            build,
+            |params, _| launch::launch(params),
+            PiSession::start,
+        )),
         Err(_) => std::process::exit(1),
     }
 }
@@ -154,6 +174,8 @@ mod tests {
         let manifest: Value =
             serde_json::from_str(&std::fs::read_to_string(path).expect("plugin.json"))
                 .expect("JSON");
+        let package_manifest = manifest;
+        let manifest = agent_adapter::agents_manifest(&package_manifest);
         let mut unknown = manifest.clone();
         unknown["permissions"]
             .as_array_mut()
@@ -163,35 +185,7 @@ mod tests {
         let agent = &manifest["agents"][0];
         assert_eq!(agent["id"], launch::AGENT);
         assert_eq!(agent["tool"], launch::TOOL);
-        assert_eq!(agent["native"]["function"], "pi.launch");
-        assert_eq!(
-            agent["native"]["imageTypes"].as_array().map(Vec::len),
-            Some(4)
-        );
-        // `pi --session <id>` opens a recorded session in the terminal (Pi
-        // 1.8.0 `--help`: "Open a session by file path or full/partial ID");
-        // Core refuses resume arguments that do not name the session.
-        assert_eq!(
-            agent["terminal"]["resumeArguments"],
-            json!(["--session", "${sessionID}"])
-        );
-        let mut unnamed = manifest.clone();
-        unnamed["agents"][0]["terminal"]["resumeArguments"] = json!(["--session"]);
-        assert!(lithe_plugin_manifest::validate_manifest_value(unnamed).is_err());
-        // The newest version is looked up by the function the backend
-        // serves, and the install page is one Core takes.
-        assert_eq!(agent["latestVersion"]["function"], latest_version::FUNCTION);
-        assert!(lithe_plugin_agents::is_page_url(
-            agent["install"]["url"].as_str().expect("install page")
-        ));
-        // This Core knows the function and the install page: a page that is
-        // not HTTPS and a function ID that is not one are refused.
-        let mut insecure = manifest.clone();
-        insecure["agents"][0]["install"]["url"] = json!("http://pi.dev");
-        assert!(lithe_plugin_manifest::validate_manifest_value(insecure).is_err());
-        let mut unnamed = manifest.clone();
-        unnamed["agents"][0]["latestVersion"]["function"] = json!("Latest Version");
-        assert!(lithe_plugin_manifest::validate_manifest_value(unnamed).is_err());
+        assert_eq!(agent["native"]["function"], "agentAdapter.lease");
         let sources = agent["sessionSources"].as_array().expect("sources");
         assert_eq!(sources.len(), records::SOURCES.len());
         for (source, id) in sources.iter().zip(records::SOURCES) {
@@ -234,18 +228,13 @@ mod tests {
         assert_eq!(operations, providers::OPERATIONS);
         assert_eq!(providers["probe"], probe::FUNCTION);
         assert_eq!(providers["probes"], json!(probe_answer::PROBES));
-        let package = concat!(env!("CARGO_MANIFEST_DIR"), "/../io.github.lithe-idea.pi");
-        for key in ["path", "darkPath"] {
-            let file = agent["icon"][key].as_str().expect("icon file");
-            assert!(std::path::Path::new(package).join(file).is_file(), "{file}");
-        }
-        let tool = manifest["toolDefinitions"]
+        let tool = package_manifest["toolDefinitions"]
             .as_array()
             .expect("tool definitions")
             .iter()
             .find(|definition| definition["id"] == launch::TOOL)
             .expect("the agent's tool");
-        let installer = &manifest["commandInstallers"][0];
+        let installer = &package_manifest["commandInstallers"][0];
         assert_eq!(installer["commands"], tool["commands"]);
         assert!(installer["arguments"]
             .as_array()

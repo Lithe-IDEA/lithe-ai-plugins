@@ -19,10 +19,10 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 # Oversized prompt images are resized so one ACP JSON-RPC line stays bounded.
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
-# Same Core #300 API-45 composer/reference SDK as codex, claude-code and pi.
-lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "8cf65850a6512465c2bf415da8b8f6b09ba00517" }
+# Same Core revision as the host; includes the plugin channel SDK.
+lithe-plugin-sdk = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "4938dd35fc926ebc2534c4b6292bcc0f7af05913" }
 # Read-only lookup of agy's conversation_summaries.db for titles, workspaces and parent threads.
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 # A configuration file is written through its serializer, with the indent it had.
 serde = "1"
 # Config files are rewritten preserving key order and exact number formatting.
@@ -31,11 +31,17 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 ureq = { version = "3.5", default-features = false, features = ["native-tls", "socks-proxy"] }
 webpki-root-certs = "1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
 [dev-dependencies]
-lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "8cf65850a6512465c2bf415da8b8f6b09ba00517" }
-lithe-plugin-agents = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "8cf65850a6512465c2bf415da8b8f6b09ba00517" }
-lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "8cf65850a6512465c2bf415da8b8f6b09ba00517" }
-lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "8cf65850a6512465c2bf415da8b8f6b09ba00517" }
+lithe-agent-sessions = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "4938dd35fc926ebc2534c4b6292bcc0f7af05913" }
+lithe-plugin-agents = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "4938dd35fc926ebc2534c4b6292bcc0f7af05913" }
+lithe-plugin-manifest = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "4938dd35fc926ebc2534c4b6292bcc0f7af05913" }
+lithe-protocol = { git = "https://github.com/Lithe-IDEA/Lithe-core-rust", rev = "4938dd35fc926ebc2534c4b6292bcc0f7af05913" }
 
 [profile.release]
 strip = true
