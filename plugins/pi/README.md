@@ -191,6 +191,8 @@ Lithe 读取服务器名、命令、参数、URL，以及 stdio 服务器 `env` 
 
 ## 兼容性
 
+0.2.0 起通过 `lithe.agentAdapter` 接入 Lithe Agent Manager，需要 Lithe 桌面端 `desktop-v0.9.0` 或更新版本，并启用该模块。下面是 0.1.1 及更早版本的说明。
+
 - 插件契约 v0（`schemaVersion 0`、`pluginAPIVersion 0`）。0.1.0 的后端固定 Core `main` 的提交
   `c44c97671d414f34de684e40deca46acfac60586`，与其余三个插件相同；它含终端恢复参数和子代理线程
   （[#262](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/262)）、插件注入的模型列表与思考等级

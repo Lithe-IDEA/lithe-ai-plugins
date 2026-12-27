@@ -36,6 +36,9 @@ Lithe 的 AI 管理界面（用量、请求、会话、资源库、模型与供�
 
 ## 兼容性
 
+Codex、Claude Code、Pi 和 Antigravity 0.2.0 起通过 `lithe.agentAdapter` 接入 Lithe Agent Manager，需要 Lithe 桌面端 `desktop-v0.9.0` 或更新版本，
+并启用该模块。下面是 0.1.x 及更早版本的说明。
+
 Codex、Claude Code、Pi 和 Antigravity 都按插件契约 v0 编写，0.1.0 后端统一固定 Core `main` 的提交
 `c44c97671d414f34de684e40deca46acfac60586`（包含 [Lithe-IDEA/Lithe-core-rust#300](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/300)），
 `pluginAPIVersion: 0`、`schemaVersion: 0` 与 `requires.agents: 0` 保持不变。
