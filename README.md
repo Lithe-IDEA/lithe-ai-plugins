@@ -36,7 +36,7 @@ Lithe 的 AI 管理界面（用量、请求、会话、资源库、模型与供�
 
 ## 兼容性
 
-Codex、Claude Code、Pi 和 Antigravity 0.2.0 起通过 `lithe.agentAdapter` 接入 Lithe Agent Manager，需要 Lithe 桌面端 `desktop-v0.9.0` 或更新版本，
+Codex、Claude Code、Pi、Antigravity 和 Magpie 0.2.0 起通过 `lithe.agentAdapter` 接入 Lithe Agent Manager，需要 Lithe 桌面端 `desktop-v0.9.0` 或更新版本，
 并启用该模块。下面是 0.1.x 及更早版本的说明。
 
 Codex、Claude Code、Pi 和 Antigravity 都按插件契约 v0 编写，0.1.0 后端统一固定 Core `main` 的提交
@@ -95,7 +95,7 @@ node --test --test-timeout=60000 ../../shared/scripts/*.test.mjs scripts/package
 
 [`.github/workflows/plugin.yml`](.github/workflows/plugin.yml) 为一个插件在 macOS、Windows x64、Windows ARM64 上测试和构建后端，
 再打包、核对包内容，并按 Lithe Store 的规则检查清单。`codex.yml`、`claude-code.yml`、`pi.yml`、`antigravity.yml` 和 `magpie.yml`
-只在对应插件目录、用到的 `shared/` 内容（Magpie 只用 `shared/scripts/`）或工作流本身改动时调用它。
+只在对应插件目录、用到的 `shared/` 内容（Magpie 只用 `shared/scripts/` 和 `shared/agent_adapter.rs`）或工作流本身改动时调用它。
 
 新增插件时照现有目录的结构放进 `plugins/<目录>/`，后端先用 `shared/` 里已有的代码，再照这些文件加一个调用工作流。
 

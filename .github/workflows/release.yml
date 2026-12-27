@@ -36,7 +36,7 @@ jobs:
             claude-code-v*) directory=claude-code package=io.github.lithe-idea.claude-code name="Claude Code" min_desktop=desktop-v0.9.0 ;;
             pi-v*) directory=pi package=io.github.lithe-idea.pi name=Pi min_desktop=desktop-v0.9.0 ;;
             antigravity-v*) directory=antigravity package=io.github.lithe-idea.antigravity name=Antigravity min_desktop=desktop-v0.9.0 ;;
-            magpie-v*) directory=magpie package=io.github.lithe-idea.magpie name=Magpie min_desktop=desktop-v0.8.38 ;;
+            magpie-v*) directory=magpie package=io.github.lithe-idea.magpie name=Magpie min_desktop=desktop-v0.9.0 ;;
             *) echo "::error::$TAG names no plugin of this repository"; exit 1 ;;
           esac
           {

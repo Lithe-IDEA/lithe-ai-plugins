@@ -1,8 +1,7 @@
-//! Contract, ledger projection and snapshot regression tests.
+//! Contract, ledger projection and incremental scan tests.
 
 use super::*;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::fs;
 
 #[test]
@@ -15,10 +14,11 @@ fn manifest_and_icons_match_the_backend() {
     let agent = &projected["agents"][0];
     assert_eq!(agent["terminal"]["arguments"], json!(["tui"]));
     let source = &agent["sessionSources"][0];
-    assert_eq!(source["convert"], CONVERT);
     assert_eq!(source["scan"], SCAN);
     assert_eq!(source["read"], READ);
-    assert_eq!(source["paged"], true);
+    assert_eq!(source["parserVersion"], 2);
+    // Converted snapshots are limited to 16 MiB, so the ledger is read directly.
+    assert!(source.get("convert").is_none() && source.get("paged").is_none());
     assert_eq!(source["include"], json!(["usage.jsonl"]));
     let icon = &manifest["pluginExtensions"]["extensions"][0]["data"]["agents"][0]["icon"];
     for (key, file) in [("svg", "magpie.svg"), ("darkSvg", "magpie-dark.svg")] {
@@ -29,42 +29,51 @@ fn manifest_and_icons_match_the_backend() {
     backend().unwrap();
 }
 
-fn project(record: Value) -> Option<(String, String)> {
-    ledger::project(record.to_string().as_bytes()).unwrap()
+fn lines(content: &str) -> Value {
+    let mut offset = 0;
+    content
+        .split_inclusive('\n')
+        .map(|line| {
+            let value = json!({"offset":offset,"length":line.len(),"text":line.trim_end()});
+            offset += line.len();
+            value
+        })
+        .collect()
 }
 
-fn scan(content: &str) -> Value {
-    let mut offset = 0;
-    let mut lines = Vec::new();
-    for text in content.lines() {
-        lines.push(json!({"offset":offset,"length":text.len()+1,"text":text}));
-        offset += text.len() + 1;
-    }
-    ledger::scan(&json!({"agentID":"magpie","sourceID":"usage","lines":lines})).unwrap()
+fn scan(content: &str) -> (Value, u64) {
+    ledger::scan(&json!({"agentID":"magpie","sourceID":"usage","lines":lines(content)})).unwrap()
+}
+
+/// The session a record belongs to, if any.
+fn session(record: &Value) -> Option<String> {
+    let (result, skipped) = scan(&format!("{record}\n"));
+    assert_eq!(skipped, 0);
+    Some(result["sessions"][0]["sessionID"].as_str()?.to_owned())
 }
 
 #[test]
 fn only_named_final_requests_and_exact_native_identities() {
-    assert!(ledger::project(b"{}").is_err());
+    let t = "2026-01-01T00:00:00Z";
     assert_eq!(
-        project(json!({"t":"2026-01-01T00:00:00Z","agent":"codex","rid":"not-a-session"})),
+        session(&json!({"t":t,"agent":"codex","rid":"not-a-session"})),
         None
     );
     assert_eq!(
-        project(json!({"t":"2026-01-01T00:00:00Z","agent":"pi","session":"s","handed_on":true})),
+        session(&json!({"t":t,"agent":"pi","session":"s","handed_on":true})),
         None
     );
     let mut r = json!({"agent":"claude-cli/2.1","session":"override","native_session":"a:b",
         "t":"2026-01-01T08:00:00.123456+08:00"});
-    assert_eq!(project(r.clone()).unwrap().0, "gateway:claude:a:b");
+    assert_eq!(session(&r).unwrap(), "gateway:claude:a:b");
     r["agent"] = "codex".into();
     r["native_session"] = "".into();
-    assert_eq!(project(r.clone()).unwrap().0, "gateway:codex:override");
+    assert_eq!(session(&r).unwrap(), "gateway:codex:override");
     r["session"] = "x".repeat(242).into();
-    assert_eq!(project(r.clone()).unwrap().0.len(), 256);
+    assert_eq!(session(&r).unwrap().len(), 256);
     for bad in ["x".repeat(243), "a b".into(), "非ASCII".into()] {
         r["session"] = bad.into();
-        assert!(ledger::project(r.to_string().as_bytes()).is_err());
+        assert_eq!(scan(&r.to_string()).1, 1);
     }
 }
 
@@ -75,28 +84,20 @@ fn usage_is_not_a_transcript_and_errors_are_not_exported() {
         "in":20,"out":13,"reasoning":4,"cache_read":18,"cache_write":9,"cache_write_1h":2,
         "ms":105,"ttft_ms":8,"err":"private-error","status":499,"err_type":"agent_canceled",
         "providerAccount":"private-account","callerKeyName":"private-key","body":"private-text"});
-    let (id, row) = project(record.clone()).unwrap();
+    let first = record.to_string();
     record["rid"] = "r2".into();
     record["err_type"] = "timeout".into();
     record["cache_unknown"] = true.into();
-    let (_, second) = project(record).unwrap();
-    let header = json!(id).to_string();
-    let content = format!("{header}\n{row}\n{second}\n");
-    assert!(!content.contains("private"));
-    let result = scan(&content);
-    let session = &result["sessions"][0];
-    assert_eq!(session["sessionID"], "gateway:codex:abc");
-    assert_eq!(session["startedAtMs"], 1767225600123_i64);
-    assert_eq!(session["updatedAtMs"], 1767225600228_i64);
+    let (result, skipped) = scan(&format!("{first}\n{record}\n"));
+    assert_eq!(skipped, 0);
+    assert!(!result.to_string().contains("private"));
     assert_eq!(
-        session["titleRange"],
-        json!({"start":0,"end":header.len()+1})
+        result["sessions"],
+        json!([{"sessionID":"gateway:codex:abc","startedAtMs":1767225600123_i64,
+            "updatedAtMs":1767225600228_i64,"titleRange":{"start":0,"end":first.len()+1}}])
     );
     let call = &result["calls"][0];
-    assert_eq!(
-        call["range"],
-        json!({"start":header.len()+1,"end":header.len()+row.len()+2})
-    );
+    assert_eq!(call["range"], json!({"start":0,"end":first.len()+1}));
     assert_eq!(
         call["tokens"],
         json!({"input":20,"output":13,"reasoning":4,"cacheRead":18,"cacheWrite5m":7,"cacheWrite1h":2})
@@ -112,7 +113,7 @@ fn usage_is_not_a_transcript_and_errors_are_not_exported() {
     assert_eq!(failure["errorCategory"], "gatewayError");
     assert!(failure["tokens"].get("cacheRead").is_none());
     let mut input =
-        json!({"agentID":"magpie","sourceID":"usage","mode":"titles","items":[{"lines":[header]}]});
+        json!({"agentID":"magpie","sourceID":"usage","mode":"titles","items":[{"lines":[first]}]});
     assert_eq!(
         ledger::read(&input).unwrap(),
         json!({"items":[{"title":"Magpie · codex:abc"}]})
@@ -124,76 +125,83 @@ fn usage_is_not_a_transcript_and_errors_are_not_exported() {
     );
 }
 
-struct Fixture(std::path::PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
+#[test]
+fn interleaved_sessions_are_separated_and_bad_lines_are_only_counted() {
+    let row = |session: &str, second: u8| {
+        json!({"t":format!("2026-01-01T00:00:{second:02}Z"),"agent":"pi","session":session,"ms":10})
+            .to_string()
+    };
+    let content = [
+        row("a", 3),
+        "broken".into(),
+        row("b", 1),
+        String::new(),
+        row("a", 2),
+    ]
+    .join("\n")
+        + "\n";
+    let (result, skipped) = scan(&content);
+    assert_eq!(skipped, 1);
+    let start = 1767225600000_i64;
+    let sessions = result["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0]["sessionID"], "gateway:pi:a");
+    assert_eq!(sessions[0]["startedAtMs"], start + 2000);
+    assert_eq!(sessions[0]["updatedAtMs"], start + 3010);
+    assert_eq!(sessions[1]["sessionID"], "gateway:pi:b");
+    // Rows without a request or route ID are told apart by where they are.
+    let calls = result["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_ne!(calls[0]["key"], calls[2]["key"]);
+    assert_eq!(scan("broken\n").0["sessions"], json!([]));
 }
 
+/// Core would take the start in a later chunk for the session's own.
 #[test]
-fn paging_freezes_bytes_reuses_exact_digests_and_rejects_stale_cursors() {
-    let dir = std::env::temp_dir().join(format!("magpie-test-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    let fixture = Fixture(dir);
-    let path = fixture.0.join("usage.jsonl");
-    let mut data = String::from("invalid\n");
-    for index in 1..=5000 {
-        data.push_str(
-            &json!({"t":"2026-01-01T00:00:00Z","agent":"pi","session":"s","route_id":index,
-            "model":"m".repeat(200)})
-            .to_string(),
-        );
-        data.push('\n');
-    }
-    fs::write(&path, &data).unwrap();
-    let pages = snapshot::Pages::default();
-    let first = json!({"agentID":"magpie","sourceID":"usage","known":{},"paths":[path]});
-    let (mut page, skipped) = pages.convert(first.clone(), || Ok(())).unwrap();
-    assert_eq!(skipped, 1);
-    assert!(page["nextCursor"].is_string());
-    fs::write(&path, "").unwrap();
-    let mut known = json!({});
-    let mut keys = std::collections::HashSet::new();
-    loop {
-        assert!(page.to_string().len() <= 1 << 20);
-        for file in page["files"].as_array().unwrap() {
-            let name = file["name"].as_str().unwrap();
-            let content = file["content"].as_str().unwrap();
-            assert!(content.ends_with('\n'));
-            known[name] = format!("{:x}", Sha256::digest(content)).into();
-            let result = scan(content);
-            assert!(result.to_string().len() <= 1 << 20);
-            for call in result["calls"].as_array().unwrap() {
-                assert!(keys.insert(call["key"].clone()));
-            }
+fn a_session_reports_its_start_only_in_its_first_chunk() {
+    let chunk = |session: &str, minute: u32, state: &Value| {
+        let row =
+            json!({"t":format!("2026-01-01T00:{minute:02}:00Z"),"agent":"pi","session":session});
+        let mut request =
+            json!({"agentID":"magpie","sourceID":"usage","lines":lines(&row.to_string())});
+        if !state.is_null() {
+            request["state"] = state.clone();
         }
-        let Some(cursor) = page["nextCursor"].as_str() else {
+        ledger::scan(&request).unwrap().0
+    };
+    let first = chunk("a", 1, &Value::Null);
+    assert!(first["sessions"][0]["startedAtMs"].is_i64());
+    let other = chunk("b", 2, &first["state"]);
+    assert!(other["sessions"][0]["startedAtMs"].is_i64());
+    let again = chunk("a", 3, &other["state"]);
+    assert!(again["sessions"][0].get("startedAtMs").is_none());
+    assert!(again["sessions"][0]["updatedAtMs"].is_i64());
+    let full = Value::from("0123456789ab".repeat(9000));
+    let state = &chunk("a", 4, &full)["state"];
+    assert!(state.to_string().len() <= 64 << 10);
+    assert!(chunk("a", 5, state)["sessions"][0]
+        .get("startedAtMs")
+        .is_none());
+}
+
+/// Core hands over at most 512 KiB of the ledger at a time and takes at most
+/// 1 MiB back, also for rows with little besides what is reported.
+#[test]
+fn a_full_chunk_of_dense_rows_fits_the_result_limit() {
+    let mut content = String::new();
+    for index in 0.. {
+        let row = json!({"t":"2026-01-01T00:00:00Z","agent":"codex","provider":"openai",
+            "model":"gpt-6.3","in":12345,"out":678,"cache_read":9999,"cache_write":0,"ms":4321,
+            "status":200,"ep":"/v1/responses","route_id":index,
+            "session":"019b0000-0000-7000-8000-000000000000"});
+        let row = format!("{row}\n");
+        if content.len() + row.len() > 512 << 10 {
             break;
-        };
-        let next = json!({"agentID":"magpie","sourceID":"usage","paths":[path],"cursor":cursor});
-        page = pages.convert(next.clone(), || Ok(())).unwrap().0;
-        assert!(pages.convert(next, || Ok(())).is_err());
+        }
+        content.push_str(&row);
     }
-    assert_eq!(keys.len(), 5000);
-    assert_eq!(
-        pages.convert(first.clone(), || Ok(())).unwrap().0,
-        json!({"files":[]})
-    );
-    fs::write(&path, "broken\n").unwrap();
-    assert!(pages.convert(first.clone(), || Ok(())).is_err());
-    fs::write(&path, &data).unwrap();
-    let mut repeat = first;
-    repeat["known"] = known.clone();
-    let reused = pages.convert(repeat.clone(), || Ok(())).unwrap().0;
-    let files = reused["files"].as_array().unwrap();
-    assert_eq!(files.len(), known.as_object().unwrap().len());
-    assert!(files
-        .iter()
-        .all(|f| f["unchanged"] == true && f.get("content").is_none()));
-    assert_eq!(fs::read_to_string(path).unwrap(), data);
-    assert!(matches!(
-        pages.convert(repeat, || Err(lithe_plugin_sdk::FunctionError::Cancelled)),
-        Err(lithe_plugin_sdk::FunctionError::Cancelled)
-    ));
+    let (result, skipped) = scan(&content);
+    assert_eq!(skipped, 0);
+    let size = result.to_string().len();
+    assert!(size < 1 << 20, "{size} bytes");
 }

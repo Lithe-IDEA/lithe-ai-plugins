@@ -12,16 +12,9 @@ checkAdapter({
       in: 20, out: 13, served: "local", body: "private-text",
     }) + "\n";
     writeFileSync(path, ledger);
-    const page = await call("magpie.sessions.convert", { ...source, paths: [path], known: {} });
-    const { content } = page.result.files[0];
-    assert.ok(!content.includes("private-text"));
-    let offset = 0;
-    const lines = content.trimEnd().split("\n").map(text => {
-      const line = { offset, length: Buffer.byteLength(text) + 1, text };
-      offset += line.length;
-      return line;
-    });
-    const scan = await call("magpie.sessions.scan", { ...source, lines });
+    const lines = [{ offset: 0, length: Buffer.byteLength(ledger), text: ledger.trimEnd() }];
+    const scan = await call("magpie.sessions.scan", { ...source, path, lines });
+    assert.ok(!JSON.stringify(scan.result).includes("private-text"));
     assert.equal(scan.result.sessions[0].sessionID, "gateway:codex:abc");
     assert.equal(scan.result.calls[0].tokens.input, 20);
     const result = await call("magpie.sessions.read", {
