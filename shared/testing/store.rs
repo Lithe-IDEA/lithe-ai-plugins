@@ -24,7 +24,7 @@ pub struct Declared {
 
 /// Core's call of the scan function, as `agent-runtime` makes it: it asks for
 /// threads and prompt ranges.
-struct Parser<'a>(&'a [Declared]);
+struct Parser<'a>(&'static str, &'a [Declared]);
 
 /// Core's `chunk_lines`: each line's file offset, its length with the line
 /// break, and its text.
@@ -52,14 +52,14 @@ fn chunk_lines(offset: u64, bytes: &[u8]) -> Vec<Value> {
 impl SessionParser for Parser<'_> {
     fn scan(&mut self, chunk: ScanChunk<'_>) -> Result<ScanOutput, CoreError> {
         let Some(declared) = self
-            .0
+            .1
             .iter()
             .find(|declared| chunk.path.starts_with(&declared.root))
         else {
             return Err(CoreError::new(ErrorCode::InvalidRequest, "no source"));
         };
         let mut params = json!({
-            "agentID": AGENT,
+            "agentID": self.0,
             "sourceID": declared.source,
             "path": chunk.path.to_string_lossy(),
             "lines": chunk_lines(chunk.offset, chunk.bytes),
@@ -82,6 +82,16 @@ impl SessionParser for Parser<'_> {
 
 /// Syncs the files of `declared` into `store`.
 pub fn sync(store: &mut SessionStore, declared: &[Declared]) -> SyncReport {
+    sync_agent(store, AGENT, declared)
+}
+
+/// Syncs the files of `declared` into `store` as those of `agent`, one of the
+/// plugin's.
+pub fn sync_agent(
+    store: &mut SessionStore,
+    agent: &'static str,
+    declared: &[Declared],
+) -> SyncReport {
     let mut files = Vec::new();
     for directory in declared {
         let source = SessionSource {
@@ -91,7 +101,7 @@ pub fn sync(store: &mut SessionStore, declared: &[Declared]) -> SyncReport {
         files.extend(discover(&source).expect("discover").files);
     }
     store
-        .sync_agent(AGENT, &files, &mut Parser(declared))
+        .sync_agent(agent, &files, &mut Parser(agent, declared))
         .expect("sync")
 }
 

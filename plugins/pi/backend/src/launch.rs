@@ -1,5 +1,9 @@
 //! `pi.launch`: the command line of a native session.
 //!
+//! The plugin serves two agents: Pi, and Oh My Pi (`omp`), a CLI grown out of
+//! it with its own program, directories and sessions but nearly the same RPC
+//! protocol and session files. [`Cli`] says which one a request is for.
+//!
 //! Core runs the tool the user installed; the plugin only names it and gives
 //! the arguments. The session speaks Pi's RPC protocol: JSON records, one per
 //! line, on standard input and output. The session to resume is named on the
@@ -12,18 +16,55 @@ use serde_json::{json, Value};
 pub const AGENT: &str = "pi";
 /// `agents[].tool` in plugin.json.
 pub const TOOL: &str = "io.github.lithe-idea.pi:pi";
+/// `agents[].id` of Oh My Pi.
+pub const OMP_AGENT: &str = "omp";
+/// `agents[].tool` of Oh My Pi.
+pub const OMP_TOOL: &str = "io.github.lithe-idea.pi:omp";
+
+/// The CLI an agent runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cli {
+    Pi,
+    Omp,
+}
+
+impl Cli {
+    /// The CLI of agent `id`; none when this plugin has no such agent.
+    pub fn of(id: &str) -> Option<Self> {
+        match id {
+            AGENT => Some(Self::Pi),
+            OMP_AGENT => Some(Self::Omp),
+            _ => None,
+        }
+    }
+
+    /// Its name in text the user reads.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pi => "Pi",
+            Self::Omp => "Oh My Pi",
+        }
+    }
+
+    fn tool(self) -> &'static str {
+        match self {
+            Self::Pi => TOOL,
+            Self::Omp => OMP_TOOL,
+        }
+    }
+}
 
 const ARGUMENTS: &[&str] = &["--mode", "rpc"];
 
 /// Answers `{agentID, cwd, resume?}` with the tool and its arguments.
 pub fn launch(params: &Value) -> Result<Value, FunctionError> {
-    if params["agentID"] != AGENT {
+    let Some(cli) = params["agentID"].as_str().and_then(Cli::of) else {
         return Err(PluginError::new(
             "pi.launch.unknownAgent",
-            "This plugin starts only the pi agent.",
+            "This plugin starts only the pi and omp agents.",
         )
         .into());
-    }
+    };
     let mut arguments: Vec<String> = ARGUMENTS.iter().map(|a| a.to_string()).collect();
     match params.get("resume") {
         None | Some(Value::Null) => {}
@@ -39,7 +80,7 @@ pub fn launch(params: &Value) -> Result<Value, FunctionError> {
             .into())
         }
     }
-    Ok(json!({ "executable": { "kind": "tool", "tool": TOOL }, "arguments": arguments }))
+    Ok(json!({ "executable": { "kind": "tool", "tool": cli.tool() }, "arguments": arguments }))
 }
 
 /// A Pi session ID: letters, digits, `.`, `-` and `_`, starting and
@@ -65,6 +106,16 @@ mod tests {
             answer,
             json!({ "executable": { "kind": "tool", "tool": TOOL },
                 "arguments": ["--mode", "rpc"] })
+        );
+    }
+
+    #[test]
+    fn each_agent_runs_its_own_tool() {
+        let answer = launch(&json!({ "agentID": "omp", "cwd": "/w", "resume": "01a2-b" }));
+        assert_eq!(
+            answer.expect("launch"),
+            json!({ "executable": { "kind": "tool", "tool": OMP_TOOL },
+                "arguments": ["--mode", "rpc", "--session", "01a2-b"] })
         );
     }
 

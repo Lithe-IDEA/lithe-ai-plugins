@@ -24,6 +24,11 @@
 //!   asked for. Without either the kind is left out: the CLI's default type
 //!   depends on its version.
 //!
+//! A session forked off another (`--fork-session`, `/branch`) starts with a
+//! copy of the other's lines under its own `sessionId`. A copied `assistant`
+//! line keeps the session that asked for it in `requestSessionId`: that is
+//! the parent the fork reports (Claude Code 2.1.355).
+//!
 //! When Core asks for `promptRanges`, each call also names the line of the
 //! user's latest prompt in its session before it: a `user` line of the user's
 //! own words, never a tool result, a line the CLI wrote for itself or a
@@ -619,6 +624,11 @@ fn describe(
     }
     if let Some(version) = token_of(line, "version") {
         record.insert("agentVersion".into(), version.into());
+    }
+    if let Some(origin) = token_of(line, "requestSessionId")
+        .filter(|origin| kind == "assistant" && *origin != session)
+    {
+        record.insert("parentSessionID".into(), origin.into());
     }
     // Claude Code's order: the name the user gave (`/rename`), then the
     // title it generated, then the first prompt. The latest of each kind
@@ -1252,6 +1262,36 @@ mod tests {
         }
         // The CLI's interruption line is not a prompt: no span holds it.
         assert!(!answer["spans"].to_string().contains("interrupted"));
+    }
+
+    #[test]
+    fn a_fork_names_the_session_it_was_copied_from() {
+        const FORK: &str = "95031dc6-3033-40cb-a46c-1edfa3ea8ce8";
+        let reply = |id: &str, asked_by: Option<&str>| {
+            let mut line = json!({ "type": "assistant", "sessionId": FORK,
+                "timestamp": "2026-12-27T00:00:02.000Z", "requestId": id,
+                "message": { "id": id, "role": "assistant", "model": "m",
+                    "content": [{ "type": "text", "text": "ok" }], "stop_reason": "end_turn",
+                    "usage": { "input_tokens": 3, "output_tokens": 1 } } });
+            if let Some(session) = asked_by {
+                line["requestSessionId"] = json!(session);
+            }
+            line
+        };
+        let session = |lines: &[Value]| {
+            let answer = scan(&params(
+                "/h/.claude/projects/-w/s.jsonl",
+                chunk(0, lines),
+                None,
+            ))
+            .expect("scan");
+            answer["sessions"][0].clone()
+        };
+        let fork = session(&[reply("m1", Some(S)), reply("m2", None)]);
+        assert_eq!(fork["sessionID"], FORK);
+        assert_eq!(fork["parentSessionID"], S);
+        let own = session(&[reply("m1", Some(FORK)), reply("m2", None)]);
+        assert!(own.get("parentSessionID").is_none());
     }
 
     #[test]

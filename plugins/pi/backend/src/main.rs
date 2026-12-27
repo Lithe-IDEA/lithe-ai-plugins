@@ -151,6 +151,10 @@ fn main() {
         Ok(backend) => std::process::exit(managed_cli::listen(
             backend,
             build,
+            &[
+                (launch::AGENT, launch::TOOL),
+                (launch::OMP_AGENT, launch::OMP_TOOL),
+            ],
             |params, _| launch::launch(params),
             PiSession::start,
         )),
@@ -250,6 +254,16 @@ mod tests {
         let mut empty = manifest.clone();
         empty["agents"][0]["usage"] = json!({});
         assert!(lithe_plugin_manifest::validate_manifest_value(empty).is_err());
+        let omp = &manifest["agents"][1];
+        assert_eq!(omp["id"], launch::OMP_AGENT);
+        assert_eq!(omp["tool"], launch::OMP_TOOL);
+        let sources = omp["sessionSources"].as_array().expect("sources");
+        assert_eq!(sources.len(), records::OMP_SOURCES.len());
+        for (source, id) in sources.iter().zip(records::OMP_SOURCES) {
+            assert_eq!(source["id"], *id);
+            assert_eq!(source["scan"], records::SCAN);
+            assert_eq!(source["read"], records::READ);
+        }
         if let Err(rejection) = lithe_plugin_manifest::validate_manifest_value(manifest) {
             panic!("{rejection:?}");
         }

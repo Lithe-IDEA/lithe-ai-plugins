@@ -2,7 +2,7 @@
   "schemaVersion": 0,
   "id": "io.github.lithe-idea.antigravity",
   "displayName": "Antigravity",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "pluginAPIVersion": 0,
   "requires": {
     "backend": 0,
@@ -138,7 +138,7 @@
           "name": "Lithe Agent Manager"
         },
         "data": {
-          "version": "0.2.0",
+          "version": "0.3.0",
           "permissions": [
             "agents.configuration",
             "agents.native",
@@ -169,8 +169,48 @@
               "sessionSources": [
                 {
                   "id": "brain",
+                  "parserVersion": 1,
                   "roots": [
                     "${userHome}/.gemini/antigravity-cli/brain"
+                  ],
+                  "include": [
+                    "*/.system_generated/logs/transcript.jsonl"
+                  ],
+                  "format": "jsonLines",
+                  "scan": "antigravity.sessions.scan",
+                  "read": "antigravity.sessions.read"
+                },
+                {
+                  "id": "app",
+                  "parserVersion": 1,
+                  "roots": [
+                    "${userHome}/.gemini/antigravity/brain"
+                  ],
+                  "include": [
+                    "*/.system_generated/logs/transcript.jsonl"
+                  ],
+                  "format": "jsonLines",
+                  "scan": "antigravity.sessions.scan",
+                  "read": "antigravity.sessions.read"
+                },
+                {
+                  "id": "ide",
+                  "parserVersion": 1,
+                  "roots": [
+                    "${userHome}/.gemini/antigravity-ide/brain"
+                  ],
+                  "include": [
+                    "*/.system_generated/logs/transcript.jsonl"
+                  ],
+                  "format": "jsonLines",
+                  "scan": "antigravity.sessions.scan",
+                  "read": "antigravity.sessions.read"
+                },
+                {
+                  "id": "insiders",
+                  "parserVersion": 1,
+                  "roots": [
+                    "${userHome}/.gemini/antigravity-insiders/brain"
                   ],
                   "include": [
                     "*/.system_generated/logs/transcript.jsonl"

@@ -162,6 +162,7 @@ fn main() {
         Ok(backend) => std::process::exit(managed_cli::listen(
             backend,
             build,
+            &[(launch::AGENT, launch::TOOL)],
             |params, _| launch::launch(params),
             CodexSession::start,
         )),

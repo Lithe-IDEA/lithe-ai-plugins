@@ -8,7 +8,7 @@ use lithe_plugin_sdk::{
 use serde_json::json;
 
 use crate::images::{self, Limits};
-use crate::launch::{self, AGENT};
+use crate::launch::{self, Cli};
 use crate::outbox::{Effects, Outbox};
 use crate::references::prompt_text;
 use crate::translate::Translator;
@@ -26,13 +26,13 @@ impl PiSession {
         start: AgentSessionStart,
         outbox: Outbox,
     ) -> Result<Box<dyn AgentSession>, FunctionError> {
-        if start.agent_id != AGENT {
+        let Some(cli) = Cli::of(&start.agent_id) else {
             return Err(PluginError::new(
                 "pi.session.unknownAgent",
-                "This plugin translates only the pi agent.",
+                "This plugin translates only the pi and omp agents.",
             )
             .into());
-        }
+        };
         if start
             .resume
             .as_deref()
@@ -40,13 +40,13 @@ impl PiSession {
         {
             return Err(PluginError::new(
                 "pi.session.invalidResume",
-                "The session to resume is not a Pi session ID.",
+                format!("The session to resume is not a {} session ID.", cli.name()),
             )
             .into());
         }
         let mut session = Self {
             outbox,
-            translator: Translator::new(&start.cwd)
+            translator: Translator::new(cli, &start.cwd)
                 .with_tool_commands(start.tool_commands)
                 .with_composer_items(start.composer_items),
         };
@@ -97,7 +97,10 @@ impl PiSession {
     /// Tells the user which image could not go. The caller decides what the
     /// refusal ends: a prompt's turn, or nothing when a steer is refused.
     fn refuse_image(&mut self, name: &str, reason: &str) -> FunctionError {
-        let text = format!("The image {name} cannot go to Pi: {reason}.");
+        let text = format!(
+            "The image {name} cannot go to {}: {reason}.",
+            self.translator.cli().name()
+        );
         self.outbox.report(&[json!({
             "kind": "notice", "level": "error", "text": text,
             "code": "pi.prompt.imageUnreadable",
@@ -268,7 +271,7 @@ mod tests {
         let native = translated(text, &references);
         assert_eq!(native, "/skill:review\t/plan  [MCP server: docs]\n$review, $reviewer x$review 中文\u{3000}/skill:review");
         assert_eq!(translated(text, &[]), text);
-        let mut translator = crate::translate::Translator::new("/w");
+        let mut translator = crate::translate::Translator::new(Cli::Pi, "/w");
         let effects =
             translator.prompt_images(1, &native, &[("image/png".into(), "image-bytes".into())]);
         let request: Value = serde_json::from_str(&effects.writes[0]).unwrap();

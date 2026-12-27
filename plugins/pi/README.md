@@ -1,7 +1,10 @@
 # Pi 插件
 
-在 Lithe 的 Agent 工具窗口里使用 [Pi](https://pi.dev)（命令 `pi`），
-把它的会话记录交给 Lithe Core，并读写 Pi 自己的 MCP 服务器、供应商、默认模型和思考等级配置。
+在 Lithe 的 Agent 工具窗口里使用 [Pi](https://pi.dev)（命令 `pi`）和
+[Oh My Pi](https://github.com/can1357/oh-my-pi)（命令 `omp`），
+把它们的会话记录交给 Lithe Core，并读写 Pi 自己的 MCP 服务器、供应商、默认模型和思考等级配置。
+
+一个插件提供两个 Agent：装了哪个就能用哪个，在 Agent 列表、对话和用量里分别显示为 Pi 和 Oh My Pi。
 
 Pi 是一个开源的 coding agent，原生 TypeScript 实现，RPC 模式和 SDK 都在
 `@earendil-works/pi-coding-agent` 里。插件通过 Pi 的 RPC 模式（`pi --mode rpc`）与它对话：
@@ -40,7 +43,7 @@ Core 启动和回收进程，用户自己的提示、对话框回答和设置选
 | 速度 | 不适用 | Pi 没有速度设置 |
 | 模型菜单 | 不支持 | 不改 `enabledModels`（见“已知限制”） |
 | 恢复会话 | 支持 | Agent 窗口用 Pi 的会话 ID 以 `--session <id>` 重新打开；终端里运行 `pi --session <id>` |
-| 子代理线程 | 不支持 | Pi 的会话文件不记录子代理（见“已知限制”） |
+| 子代理线程 | Oh My Pi 支持 | Oh My Pi 的子代理归到启动它的会话；Pi 的会话文件不记录子代理（见“已知限制”） |
 | 提示附件 | 支持 | 图片按 base64 交给 Pi；其他文件以 `[@名称](file:///…)` 链接写进提示 |
 | 会话记录 | 支持 | 读取 `~/.pi/agent/sessions/**/*.jsonl`：标题、工作目录、消息、用量、搜索；Lithe 要提示范围时每次调用（压缩除外）另报它之前最近一句用户提示所在的行；每次调用报回复里的工具调用数（`toolUses`），`stopReason` 为 `aborted`（用户停止）的报为已取消（`cancelled`）；每次调用报用途（`purpose`），对话是 `main`，压缩和离开分支时的摘要是 `compact`，Lithe 按它分组和筛选用量 |
 | 用量统计 | 支持 | 每个 assistant 消息的 input/output/cache/reasoning 计入；工具结果自己的模型调用不计 |
@@ -79,9 +82,9 @@ Core 启动和回收进程，用户自己的提示、对话框回答和设置选
 - **不改模型菜单。** Pi 最接近菜单的是 `enabledModels`：`/scoped-models` 保存的模式（通配符、
   模糊名、`:<等级>` 后缀），对所有供应商生效，决定启动模型和 Ctrl+P 的循环。它不是 Lithe 列出的
   模型清单，写它会替换用户为其他供应商写的模式，所以不声明 `setModelMenu`。
-- **不报告子代理线程。** Pi 本身没有子代理：会话文件里只有一棵消息树，分支是同一个会话的不同
+- **Pi 不报告子代理线程。** Pi 本身没有子代理：会话文件里只有一棵消息树，分支是同一个会话的不同
   路径，不是子代理；扩展另起的 Pi 进程有自己的会话文件，不记录父会话；用量条目也没有线程 ID。
-  Lithe 要求线程时，插件不返回线程。
+  Lithe 要求线程时，插件不返回 Pi 的线程。
 - **在终端里恢复别的项目的会话会先问。** 终端恢复在会话的工作目录里运行
   `pi --session <id>`；会话属于另一个项目时，Pi 1.8.0 会先问是否复制一份到当前项目。
 - **供应商密钥只写入，不读取。** `auth.json`（Pi 的登录凭据）从不打开。`apiKey` 为
@@ -123,7 +126,28 @@ Core 启动和回收进程，用户自己的提示、对话框回答和设置选
 - **分支会话按文件顺序读。** Pi 的会话是树；会话记录按文件追加顺序扫描，切换分支后旧分支
   的消息仍会出现在历史里。搜索和统计因此可能比 Pi 自己的会话树多一点。
 
-## 配置位置
+## Oh My Pi
+
+Oh My Pi 由 Pi 分出，RPC 协议和会话文件大体相同，插件按 19.8.14 核对，处理了这些差别：
+
+- **回合结束**：以 `prompt_result` 为准；后台任务还没完时（`sessionSettled: false`）等到 `session_settled`。
+- **工具审批**：在 Lithe 里显示允许、本会话内都允许、拒绝。是否要审批由 Oh My Pi 自己的配置决定。
+- **命令和技能**：由 `available_commands_update` 推送，不需要另外询问。
+- **会话记录**：读标题、思考等级、耗时和首个令牌时间；标题生成等对话以外的调用（`model_usage`）按它自己的用途计入用量。
+- **子代理**：文件在所属会话的同名目录里，归到最外层会话，类别取 `session_init.agent`。
+- **分叉**：从别的会话分叉出来的会话报告来源会话；只是换文件继续（`continuationOf`）的不算分叉。
+
+| 内容 | 路径 |
+| --- | --- |
+| 会话 | `$PI_CODING_AGENT_DIR/sessions`、`~/.omp/agent/sessions`；另读 `~/.omp/profiles/*/agent/sessions` 和 `$XDG_DATA_HOME/omp/sessions` |
+| 指令 | `$PI_CODING_AGENT_DIR/AGENTS.md`、`~/.omp/agent/AGENTS.md` |
+| 技能 | `$PI_CODING_AGENT_DIR/skills`、`~/.omp/agent/skills` |
+
+`PI_CODING_AGENT_DIR` 对两个 CLI 都生效。两者共用一个目录时，插件按文件开头的 `title` 行分辨，各自只收自己的会话。
+Oh My Pi 的 MCP 服务器、供应商和默认模型（`mcp.json`、`models.yml`、`config.yml`）暂不在 Lithe 里管理，
+对话里可以切换它提供的模型和思考等级。插件不提供安装 Oh My Pi，请按它的说明安装。
+
+## Pi 的配置位置
 
 插件只读清单里声明的路径；每个路径按下面的顺序查找，使用存在的那个：
 
@@ -237,7 +261,8 @@ node --test --test-timeout=60000 ../../shared/scripts/*.test.mjs scripts/package
 
 后端测试包含一个端到端的原生会话：模拟 Core 启动会话、回答 `get_state` / 模型 / 思考等级，
 发提示，收到文本增量、工具事件和扩展 UI 对话框，回答权限请求，然后结束回合、切换模型。
-另有三个被忽略的测试读取本机的真实数据。`real_sessions_pass_cores_checks` 读取真实 Pi 会话；
+另有四个被忽略的测试读取本机的真实数据。`real_sessions_pass_cores_checks` 读取真实 Pi 会话，
+`real_omp_sessions_pass_cores_checks` 读取真实 Oh My Pi 会话；
 `real_configuration_lists_models_and_levels_and_changes_nothing` 读取真实的 `models.json` 和
 `settings.json`，按 Core 的规则核对模型列表和思考等级，确认密钥和请求头的值不会出现在回答里，
 原样写回的文本与原文件逐字节相同（带注释和尾逗号的 `models.json` 也一样），文件本身也没被改动；
@@ -245,6 +270,7 @@ node --test --test-timeout=60000 ../../shared/scripts/*.test.mjs scripts/package
 
 ```bash
 PI_CODING_AGENT_DIR=~/.pi/agent cargo test real_sessions -- --ignored --nocapture
+OMP_AGENT_DIR=~/.omp/agent cargo test real_omp -- --ignored --nocapture
 cargo test real_configuration -- --ignored --nocapture   # 未设 PI_CODING_AGENT_DIR 时读 ~/.pi/agent
 cargo test real_mcp -- --ignored --nocapture
 ```

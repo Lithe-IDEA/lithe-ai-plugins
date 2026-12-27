@@ -112,6 +112,176 @@ fn core_session_store_accepts_antigravity_transcripts() {
     assert_eq!(second.calls, 1);
 }
 
+const ROOT: &str = "11111111-0000-4000-8000-000000000001";
+const CHILD: &str = "11111111-0000-4000-8000-000000000002";
+const GRANDCHILD: &str = "11111111-0000-4000-8000-000000000003";
+const ORPHAN: &str = "11111111-0000-4000-8000-000000000004";
+const BRANCH: &str = "11111111-0000-4000-8000-000000000005";
+
+/// One prompt and one reply of 100 input tokens for each step.
+fn write_conversation(app: &Path, id: &str, replies: u64) {
+    let mut lines = vec![json!({
+        "step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-06T12:00:00Z",
+        "content": format!("Prompt of {id}"),
+    })];
+    for step in 1..=replies {
+        lines.push(json!({
+            "step_index": step, "type": "PLANNER_RESPONSE",
+            "created_at": format!("2026-12-06T12:00:{step:02}Z"),
+            "model": "gemini-4-neon-medium", "input_tokens": 100, "output_tokens": 10,
+            "content": "Reply",
+        }));
+    }
+    write_lines(&app.join("brain").join(id).join(TRANSCRIPT), &lines);
+}
+
+const TRANSCRIPT: &str = ".system_generated/logs/transcript.jsonl";
+
+/// `(conversation, parent, agent name)` rows of an app's database.
+fn write_summaries(app: &Path, rows: &[(&str, &str, &str)]) {
+    let db = rusqlite::Connection::open(app.join("conversation_summaries.db")).expect("db");
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT,
+            workspace_uris TEXT, parent_conversation_id TEXT, agent_name TEXT);",
+    )
+    .expect("schema");
+    for (id, parent, agent) in rows {
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, '', '', ?2, ?3)",
+            [id, parent, agent],
+        )
+        .expect("row");
+    }
+}
+
+fn listed(store: &SessionStore) -> Vec<String> {
+    let filter = SessionFilter {
+        limit: 100,
+        ..SessionFilter::default()
+    };
+    let mut ids: Vec<String> = store
+        .sessions(&filter)
+        .expect("sessions")
+        .into_iter()
+        .map(|session| session.session_id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn calls(store: &SessionStore) -> Vec<(String, Option<String>, Option<String>)> {
+    let mut calls = Vec::new();
+    store
+        .for_each_call(&CallFilter::default(), |entry| {
+            let call = entry.call;
+            calls.push((call.session_id, call.thread_id, call.purpose));
+            Ok(())
+        })
+        .expect("calls");
+    calls
+}
+
+#[test]
+fn subagents_belong_to_the_conversation_the_user_started() {
+    let scratch = Scratch::new("agy-threads");
+    let app = scratch.join("antigravity");
+    for id in [ROOT, CHILD, GRANDCHILD, ORPHAN] {
+        write_conversation(&app, id, 2);
+    }
+    write_summaries(
+        &app,
+        &[
+            (ROOT, "", ""),
+            (CHILD, ROOT, "research"),
+            (GRANDCHILD, CHILD, "two words"),
+            (ORPHAN, "11111111-0000-4000-8000-00000000dead", "research"),
+        ],
+    );
+    write_conversation(&app, BRANCH, 2);
+    rusqlite::Connection::open(app.join("conversation_summaries.db"))
+        .and_then(|db| {
+            db.execute_batch(&format!(
+                "CREATE TABLE conversation_parents (conversation_id TEXT, parent_id TEXT);
+                 INSERT INTO conversation_parents VALUES ('{BRANCH}', '{ROOT}');"
+            ))
+        })
+        .expect("branch");
+    let mut store = SessionStore::open(&scratch.join("cache")).expect("store");
+    let report = sync(&mut store, &app);
+    assert_eq!(report.files_failed, 0, "{:?}", report.failures);
+
+    // Three sessions, one the user branched off, and every call counted although their steps share numbers.
+    assert_eq!(listed(&store), [ROOT, ORPHAN, BRANCH]);
+    let calls = calls(&store);
+    assert_eq!(calls.len(), 10);
+    for (thread, session, purpose) in [
+        (None, ROOT, "main"),
+        (Some(CHILD), ROOT, "subagent"),
+        (Some(GRANDCHILD), ROOT, "subagent"),
+        (None, ORPHAN, "main"),
+        (None, BRANCH, "main"),
+    ] {
+        let of = calls
+            .iter()
+            .filter(|call| {
+                call.0 == session
+                    && call.1.as_deref() == thread
+                    && call.2.as_deref() == Some(purpose)
+            })
+            .count();
+        assert_eq!(of, 2, "{thread:?} of {session}");
+    }
+
+    let scanned = |id: &str| {
+        let transcript = app.join("brain").join(id).join(TRANSCRIPT);
+        let line = json!({ "step_index": 0, "type": "USER_INPUT",
+            "created_at": "2026-12-06T12:00:00Z", "content": "Go" })
+        .to_string();
+        records::scan(&json!({
+            "agentID": AGENT, "sourceID": "app", "path": transcript.to_string_lossy(),
+            "threads": true,
+            "lines": [{ "offset": 0, "length": line.len() + 1, "text": line }],
+        }))
+        .expect("scan")
+    };
+    let branch = scanned(BRANCH);
+    assert_eq!(branch["sessions"][0]["parentSessionID"], ROOT);
+    assert_eq!(branch["threads"], json!([]));
+    let describe = |id: &str| {
+        let answer = scanned(id);
+        assert_eq!(answer["sessions"], json!([]));
+        answer["threads"][0].clone()
+    };
+    let child = describe(CHILD);
+    assert_eq!(child["sessionID"], ROOT);
+    assert_eq!(child["kind"], "research");
+    assert!(child.get("parentThreadID").is_none());
+    assert!(child["titleRange"].is_object());
+    let grandchild = describe(GRANDCHILD);
+    assert_eq!(grandchild["parentThreadID"], CHILD);
+    // A name Core would refuse as a label is left out.
+    assert!(grandchild.get("kind").is_none());
+}
+
+#[test]
+fn a_conversation_copied_between_the_apps_counts_once() {
+    let scratch = Scratch::new("agy-copies");
+    let (app, ide) = (scratch.join("antigravity"), scratch.join("antigravity-ide"));
+    write_conversation(&app, ROOT, 3);
+    write_conversation(&ide, ROOT, 2);
+    write_conversation(&ide, CHILD, 1);
+    let declared = [("app", &app), ("ide", &ide)].map(|(source, app)| Declared {
+        source,
+        root: app.join("brain"),
+        include: TRANSCRIPTS,
+    });
+    let mut store = SessionStore::open(&scratch.join("cache")).expect("store");
+    let report = store::sync(&mut store, &declared);
+    assert_eq!(report.files_failed, 0, "{:?}", report.failures);
+    assert_eq!(listed(&store), [ROOT, CHILD]);
+    assert_eq!(calls(&store).len(), 4);
+}
+
 /// Reads this computer's real Antigravity sessions into a scratch cache and
 /// exercises `antigravity.sessions.read` on every transcript, printing only
 /// counts and error codes, never paths or text:
@@ -130,6 +300,25 @@ fn real_sessions_pass_cores_checks() {
         .iter()
         .map(|failure| format!("{:?}", failure.code))
         .collect();
+    let mut input = 0;
+    let mut counted = 0;
+    store
+        .for_each_call(&CallFilter::default(), |entry| {
+            input += entry.call.tokens.input.unwrap_or(0);
+            counted += 1;
+            Ok(())
+        })
+        .expect("calls");
+    println!(
+        "listed {} counted calls {counted} input {input}",
+        store
+            .sessions(&SessionFilter {
+                limit: 1000,
+                ..SessionFilter::default()
+            })
+            .expect("sessions")
+            .len()
+    );
     println!(
         "files {} read {} failed {} sessions {} calls {} spans {} failures {codes:?}",
         report.files_listed,

@@ -1,11 +1,24 @@
 //! Antigravity's local transcripts as Lithe usage records.
 //!
-//! Reads `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`
-//! chunks supplied by Core, and optionally enriches each session's `cwd`,
-//! `parentSessionID`, and `title` from the sibling `conversation_summaries.db`
-//! opened strictly read-only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`).
-//! If the database is absent, locked, or unreadable, scanning degrades cleanly
-//! to pure `transcript.jsonl` data.
+//! Reads `~/.gemini/<app>/brain/<id>/.system_generated/logs/transcript.jsonl`
+//! chunks supplied by Core, where `<app>` is `antigravity-cli` for the CLI,
+//! `antigravity` for the desktop app, and `antigravity-ide` or
+//! `antigravity-insiders` for its other builds. Each session's `cwd`, `title`
+//! and the conversation that started it come from the sibling
+//! `conversation_summaries.db`, opened strictly read-only
+//! (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`). If the database is
+//! absent, locked, or unreadable, scanning degrades cleanly to pure
+//! `transcript.jsonl` data.
+//!
+//! A subagent is a conversation of its own with a parent. Its records belong
+//! to the conversation the user started, as a thread of it, so the list shows
+//! one session. A parent whose transcript is gone leaves it a session. A
+//! conversation the user branched off another, which only the table
+//! `conversation_parents` names, stays a session with that one as its parent.
+//!
+//! The apps can hold copies of one conversation. A call's key names its
+//! conversation and step, so Core counts a copied call once and never takes
+//! the same step of two conversations for one call.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,7 +33,7 @@ use crate::text::{head, label, one_line, timestamp_ms, token};
 use crate::usage::Counts;
 
 /// `sessionSources[].id` in plugin.json.
-pub const SOURCES: [&str; 1] = ["brain"];
+pub const SOURCES: [&str; 4] = ["brain", "app", "ide", "insiders"];
 /// `sessionSources[].scan` in plugin.json.
 pub const SCAN: &str = "antigravity.sessions.scan";
 /// `sessionSources[].read` in plugin.json.
@@ -35,6 +48,8 @@ const MAX_TOOL_NAME: usize = 256;
 const MAX_CALL_LABEL: usize = 1000;
 const MAX_CWD: usize = 4096;
 const MAX_TOOL_USES: usize = 1024;
+/// Most parents followed from a subagent to the conversation the user started.
+const MAX_DEPTH: usize = 32;
 
 fn valid_cwd(cwd: &str) -> bool {
     !cwd.is_empty() && cwd.len() <= MAX_CWD && !cwd.chars().any(char::is_control)
@@ -42,11 +57,19 @@ fn valid_cwd(cwd: &str) -> bool {
 
 #[derive(Default)]
 struct State {
+    /// The conversation the user started.
     session: String,
+    /// This file's conversation, when it is a subagent's.
+    thread: Option<String>,
+    /// The subagent that started this one; none when the session did.
+    parent: Option<String>,
+    /// The subagent's name.
+    kind: Option<String>,
+    /// The session the user branched this one off.
+    origin: Option<String>,
     cwd: Option<String>,
     started: Option<i64>,
     updated: Option<i64>,
-    parent: Option<String>,
     titled: bool,
     prompt: Option<Range>,
     db_checked: bool,
@@ -54,6 +77,12 @@ struct State {
 
 impl State {
     fn load(value: &Value) -> Self {
+        let id = |key: &str| {
+            value[key]
+                .as_str()
+                .filter(|id| token(id))
+                .map(str::to_string)
+        };
         let range = |start: &str, end: &str| {
             Some(Range {
                 start: value[start].as_u64()?,
@@ -68,14 +97,11 @@ impl State {
                 .map(str::to_string),
             started: value["started"].as_i64(),
             updated: value["updated"].as_i64(),
-            parent: value["parent"]
-                .as_str()
-                .filter(|parent| token(parent))
-                .map(str::to_string),
-            // Upgrade state written by 0.1.0 (`firstStart`/`firstEnd`) so the
-            // next incremental chunk does not re-emit an out-of-chunk titleRange.
-            titled: value["titled"].as_bool().unwrap_or(false)
-                || range("firstStart", "firstEnd").is_some(),
+            thread: id("thread"),
+            parent: id("parent"),
+            kind: id("kind"),
+            origin: id("origin"),
+            titled: value["titled"].as_bool().unwrap_or(false),
             prompt: range("promptStart", "promptEnd").filter(|r| r.start < r.end),
             db_checked: value["dbChecked"].as_bool().unwrap_or(false),
         }
@@ -83,7 +109,7 @@ impl State {
 
     fn save(&self) -> Value {
         let mut state = json!({
-            "v": 1,
+            "v": 2,
             "session": self.session,
             "titled": self.titled,
             "dbChecked": self.db_checked,
@@ -97,8 +123,15 @@ impl State {
         if let Some(updated) = self.updated {
             state["updated"] = json!(updated);
         }
-        if let Some(parent) = &self.parent {
-            state["parent"] = json!(parent);
+        for (key, value) in [
+            ("thread", &self.thread),
+            ("parent", &self.parent),
+            ("kind", &self.kind),
+            ("origin", &self.origin),
+        ] {
+            if let Some(value) = value {
+                state[key] = json!(value);
+            }
         }
         if let Some(prompt) = self.prompt {
             state["promptStart"] = json!(prompt.start);
@@ -106,7 +139,63 @@ impl State {
         }
         state
     }
+
+    /// Places the file's conversation `id`, which `summary` describes: a
+    /// subagent's becomes a thread of the session that started it.
+    fn place(&mut self, id: String, db: Option<&Path>) {
+        self.session = id.clone();
+        let Some(db) = db else { return };
+        let Some(summary) = lookup_db_summary(db, &id) else {
+            return;
+        };
+        self.cwd = summary.cwd;
+        self.origin = summary.origin.filter(|origin| *origin != id);
+        let Some(ancestors) = ancestors(db, &id, summary.parent) else {
+            return;
+        };
+        self.parent = (ancestors.len() > 1).then(|| ancestors[0].clone());
+        self.session = ancestors.last().expect("a parent").clone();
+        self.thread = Some(id);
+        self.kind = summary.agent;
+    }
+
+    /// Names the subagent's thread in a record of its session.
+    fn name_thread(&self, record: &mut Value) {
+        if let Some(thread) = &self.thread {
+            record["threadID"] = json!(thread);
+        }
+    }
+
+    fn times(&self, record: &mut Map<String, Value>) {
+        for (key, at) in [("startedAtMs", self.started), ("updatedAtMs", self.updated)] {
+            if let Some(at) = at {
+                record.insert(key.into(), at.into());
+            }
+        }
+    }
 }
+
+/// The conversations that led to subagent `id`, its parent first and the one
+/// the user started last; none when `id` is no subagent or a transcript on the
+/// way is gone, since Core could not show its session.
+fn ancestors(db: &Path, id: &str, parent: Option<String>) -> Option<Vec<String>> {
+    let brain = db.with_file_name("brain");
+    let mut found = Vec::new();
+    let mut next = parent;
+    while let Some(parent) = next {
+        let known = parent == id || found.contains(&parent);
+        let transcript = brain.join(&parent).join(TRANSCRIPT);
+        if known || found.len() >= MAX_DEPTH || !transcript.is_file() {
+            return None;
+        }
+        next = lookup_db_summary(db, &parent).and_then(|summary| summary.parent);
+        found.push(parent);
+    }
+    (!found.is_empty()).then_some(found)
+}
+
+/// A conversation's transcript below its `brain` directory.
+const TRANSCRIPT: &str = ".system_generated/logs/transcript.jsonl";
 
 #[derive(Default)]
 struct Chunk {
@@ -119,7 +208,11 @@ struct Chunk {
 struct DbSummary {
     title: Option<String>,
     cwd: Option<String>,
+    /// The conversation whose agent started this one.
     parent: Option<String>,
+    /// The conversation the user branched this one off.
+    origin: Option<String>,
+    agent: Option<String>,
 }
 
 fn check(params: &Value) -> Result<(), FunctionError> {
@@ -130,10 +223,10 @@ fn check(params: &Value) -> Result<(), FunctionError> {
         )
         .into());
     }
-    if params["sourceID"] != SOURCES[0] {
+    if !SOURCES.iter().any(|source| params["sourceID"] == *source) {
         return Err(PluginError::new(
             "antigravity.sessions.unknownSource",
-            "This plugin has one session source, brain.",
+            "This plugin has no such session source.",
         )
         .into());
     }
@@ -201,16 +294,22 @@ fn lookup_db_summary(db_path: &Path, session_id: &str) -> Option<DbSummary> {
             }
         }
     }
-    if summary.parent.is_none() {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT parent_id FROM conversation_parents WHERE conversation_id = ?1 LIMIT 1",
-        ) {
-            if let Ok(parent) = stmt.query_row([session_id], |row| row.get::<_, String>(0)) {
-                if token(&parent) {
-                    summary.parent = Some(parent);
-                }
-            }
-        }
+    // Older databases have no such column.
+    if let Ok(mut stmt) = conn
+        .prepare("SELECT agent_name FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1")
+    {
+        summary.agent = stmt
+            .query_row([session_id], |row| row.get::<_, String>(0))
+            .ok()
+            .filter(|name| token(name));
+    }
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT parent_id FROM conversation_parents WHERE conversation_id = ?1")
+    {
+        summary.origin = stmt
+            .query_row([session_id], |row| row.get::<_, String>(0))
+            .ok()
+            .filter(|origin| token(origin));
     }
     Some(summary)
 }
@@ -274,22 +373,10 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
     let file_path = params["path"].as_str().unwrap_or_default();
     let (path_id, db_path) = session_and_db_from_path(file_path);
 
-    if state.session.is_empty() {
+    if !state.db_checked {
         if let Some(id) = path_id {
-            state.session = id;
-        }
-    }
-    if !state.db_checked && !state.session.is_empty() {
-        state.db_checked = true;
-        if let Some(db) = db_path.as_deref() {
-            if let Some(summary) = lookup_db_summary(db, &state.session) {
-                if state.cwd.is_none() {
-                    state.cwd = summary.cwd;
-                }
-                if state.parent.is_none() {
-                    state.parent = summary.parent;
-                }
-            }
+            state.db_checked = true;
+            state.place(id, db_path.as_deref());
         }
     }
 
@@ -320,33 +407,44 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
     }
 
     let mut sessions = Vec::new();
-    if !state.session.is_empty() && token(&state.session) {
+    let mut threads = Vec::new();
+    if token(&state.session) {
         let mut record = Map::new();
         record.insert("sessionID".into(), state.session.clone().into());
-        if let Some(cwd) = state.cwd.as_deref().filter(|cwd| valid_cwd(cwd)) {
-            record.insert("cwd".into(), cwd.into());
-        }
-        if let Some(started) = state.started {
-            record.insert("startedAtMs".into(), started.into());
-        }
-        if let Some(updated) = state.updated {
-            record.insert("updatedAtMs".into(), updated.into());
-        }
-        if let Some(parent) = state.parent.as_deref().filter(|parent| token(parent)) {
-            record.insert("parentSessionID".into(), parent.into());
-        }
+        state.times(&mut record);
         if let Some(title_range) = chunk.title_range {
             record.insert("titleRange".into(), title_range.json());
         }
-        sessions.push(Value::Object(record));
+        if let Some(thread) = &state.thread {
+            record.insert("threadID".into(), thread.as_str().into());
+            for (key, value) in [("parentThreadID", &state.parent), ("kind", &state.kind)] {
+                if let Some(value) = value {
+                    record.insert(key.into(), value.as_str().into());
+                }
+            }
+            threads.push(Value::Object(record));
+        } else {
+            if let Some(cwd) = state.cwd.as_deref().filter(|cwd| valid_cwd(cwd)) {
+                record.insert("cwd".into(), cwd.into());
+            }
+            if let Some(origin) = &state.origin {
+                record.insert("parentSessionID".into(), origin.as_str().into());
+            }
+            sessions.push(Value::Object(record));
+        }
     }
 
-    Ok(json!({
+    let mut answer = json!({
         "sessions": sessions,
         "calls": chunk.calls.into_values().collect::<Vec<_>>(),
         "spans": chunk.spans,
         "state": state.save(),
-    }))
+    });
+    // Only a Core that asks takes the threads: an older one refuses the field.
+    if params["threads"] == true {
+        answer["threads"] = threads.into();
+    }
+    Ok(answer)
 }
 
 /// Extracts the user's text from a `USER_INPUT` content field, unwrapping
@@ -386,19 +484,21 @@ fn scan_line(state: &mut State, chunk: &mut Chunk, value: &Value, at: Option<i64
         "PLANNER_RESPONSE" => {
             let counts = Counts::of_transcript(value);
             if let Some(at) = at.filter(|_| !counts.is_empty()) {
+                let conversation = state.thread.as_ref().unwrap_or(&state.session);
                 let key = value["step_index"]
                     .as_u64()
-                    .map(|idx| format!("step-{idx}"))
-                    .unwrap_or_else(|| format!("line-{}", range.start));
+                    .map(|idx| format!("{conversation}:step-{idx}"))
+                    .unwrap_or_else(|| format!("{conversation}:line-{}", range.start));
                 let mut call = json!({
                     "sessionID": state.session,
                     "key": key,
                     "startedAtMs": at,
                     "tokens": Value::Object(counts.tokens()),
                     "compaction": false,
-                    "purpose": if state.parent.is_some() { "subagent" } else { "main" },
+                    "purpose": if state.thread.is_some() { "subagent" } else { "main" },
                     "range": range.json(),
                 });
+                state.name_thread(&mut call);
                 if let Some(model) = value["model"].as_str().filter(|m| token(m)) {
                     call["model"] = json!(model);
                 }
@@ -831,11 +931,15 @@ mod tests {
 
         assert_eq!(answer["sessions"][0]["sessionID"], session_id);
         assert_eq!(answer["sessions"][0]["cwd"], "/Users/dev/my repo");
-        assert_eq!(answer["sessions"][0]["parentSessionID"], parent_id);
+        // Its parent's transcript is gone, so it stays a session, and a Core
+        // that did not ask for threads gets none.
+        assert!(answer["sessions"][0].get("parentSessionID").is_none());
+        assert!(answer.get("threads").is_none());
         assert_eq!(answer["calls"][0]["model"], "gemini-4-neon-medium");
         assert_eq!(answer["calls"][0]["tokens"]["input"], 1000);
         assert_eq!(answer["calls"][0]["toolUses"], 1);
-        assert_eq!(answer["calls"][0]["purpose"], "subagent");
+        assert_eq!(answer["calls"][0]["purpose"], "main");
+        assert_eq!(answer["calls"][0]["key"], format!("{session_id}:step-1"));
 
         let titled = read(&json!({
             "agentID": "antigravity",
@@ -953,7 +1057,7 @@ mod tests {
     }
 
     #[test]
-    fn incremental_scan_omits_prior_title_range_including_v010_state() {
+    fn a_later_chunk_does_not_title_the_session_again() {
         let sid = "bd211e43-ab95-4951-bbfd-17414dcf6c6a";
         let path = format!(
             "/h/.gemini/antigravity-cli/brain/{sid}/.system_generated/logs/transcript.jsonl"
@@ -965,19 +1069,12 @@ mod tests {
             "content": "second prompt"
         })
         .to_string();
-        // Legacy 0.1.0 state carried firstStart/firstEnd instead of titled.
-        let legacy_state = json!({
-            "v": 1,
-            "session": sid,
-            "dbChecked": true,
-            "firstStart": 0,
-            "firstEnd": 100
-        });
+        let state = json!({ "v": 2, "session": sid, "dbChecked": true, "titled": true });
         let answer = scan(&json!({
             "agentID": "antigravity",
             "sourceID": "brain",
             "path": path,
-            "state": legacy_state,
+            "state": state,
             "lines": [{ "offset": 500, "length": l2.len() + 1, "text": l2 }]
         }))
         .expect("scan");
