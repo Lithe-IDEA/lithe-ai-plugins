@@ -44,6 +44,8 @@
 > 按 Claude Code 2.1.332 的真实输出核对过，模型与供应商按 2.1.333 核对；子代理线程、继续会话的参数、模型清单、订阅的额外模型、推理强度、速度和 `/model` 菜单
 > 按本机 Claude Code 2.1.335 的会话文件、`claude --help` 和程序里的设置说明核对。
 
+0.2.0 起通过 `lithe.agentAdapter` 接入 Lithe Agent Manager，需要 Lithe 桌面端 `desktop-v0.9.0` 或更新版本，并启用该模块。本节其余内容是 0.1.0 及更早版本的说明。
+
 0.1.0 后端固定 Core `main` 提交 `c44c97671d414f34de684e40deca46acfac60586`。清单在 `sessionSources` 中新增
 `parserVersion: 1`（[Lithe-core-rust#291](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/291)），需要 Lithe 桌面端
 `desktop-v0.8.29` 或更新版本（较早的桌面端会拒绝 0.1.0 的清单）。
