@@ -2,7 +2,7 @@
   "schemaVersion": 0,
   "id": "io.github.lithe-idea.pi",
   "displayName": "Pi",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "pluginAPIVersion": 0,
   "requires": {
     "backend": 0,
@@ -12,6 +12,7 @@
   },
   "requiresTools": [
     "io.github.lithe-idea.pi:pi",
+    "io.github.lithe-idea.pi:omp",
     "npm"
   ],
   "vendor": {
@@ -130,6 +131,109 @@
       ],
       "commands": [
         "pi"
+      ],
+      "launch": [
+        "${executable}",
+        "${arguments}"
+      ]
+    },
+    {
+      "id": "io.github.lithe-idea.pi:omp",
+      "displayName": "Oh My Pi",
+      "executableLayouts": [
+        {
+          "path": "bin/omp",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        },
+        {
+          "path": "omp.exe",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "omp.cmd",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "bin/omp.exe",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "bin/omp.cmd",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "path": "omp",
+          "platforms": [
+            "windows"
+          ]
+        }
+      ],
+      "executables": [
+        {
+          "id": "shell",
+          "kind": "command",
+          "command": "omp"
+        },
+        {
+          "id": "detected",
+          "kind": "toolchain",
+          "scope": "installed"
+        }
+      ],
+      "version": {
+        "arguments": [
+          "--version"
+        ],
+        "pattern": "(\\d+(?:\\.\\d+)*)"
+      },
+      "discovery": [
+        {
+          "root": {
+            "kind": "home"
+          },
+          "pattern": ".local"
+        },
+        {
+          "root": {
+            "kind": "home"
+          },
+          "pattern": ".bun"
+        },
+        {
+          "root": {
+            "kind": "absolute",
+            "path": "/opt"
+          },
+          "pattern": "homebrew",
+          "platforms": [
+            "macos"
+          ]
+        },
+        {
+          "root": {
+            "kind": "absolute",
+            "path": "/usr"
+          },
+          "pattern": "local",
+          "platforms": [
+            "macos",
+            "linux"
+          ]
+        }
+      ],
+      "commands": [
+        "omp"
       ],
       "launch": [
         "${executable}",
@@ -275,7 +379,7 @@
           "name": "Lithe Agent Manager"
         },
         "data": {
-          "version": "0.2.0",
+          "version": "0.3.0",
           "permissions": [
             "agents.configuration",
             "agents.native",
@@ -317,7 +421,8 @@
                   ],
                   "format": "jsonLines",
                   "scan": "pi.sessions.scan",
-                  "read": "pi.sessions.read"
+                  "read": "pi.sessions.read",
+                  "parserVersion": 1
                 }
               ],
               "usage": {
@@ -397,6 +502,82 @@
                   "probes": [
                     "fetchModels",
                     "testConnection"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "omp",
+              "displayName": "Oh My Pi",
+              "icon": {
+                "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\" width=\"64\" height=\"64\"><rect width=\"64\" height=\"64\" rx=\"12\" fill=\"#f6f1fb\"/><path d=\"M10 14h45v9h-9v33h-9V23h-9v22h-9V23h-9z\" fill=\"#8a3ff0\"/></svg>",
+                "darkSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\" width=\"64\" height=\"64\"><rect width=\"64\" height=\"64\" rx=\"12\" fill=\"#0f0a14\"/><path d=\"M10 14h45v9h-9v33h-9V23h-9v22h-9V23h-9z\" fill=\"#c07bfa\"/></svg>"
+              },
+              "tool": "io.github.lithe-idea.pi:omp",
+              "native": {
+                "imageTypes": [
+                  "image/png",
+                  "image/jpeg",
+                  "image/gif",
+                  "image/webp"
+                ]
+              },
+              "sessionSources": [
+                {
+                  "id": "sessions",
+                  "roots": [
+                    "${env:PI_CODING_AGENT_DIR}/sessions",
+                    "${userHome}/.omp/agent/sessions"
+                  ],
+                  "include": [
+                    "**/*.jsonl"
+                  ],
+                  "format": "jsonLines",
+                  "scan": "pi.sessions.scan",
+                  "read": "pi.sessions.read",
+                  "parserVersion": 1
+                },
+                {
+                  "id": "profiles",
+                  "roots": [
+                    "${userHome}/.omp/profiles"
+                  ],
+                  "include": [
+                    "*/agent/sessions/**/*.jsonl"
+                  ],
+                  "format": "jsonLines",
+                  "scan": "pi.sessions.scan",
+                  "read": "pi.sessions.read",
+                  "parserVersion": 1
+                },
+                {
+                  "id": "xdg",
+                  "roots": [
+                    "${env:XDG_DATA_HOME}/omp/sessions"
+                  ],
+                  "include": [
+                    "**/*.jsonl"
+                  ],
+                  "format": "jsonLines",
+                  "scan": "pi.sessions.scan",
+                  "read": "pi.sessions.read",
+                  "parserVersion": 1
+                }
+              ],
+              "usage": {
+                "customPrices": true
+              },
+              "configuration": {
+                "instructions": {
+                  "roots": [
+                    "${env:PI_CODING_AGENT_DIR}/AGENTS.md",
+                    "${userHome}/.omp/agent/AGENTS.md"
+                  ]
+                },
+                "skills": {
+                  "roots": [
+                    "${env:PI_CODING_AGENT_DIR}/skills",
+                    "${userHome}/.omp/agent/skills"
                   ]
                 }
               }

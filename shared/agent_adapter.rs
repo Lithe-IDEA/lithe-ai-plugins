@@ -147,39 +147,42 @@ pub fn agents_manifest(m: &Value) -> Value {
     let extension = &m["pluginExtensions"]["extensions"][0];
     assert_eq!(extension["point"], POINT);
     assert_eq!(extension["version"], 1);
-    assert_eq!(
-        extension["provider"]["id"],
-        "dev.lithe.agent-manager"
-    );
+    assert_eq!(extension["provider"]["id"], "dev.lithe.agent-manager");
     let data = &extension["data"];
     assert!(data.to_string().len() <= 16 * 1024);
     assert_eq!(data["version"], m["version"]);
     let mut agents = data["agents"].clone();
-    let agent = &mut agents[0];
-    let icon = agent.as_object_mut().unwrap().remove("icon").unwrap();
-    assert!(icon["svg"].as_str().unwrap().starts_with("<svg"));
-    assert!(m["requiresTools"]
-        .as_array()
-        .unwrap()
-        .contains(&agent["tool"]));
-    if agent.get("native").is_some() {
-        assert_eq!(data["cli"], json!({"version":1,"update":false}));
-        assert!(m["permissions"]
+    let mut tools: Vec<Value> = Vec::new();
+    let mut events = Vec::new();
+    for agent in agents.as_array_mut().unwrap() {
+        let icon = agent.as_object_mut().unwrap().remove("icon").unwrap();
+        assert!(icon["svg"].as_str().unwrap().starts_with("<svg"));
+        assert!(m["requiresTools"]
             .as_array()
             .unwrap()
-            .contains(&json!("workspace.metadata")));
-        for action in ["terminal", "update", "install", "latestVersion"] {
-            assert!(agent.get(action).is_none());
+            .contains(&agent["tool"]));
+        if agent.get("native").is_some() {
+            assert_eq!(data["cli"], json!({"version":1,"update":false}));
+            assert!(m["permissions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("workspace.metadata")));
+            for action in ["terminal", "update", "install", "latestVersion"] {
+                assert!(agent.get(action).is_none());
+            }
+            agent["native"] = json!({"function":"agentAdapter.lease"});
+        } else {
+            assert!(data.get("cli").is_none());
         }
-        agent["native"] = json!({"function":"agentAdapter.lease"});
-    } else {
-        assert!(data.get("cli").is_none());
+        assert!(!tools.contains(&agent["tool"]), "a tool of its own");
+        tools.push(agent["tool"].clone());
+        events.push(format!("onAgent:{}", agent["id"].as_str().unwrap()));
     }
     let projected = json!({
         "schemaVersion":0,"pluginAPIVersion":0,"version":data["version"],
         "id":m["id"],"displayName":m["id"],"vendor":m["vendor"],"backend":m["backend"],
-        "requires":{"agents":0,"backend":0},"requiresTools":[agent["tool"]],
-        "permissions":data["permissions"],"activationEvents":[format!("onAgent:{}",agent["id"].as_str().unwrap())],
+        "requires":{"agents":0,"backend":0},"requiresTools":tools,
+        "permissions":data["permissions"],"activationEvents":events,
         "agents":agents
     });
     lithe_plugin_manifest::validate_manifest_value(projected.clone())

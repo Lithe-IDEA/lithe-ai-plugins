@@ -13,6 +13,14 @@
 //! the confirm and select dialogs become Lithe permission requests, and the
 //! input and editor dialogs become one text question each. A steer is a
 //! `steer` command whose response confirms it.
+//!
+//! Oh My Pi speaks the same protocol with four differences, as its 19.8.14
+//! writes it: it sends the commands it has (`available_commands_update`)
+//! instead of answering `get_commands`; a prompt ends with `prompt_result`,
+//! whose `sessionSettled` is false while background work of the turn still
+//! runs, until `session_settled`; the response to a `steer` has no
+//! disposition; and a tool that needs approval asks with a `select` marked
+//! `approval`, whose last option denies it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -20,6 +28,7 @@ use lithe_plugin_sdk::AgentComposerKind;
 use serde_json::{json, Value};
 
 use crate::composer::{self, Catalog};
+use crate::launch::Cli;
 use crate::outbox::Effects;
 use crate::settings::{self, Choice};
 use crate::text::{head, label, one_line, tail};
@@ -69,6 +78,7 @@ enum Answer {
 }
 
 pub struct Translator {
+    cli: Cli,
     cwd: String,
     state: Option<Value>,
     models: Value,
@@ -77,6 +87,8 @@ pub struct Translator {
     session_reported: bool,
     turn: Option<u64>,
     aborted: bool,
+    /// The prompt was answered, but background work of its turn still runs.
+    unsettled: bool,
     pending_thinking: Option<String>,
     error: Option<String>,
     last_stop: Option<String>,
@@ -98,8 +110,9 @@ pub struct Translator {
 
 impl Translator {
     /// Starts translating a session in `cwd`.
-    pub fn new(cwd: &str) -> Self {
+    pub fn new(cli: Cli, cwd: &str) -> Self {
         Self {
+            cli,
             cwd: cwd.to_string(),
             state: None,
             models: json!([]),
@@ -108,6 +121,7 @@ impl Translator {
             session_reported: false,
             turn: None,
             aborted: false,
+            unsettled: false,
             pending_thinking: None,
             error: None,
             last_stop: None,
@@ -124,6 +138,15 @@ impl Translator {
             steer_seq: 0,
             questions: HashSet::new(),
         }
+    }
+
+    pub fn cli(&self) -> Cli {
+        self.cli
+    }
+
+    /// `text` with the CLI's name for its `{}`.
+    fn named(&self, text: &str) -> String {
+        text.replace("{}", self.cli.name())
     }
 
     /// Sends the `command` of an execute call, when Core takes it.
@@ -148,7 +171,7 @@ impl Translator {
         effects.write(json!({
             "id": "levels", "type": "get_available_thinking_levels"
         }));
-        if self.catalog.enabled {
+        if self.catalog.enabled && self.cli == Cli::Pi {
             effects.write(json!({ "id": "commands", "type": "get_commands" }));
         }
         effects
@@ -274,7 +297,7 @@ impl Translator {
                     self.notice(
                         &mut effects,
                         "warning",
-                        "Pi did not offer this model.",
+                        &self.named("{} did not offer this model."),
                         "pi.unknownModel",
                     );
                     return effects;
@@ -289,7 +312,7 @@ impl Translator {
                     self.notice(
                         &mut effects,
                         "warning",
-                        "Pi does not have this thinking level.",
+                        &self.named("{} does not have this thinking level."),
                         "pi.unknownThinkingLevel",
                     );
                     return effects;
@@ -303,7 +326,7 @@ impl Translator {
                 self.notice(
                     &mut effects,
                     "warning",
-                    "Pi does not have this setting.",
+                    &self.named("{} does not have this setting."),
                     "pi.unknownSetting",
                 );
             }
@@ -324,7 +347,7 @@ impl Translator {
                     self.once(
                         &mut effects,
                         "pi.invalidLine",
-                        "Pi wrote a line that is not JSON.",
+                        &self.named("{} wrote a line that is not JSON."),
                     );
                     continue;
                 }
@@ -345,7 +368,7 @@ impl Translator {
             self.notice(
                 &mut effects,
                 "error",
-                "Pi exited before the turn finished.",
+                &self.named("{} exited before the turn finished."),
                 "pi.exited",
             );
             self.end(&mut effects, "failed", None);
@@ -389,6 +412,7 @@ impl Translator {
     fn begin(&mut self, turn: u64) {
         self.turn = Some(turn);
         self.aborted = false;
+        self.unsettled = false;
         self.pending_thinking = None;
         self.error = None;
         self.last_stop = None;
@@ -405,36 +429,7 @@ impl Translator {
         let success = record["success"] == true;
         let data = &record["data"];
         match command {
-            "get_commands" if success && self.catalog.enabled => {
-                if let Some(commands) = data["commands"].as_array() {
-                    let items = commands
-                        .iter()
-                        .filter_map(|command| {
-                            let native_name = command["name"].as_str()?;
-                            let (kind, name) = if command["source"] == "skill" {
-                                (
-                                    AgentComposerKind::Skill,
-                                    native_name.strip_prefix("skill:")?,
-                                )
-                            } else {
-                                (AgentComposerKind::Command, native_name)
-                            };
-                            composer::item(
-                                kind,
-                                native_name,
-                                name,
-                                command["description"].as_str(),
-                                None,
-                                command["source"].as_str(),
-                            )
-                        })
-                        .collect();
-                    self.catalog.replace("commands", items);
-                    if let Some(event) = self.catalog.event() {
-                        effects.event(event);
-                    }
-                }
-            }
+            "get_commands" if success => self.commands(&data["commands"], effects),
             "get_state" if success => {
                 self.state = Some(data.clone());
                 if !self.session_reported {
@@ -458,7 +453,7 @@ impl Translator {
                     let message = record["error"]
                         .as_str()
                         .map(str::to_string)
-                        .unwrap_or_else(|| "Pi refused the prompt.".into());
+                        .unwrap_or_else(|| self.named("{} refused the prompt."));
                     self.notice(effects, "error", &message, "pi.promptRefused");
                     self.end(effects, "failed", Some(message));
                     return;
@@ -475,7 +470,8 @@ impl Translator {
                     }
                     self.report_settings(effects);
                 } else {
-                    let message = record["error"].as_str().unwrap_or("Pi refused the model.");
+                    let refused = self.named("{} refused the model.");
+                    let message = record["error"].as_str().unwrap_or(&refused);
                     self.notice(effects, "warning", message, "pi.modelRefused");
                     self.report_settings(effects);
                 }
@@ -495,9 +491,8 @@ impl Translator {
                     self.report_settings(effects);
                 } else {
                     self.pending_thinking = None;
-                    let message = record["error"]
-                        .as_str()
-                        .unwrap_or("Pi refused the thinking level.");
+                    let refused = self.named("{} refused the thinking level.");
+                    let message = record["error"].as_str().unwrap_or(&refused);
                     self.notice(effects, "warning", message, "pi.thinkingRefused");
                     self.report_settings(effects);
                 }
@@ -508,15 +503,17 @@ impl Translator {
                 else {
                     return;
                 };
-                let handled =
-                    success && matches!(data["disposition"].as_str(), Some("handled" | "queued"));
+                let handled = success
+                    && match data["disposition"].as_str() {
+                        Some(disposition) => matches!(disposition, "handled" | "queued"),
+                        None => self.cli == Cli::Omp,
+                    };
                 let mut event = json!({
                     "kind": "inputResolved", "turn": turn, "input": input, "accepted": handled,
                 });
                 if !handled {
-                    let message = record["error"]
-                        .as_str()
-                        .unwrap_or("Pi did not take the input.");
+                    let refused = self.named("{} did not take the input.");
+                    let message = record["error"].as_str().unwrap_or(&refused);
                     event["message"] = json!(head(message, MAX_TEXT));
                 }
                 effects.event(event);
@@ -584,36 +581,47 @@ impl Translator {
             "tool_execution_update" => self.tool_update(record),
             "tool_execution_end" => self.tool_end(record, effects),
             "agent_settled" => {
-                let aborted = self.aborted || record["aborted"] == true;
-                let reason = if aborted {
-                    "cancelled"
-                } else if self.last_stop.as_deref() == Some("length") {
-                    "maxTokens"
-                } else if self.last_stop.as_deref() == Some("error")
-                    || (self.error.is_some() && self.last_stop.is_none())
-                {
-                    "failed"
-                } else {
-                    "completed"
-                };
-                let message = self.error.clone().filter(|_| reason == "failed");
-                self.end(effects, reason, message);
+                if record["aborted"] == true {
+                    self.aborted = true;
+                }
+                self.settle(effects);
                 // Extensions and skills can change during a turn. Pi has no
                 // catalog push; ask its real RPC again after it settles.
                 if self.catalog.enabled {
                     effects.write(json!({ "id": "commands", "type": "get_commands" }));
                 }
             }
+            "prompt_result" if record["id"] == "prompt" => {
+                match record["status"].as_str() {
+                    Some("aborted") => self.aborted = true,
+                    Some("error") => {
+                        self.last_stop = Some("error".into());
+                        if let Some(message) = record["error"]["message"].as_str() {
+                            self.error = Some(message.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+                self.unsettled = record["sessionSettled"] == false;
+                if !self.unsettled {
+                    self.settle(effects);
+                }
+            }
+            // It also follows every prompt that settled by itself; by then the
+            // next turn may run.
+            "session_settled" if self.unsettled => self.settle(effects),
+            "available_commands_update" => self.commands(&record["commands"], effects),
             "error" => {
                 let message = record["message"]
                     .as_str()
-                    .unwrap_or("Pi reported an error.");
-                self.error = Some(message.to_string());
-                self.notice(effects, "error", message, "pi.error");
+                    .map_or_else(|| self.named("{} reported an error."), str::to_string);
+                self.notice(effects, "error", &message, "pi.error");
+                self.error = Some(message);
             }
             "extension_ui_request" => self.extension_ui(record, effects),
             "extension_error" => {
-                let message = record["error"].as_str().unwrap_or("A Pi extension failed.");
+                let failed = self.named("An extension of {} failed.");
+                let message = record["error"].as_str().unwrap_or(&failed);
                 self.notice(effects, "warning", message, "pi.extensionError");
             }
             "thinking_level_changed" => {
@@ -629,7 +637,7 @@ impl Translator {
                 self.notice(
                     effects,
                     "info",
-                    "Pi is compacting the conversation.",
+                    &self.named("{} is compacting the conversation."),
                     "pi.compaction",
                 );
             }
@@ -637,7 +645,7 @@ impl Translator {
                 self.notice(
                     effects,
                     "warning",
-                    "Pi is retrying the model request.",
+                    &self.named("{} is retrying the model request."),
                     "pi.retrying",
                 );
             }
@@ -645,11 +653,61 @@ impl Translator {
                 self.notice(
                     effects,
                     "warning",
-                    "Pi is retrying the model request.",
+                    &self.named("{} is retrying the model request."),
                     "pi.retrying",
                 );
             }
             _ => {}
+        }
+    }
+
+    /// The CLI finished everything the turn started.
+    fn settle(&mut self, effects: &mut Effects) {
+        let reason = if self.aborted {
+            "cancelled"
+        } else if self.last_stop.as_deref() == Some("length") {
+            "maxTokens"
+        } else if self.last_stop.as_deref() == Some("error")
+            || (self.error.is_some() && self.last_stop.is_none())
+        {
+            "failed"
+        } else {
+            "completed"
+        };
+        let message = self.error.clone().filter(|_| reason == "failed");
+        self.end(effects, reason, message);
+    }
+
+    /// The commands and skills the user can name in a prompt.
+    fn commands(&mut self, commands: &Value, effects: &mut Effects) {
+        let (true, Some(commands)) = (self.catalog.enabled, commands.as_array()) else {
+            return;
+        };
+        let items = commands
+            .iter()
+            .filter_map(|command| {
+                let native_name = command["name"].as_str()?;
+                let (kind, name) = if command["source"] == "skill" {
+                    (
+                        AgentComposerKind::Skill,
+                        native_name.strip_prefix("skill:")?,
+                    )
+                } else {
+                    (AgentComposerKind::Command, native_name)
+                };
+                composer::item(
+                    kind,
+                    native_name,
+                    name,
+                    command["description"].as_str(),
+                    None,
+                    command["source"].as_str(),
+                )
+            })
+            .collect();
+        self.catalog.replace("commands", items);
+        if let Some(event) = self.catalog.event() {
+            effects.event(event);
         }
     }
 
@@ -772,21 +830,23 @@ impl Translator {
             self.once(
                 effects,
                 "pi.uiTooMany",
-                "Pi asked too many questions at once; Lithe cancelled one.",
+                &self.named("{} asked too many questions at once; Lithe cancelled one."),
             );
             return;
         }
-        let (title, answers) = ui_answers(record, method);
+        let (title, answers) = ui_answers(record, method, self.cli);
         if answers.is_empty() {
             effects.write(json!({
                 "type": "extension_ui_response", "id": id, "cancelled": true,
             }));
             return;
         }
+        let approval = record["approval"] == true;
         let options: Vec<Value> = answers
             .iter()
             .map(|(option, answer)| {
                 let kind = match answer {
+                    Answer::Select(value) if approval => approval_kind(value),
                     Answer::Confirm(true) | Answer::Select(_) => "allowOnce",
                     Answer::Confirm(false) | Answer::Cancel => "rejectOnce",
                 };
@@ -825,7 +885,7 @@ impl Translator {
             self.once(
                 effects,
                 "pi.uiTooMany",
-                "Pi asked too many questions at once; Lithe cancelled one.",
+                &self.named("{} asked too many questions at once; Lithe cancelled one."),
             );
             return;
         }
@@ -939,11 +999,12 @@ impl Translator {
             effects.write(cancel_dialog(&request));
             effects.event(json!({ "kind": "questionClosed", "turn": turn, "request": request }));
         }
+        let refused = self.named("The turn ended before {} took the input.");
         for (_, (steer_turn, input)) in self.steers.drain() {
             effects.event(json!({
                 "kind": "inputResolved", "turn": steer_turn, "input": input,
                 "accepted": false, "code": "cancelled",
-                "message": "The turn ended before Pi took the input.",
+                "message": refused,
             }));
         }
         if !self.usage.is_empty() {
@@ -1194,16 +1255,19 @@ fn result_text(result: &Value) -> String {
 }
 
 /// The title and options of a confirm or select dialog.
-fn ui_answers(record: &Value, method: &str) -> (String, Vec<(String, Answer)>) {
+fn ui_answers(record: &Value, method: &str, cli: Cli) -> (String, Vec<(String, Answer)>) {
     let title = record["title"]
         .as_str()
         .or_else(|| record["message"].as_str())
-        .unwrap_or(if method == "confirm" {
-            "Pi asks for confirmation."
-        } else {
-            "Pi asks a question."
-        })
-        .to_string();
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let name = cli.name();
+            if method == "confirm" {
+                format!("{name} asks for confirmation.")
+            } else {
+                format!("{name} asks a question.")
+            }
+        });
     if method == "confirm" {
         return (
             title,
@@ -1236,6 +1300,18 @@ fn looks_rejected(text: &str) -> bool {
     ["reject", "deny", "cancel", "block", "decline", "no"]
         .iter()
         .any(|word| text.contains(word))
+}
+
+/// What an option of Oh My Pi's tool approval does: `Approve`,
+/// `Approve <tool> for this session` or `Deny`.
+fn approval_kind(option: &str) -> &'static str {
+    if option.starts_with("Deny") {
+        "rejectOnce"
+    } else if option.ends_with("for this session") {
+        "allowAlways"
+    } else {
+        "allowOnce"
+    }
 }
 
 /// The label Lithe shows for a dialog option.
@@ -1290,7 +1366,7 @@ mod tests {
 
     #[test]
     fn composer_get_commands_reports_only_rpc_commands_and_skills_and_refreshes() {
-        let mut translator = Translator::new("/w").with_composer_items(true);
+        let mut translator = Translator::new(Cli::Pi, "/w").with_composer_items(true);
         let startup = translator.start();
         let request: Value = serde_json::from_str(&startup.writes[3]).unwrap();
         assert_eq!(request["type"], "get_commands");
@@ -1325,8 +1401,8 @@ mod tests {
     #[test]
     fn composer_false_or_omitted_sends_no_catalog_to_older_hosts() {
         for mut translator in [
-            Translator::new("/w"),
-            Translator::new("/w").with_composer_items(false),
+            Translator::new(Cli::Pi, "/w"),
+            Translator::new(Cli::Pi, "/w").with_composer_items(false),
         ] {
             assert_eq!(translator.start().writes.len(), 3);
             let effects = translator.output(&[json!({ "type": "response", "command": "get_commands",
@@ -1343,7 +1419,7 @@ mod tests {
     }
 
     fn opened() -> (Translator, Effects) {
-        let mut translator = Translator::new("/w");
+        let mut translator = Translator::new(Cli::Pi, "/w");
         let start = translator.start();
         (translator, start)
     }
@@ -1696,7 +1772,7 @@ mod tests {
 
     #[test]
     fn an_execute_call_carries_its_command_only_when_core_takes_commands() {
-        let mut with = Translator::new("/w").with_tool_commands(true);
+        let mut with = Translator::new(Cli::Pi, "/w").with_tool_commands(true);
         with.start();
         with.prompt(1, "run it");
         let mut effects = Effects::default();
@@ -1716,5 +1792,119 @@ mod tests {
             &mut plain,
         );
         assert!(plain.events[0].get("command").is_none());
+    }
+
+    /// Lines Oh My Pi 19.8.14 wrote in RPC mode, cut to what is read.
+    fn omp(translator: &mut Translator, lines: &[Value]) -> Effects {
+        let lines: Vec<String> = lines.iter().map(Value::to_string).collect();
+        translator.output(&lines)
+    }
+
+    fn kinds(effects: &Effects) -> Vec<&str> {
+        effects
+            .events
+            .iter()
+            .filter_map(|event| event["kind"].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn oh_my_pi_sends_its_commands_without_being_asked() {
+        let mut translator = Translator::new(Cli::Omp, "/w").with_composer_items(true);
+        assert_eq!(translator.start().writes.len(), 3);
+        let effects = omp(
+            &mut translator,
+            &[json!({ "type": "available_commands_update", "commands": [
+                { "name": "skill:docs", "source": "skill", "description": "Documentation" } ] })],
+        );
+        assert_eq!(effects.events[0]["items"][0]["name"], "docs");
+    }
+
+    #[test]
+    fn an_oh_my_pi_turn_ends_when_its_background_work_has() {
+        let mut translator = Translator::new(Cli::Omp, "/w");
+        translator.start();
+        translator.prompt(1, "go");
+        let waiting = omp(
+            &mut translator,
+            &[
+                json!({ "id": "prompt", "type": "response", "command": "prompt", "success": true }),
+                json!({ "type": "prompt_result", "id": "prompt", "agentInvoked": true,
+                    "status": "completed", "sessionSettled": false }),
+            ],
+        );
+        assert!(
+            !kinds(&waiting).contains(&"turnEnded"),
+            "{:?}",
+            waiting.events
+        );
+        let settled = omp(&mut translator, &[json!({ "type": "session_settled" })]);
+        let ended = settled.events.last().expect("the end");
+        assert_eq!(ended["kind"], "turnEnded");
+        assert_eq!(ended["reason"], "completed");
+
+        // The `session_settled` after a result that settled by itself does not
+        // end the turn that started meanwhile.
+        translator.prompt(2, "again");
+        omp(
+            &mut translator,
+            &[
+                json!({ "type": "prompt_result", "id": "prompt", "status": "aborted",
+                "sessionSettled": true }),
+            ],
+        );
+        translator.prompt(3, "more");
+        let late = omp(&mut translator, &[json!({ "type": "session_settled" })]);
+        assert!(late.events.is_empty(), "{:?}", late.events);
+    }
+
+    #[test]
+    fn a_failed_oh_my_pi_turn_says_why() {
+        let mut translator = Translator::new(Cli::Omp, "/w");
+        translator.start();
+        translator.prompt(1, "go");
+        let effects = omp(
+            &mut translator,
+            &[
+                json!({ "type": "prompt_result", "id": "prompt", "status": "error",
+                "sessionSettled": true, "error": { "message": "No API key" } }),
+            ],
+        );
+        let ended = effects.events.last().expect("the end");
+        assert_eq!(ended["reason"], "failed");
+        assert_eq!(ended["message"], "No API key");
+    }
+
+    #[test]
+    fn an_oh_my_pi_approval_offers_the_session_and_a_steer_needs_no_disposition() {
+        let mut translator = Translator::new(Cli::Omp, "/w");
+        translator.start();
+        translator.prompt(1, "go");
+        let asked = omp(
+            &mut translator,
+            &[
+                json!({ "type": "extension_ui_request", "id": "q1", "method": "select",
+                "title": "Allow tool: bash\nCommand: ls", "approval": true, "toolCallId": "call_1",
+                "options": ["Approve", "Approve bash for this session", "Deny"] }),
+            ],
+        );
+        let options = asked.events.last().expect("the request")["options"]
+            .as_array()
+            .expect("options")
+            .iter()
+            .map(|option| option["optionKind"].as_str().expect("kind"))
+            .collect::<Vec<_>>();
+        assert_eq!(options, ["allowOnce", "allowAlways", "rejectOnce"]);
+
+        let steer = translator.steer(1, "s7", "also this", &[]);
+        let request: Value = serde_json::from_str(&steer.writes[0]).expect("JSON");
+        let taken = omp(
+            &mut translator,
+            &[
+                json!({ "id": request["id"], "type": "response", "command": "steer", "success": true }),
+            ],
+        );
+        assert_eq!(taken.events[0]["kind"], "inputResolved");
+        assert_eq!(taken.events[0]["accepted"], true);
     }
 }

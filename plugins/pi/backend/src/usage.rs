@@ -1,7 +1,7 @@
 //! Pi token counts and cost as Lithe's.
 //!
 //! Pi's usage object gives input, output, cache reads and writes, and an
-//! optional reasoning count that is already part of the output. Its input
+//! optional reasoning count (`reasoningTokens` in Oh My Pi) that is already part of the output. Its input
 //! excludes cache reads, as Lithe's input does, so the counts pass through.
 
 use serde_json::{Map, Value};
@@ -37,9 +37,11 @@ impl Counts {
             cache_read: count(&usage["cacheRead"]),
             cache_write: count(&usage["cacheWrite"]),
             cache_write_1h: count(&usage["cacheWrite1h"]),
-            reasoning: count(&usage["reasoning"]).filter(|reasoning| {
-                count(&usage["output"]).is_some_and(|output| *reasoning <= output)
-            }),
+            reasoning: count(&usage["reasoning"])
+                .or_else(|| count(&usage["reasoningTokens"]))
+                .filter(|reasoning| {
+                    count(&usage["output"]).is_some_and(|output| *reasoning <= output)
+                }),
             cost_usd: number(&usage["cost"]["total"]),
         }
     }

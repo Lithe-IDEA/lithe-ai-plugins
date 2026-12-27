@@ -135,7 +135,7 @@ app-server 不列出 TUI 斜杠命令，所以不报告静态命令。
   `lib/node_modules/@openai/codex/bin/codex.js` 的链接，这个入口也是工具定义的布局，所以 nvm 或 npm 前缀下装的 `codex` 能认出安装位置。
   安装方式（`commandInstallers`）用插件自己定义的 `npm` 运行 `npm install --global @openai/codex`；装进 Lithe 管理的目录时加
   `--prefix <目录>`，命令在它的 `bin` 下；装到 npm 默认位置时，用 `npm prefix --global` 找到 `bin`。
-- 会话记录按 Core 切好的整行解析。子代理在自己的文件里运行，第一行 `session_meta` 的 `source.subagent` 说明它是谁启动的，Lithe 要线程时据此报出线程（见上面的“功能”）。带着上级历史分叉的子代理文件，`session_meta` 的 `subagent_history_start_ordinal` 给出它自己的第一条记录的序号，序号更小的记录（`ordinal`）和标着 `metadata.inherited_user_message` 的消息都是从上级抄来的，扫描时跳过，不计调用、不进搜索；这个序号随跨块状态交还 Core。Codex 每次模型调用写一行 `token_usage_record`，对话在 `item_completed` 事件里；
+- 会话记录按 Core 切好的整行解析。子代理在自己的文件里运行，第一行 `session_meta` 的 `source.subagent` 说明它是谁启动的，Lithe 要线程时据此报出线程（见上面的“功能”）。带着上级历史分叉的子代理文件，`session_meta` 的 `subagent_history_start_ordinal` 给出它自己的第一条记录的序号，序号更小的记录（`ordinal`）和标着 `metadata.inherited_user_message` 的消息都是从上级抄来的，扫描时跳过，不计调用、不进搜索；这个序号随跨块状态交还 Core。旧版 Codex 的审核（guardian）文件把自己的 ID 写成会话 ID，插件按 `parent_thread_id` 归到被审核的会话；连它也没有的，按正文开头的 `Reviewed Codex session id:` 归。Codex 每次模型调用写一行 `token_usage_record`，对话在 `item_completed` 事件里；
   较早的文件没有这两种行，就按旧格式的事件读出对话，但不计用量。跨块的状态只有 ID、模型设置、几个标记和还没结束的那一轮的调用（ID、模型和 Token 计数，不含对话），交还 Core 保存。
   OpenAI 把缓存命中算在输入里，Lithe 的“输入”是去掉缓存读取后的部分；推理 Token 算在输出里。
 - 输出速度来自一轮结束时的 `task_complete`：它带这一轮的时长 `duration_ms` 和首个令牌时间 `time_to_first_token_ms`。

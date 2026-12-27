@@ -129,6 +129,7 @@ fn main() {
         Ok(backend) => std::process::exit(managed_cli::listen(
             backend,
             build,
+            &[(launch::AGENT, launch::TOOL)],
             |params, host| launch::launch(params, Some(&host.credentials())),
             AntigravitySession::start,
         )),
@@ -162,9 +163,11 @@ mod tests {
         assert_eq!(agent["native"]["function"], "agentAdapter.lease");
         let sources = agent["sessionSources"].as_array().expect("sources");
         assert_eq!(sources.len(), records::SOURCES.len());
-        assert_eq!(sources[0]["id"], records::SOURCES[0]);
-        assert_eq!(sources[0]["scan"], records::SCAN);
-        assert_eq!(sources[0]["read"], records::READ);
+        for (source, id) in sources.iter().zip(records::SOURCES) {
+            assert_eq!(source["id"], id);
+            assert_eq!(source["scan"], records::SCAN);
+            assert_eq!(source["read"], records::READ);
+        }
 
         let cfg = &agent["configuration"];
         assert_eq!(cfg["read"], configuration::READ);

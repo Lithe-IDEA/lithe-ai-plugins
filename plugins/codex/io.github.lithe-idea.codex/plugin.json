@@ -2,7 +2,7 @@
   "schemaVersion": 0,
   "id": "io.github.lithe-idea.codex",
   "displayName": "Codex",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "pluginAPIVersion": 0,
   "requires": {
     "backend": 0,
@@ -271,7 +271,7 @@
           "name": "Lithe Agent Manager"
         },
         "data": {
-          "version": "0.2.0",
+          "version": "0.2.1",
           "permissions": [
             "agents.configuration",
             "agents.native",
@@ -303,7 +303,7 @@
               "sessionSources": [
                 {
                   "id": "sessions",
-                  "parserVersion": 1,
+                  "parserVersion": 2,
                   "roots": [
                     "${env:CODEX_HOME}/sessions",
                     "${userHome}/.codex/sessions"
@@ -317,6 +317,7 @@
                 },
                 {
                   "id": "archived",
+                  "parserVersion": 2,
                   "roots": [
                     "${env:CODEX_HOME}/archived_sessions",
                     "${userHome}/.codex/archived_sessions"

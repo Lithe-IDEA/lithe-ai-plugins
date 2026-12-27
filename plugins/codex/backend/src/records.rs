@@ -34,6 +34,14 @@
 //! so a subagent's scan skips them: the session's search would show them
 //! twice.
 //!
+//! Older Codex versions gave a subagent's file a session of its own: its
+//! `session_id` is its thread's. Its session is then the parent thread
+//! `session_meta` names, or, for a reviewer of approvals from before it did,
+//! the one its first instructions name ("Reviewed Codex session id: ...").
+//! When Codex converted these files it marked their every record as inherited
+//! although the records are the subagent's own, so that mark is not used.
+//! One that names no other session stays a session.
+//!
 //! When Core asks for `promptRanges`, each call also names the line of the
 //! user's prompt that began its turn: the latest prompt the user typed (the
 //! context Codex adds as user messages is not one), until the turn completes
@@ -278,6 +286,8 @@ struct Chunk {
     calls: BTreeMap<String, Value>,
     spans: Vec<Value>,
     compactions: Vec<String>,
+    /// The session an older reviewer's instructions name.
+    reviewed: Option<String>,
     windows: BTreeMap<String, Value>,
     limits_at: Option<i64>,
     plan: Option<String>,
@@ -315,6 +325,9 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
         };
         if state.inherited(&line) {
             continue;
+        }
+        if state.session.is_none() && line["type"] == "session_meta" {
+            chunk.reviewed = reviewed_session(&line["payload"], lines);
         }
         let at = string(&line, "timestamp").and_then(timestamp_ms);
         scan_line(&mut state, &mut chunk, &line, at, range);
@@ -491,11 +504,19 @@ fn meta(state: &mut State, chunk: &mut Chunk, payload: &Value) {
     let Some(thread) = token_of(payload, "id") else {
         return;
     };
-    let session = token_of(payload, "session_id").unwrap_or(thread);
+    let named = token_of(payload, "session_id").unwrap_or(thread);
+    let started_by = (named == thread && payload["source"]["subagent"] != Value::Null)
+        .then(|| parent_thread(payload).or(chunk.reviewed.as_deref()))
+        .flatten()
+        .filter(|parent| *parent != thread)
+        .map(str::to_string);
+    let session = started_by.as_deref().unwrap_or(named);
     state.session = Some(session.to_string());
     state.thread = (thread != session).then(|| thread.to_string());
     state.provider = token_of(payload, "model_provider").map(str::to_string);
-    state.history_start = payload["subagent_history_start_ordinal"].as_u64();
+    state.history_start = payload["subagent_history_start_ordinal"]
+        .as_u64()
+        .filter(|_| started_by.is_none());
     if state.subagent() {
         state.purpose = Some(subagent_purpose(payload).to_string());
         chunk.thread = subagent_thread(payload, session, thread);
@@ -534,6 +555,40 @@ fn subagent_purpose(payload: &Value) -> &str {
 /// The purpose of an agent another thread spawned.
 const SUBAGENT: &str = "subagent";
 
+/// The thread a subagent's `session_meta` payload says started it.
+fn parent_thread(payload: &Value) -> Option<&str> {
+    token_of(
+        &payload["source"]["subagent"]["thread_spawn"],
+        "parent_thread_id",
+    )
+    .or_else(|| token_of(payload, "parent_thread_id"))
+}
+
+/// Lines after `session_meta` in which a reviewer's instructions are.
+const INSTRUCTION_LINES: usize = 32;
+
+/// The session a reviewer of approvals was started for, when its file's first
+/// `lines` say so in the text Codex gives every reviewer.
+fn reviewed_session(payload: &Value, lines: &[Value]) -> Option<String> {
+    if payload["source"]["subagent"]["other"] != "guardian" || parent_thread(payload).is_some() {
+        return None;
+    }
+    lines
+        .iter()
+        .take(INSTRUCTION_LINES)
+        .filter_map(|line| serde_json::from_str::<Value>(string(line, "text")?).ok())
+        .filter(|line| line["type"] == "response_item" && line["payload"]["type"] == "message")
+        .find_map(|line| {
+            let blocks = line["payload"]["content"].as_array()?;
+            blocks.iter().find_map(|block| {
+                let id = string(block, "text")?.strip_prefix("Reviewed Codex session id: ")?;
+                let id = id.trim_end();
+                let uuid = id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+                uuid.then(|| id.to_string())
+            })
+        })
+}
+
 /// The parent and kind of a subagent's thread `thread` in session `session`,
 /// from its `session_meta` payload. A parent that is the session's main thread
 /// or the thread itself is left out, and so is a kind that is not a label.
@@ -549,9 +604,9 @@ fn subagent_thread(payload: &Value, session: &str, thread: &str) -> Map<String, 
     if let Some(kind) = kind.filter(|kind| token(kind)) {
         described.insert("kind".into(), kind.into());
     }
-    let parent =
-        token_of(spawn, "parent_thread_id").or_else(|| token_of(payload, "parent_thread_id"));
-    if let Some(parent) = parent.filter(|parent| *parent != session && *parent != thread) {
+    if let Some(parent) =
+        parent_thread(payload).filter(|parent| *parent != session && *parent != thread)
+    {
         described.insert("parentThreadID".into(), parent.into());
     }
     described
@@ -1745,6 +1800,84 @@ mod tests {
         let mut params = params("sessions", lines, state);
         params["threads"] = true.into();
         scan(&params).expect("scan")
+    }
+
+    /// The `session_meta` of a reviewer Codex converted from an older format:
+    /// a session of its own, with every record marked as inherited.
+    fn converted_reviewer(parent: Option<&str>) -> Value {
+        let mut meta = json!({ "id": SUB, "session_id": SUB, "cwd": "/w/app",
+            "history_mode": "paginated", "subagent_history_start_ordinal": 3,
+            "source": { "subagent": { "other": "guardian" } }, "thread_source": "subagent" });
+        if let Some(parent) = parent {
+            meta["parent_thread_id"] = parent.into();
+        }
+        ordered(0, line("2026-05-09T00:00:00.000Z", "session_meta", meta))
+    }
+
+    fn reviewer_instructions(blocks: &[&str]) -> Value {
+        let content: Vec<Value> = blocks
+            .iter()
+            .map(|text| json!({ "type": "input_text", "text": text }))
+            .collect();
+        ordered(
+            1,
+            line(
+                "2026-05-09T00:00:01.000Z",
+                "response_item",
+                json!({ "type": "message", "role": "user", "content": content }),
+            ),
+        )
+    }
+
+    #[test]
+    fn a_converted_reviewer_joins_the_session_it_reviewed() {
+        let reply = || {
+            ordered(
+                2,
+                message("2026-05-09T00:00:02.000Z", "assistant", "Allowed", false),
+            )
+        };
+        let named = format!("Reviewed Codex session id: {S}\n");
+        for file in [
+            vec![converted_reviewer(Some(S)), reply()],
+            vec![
+                converted_reviewer(None),
+                reviewer_instructions(&["TRANSCRIPT END\n", &named]),
+                reply(),
+            ],
+        ] {
+            let answer = threads_of(chunk(0, &file), None);
+            assert_eq!(answer["sessions"], json!([]));
+            assert_eq!(
+                answer["threads"],
+                json!([{ "sessionID": S, "threadID": SUB, "kind": "guardian",
+                    "startedAtMs": 1_778_284_800_000_i64,
+                    "updatedAtMs": 1_778_284_802_000_i64 }])
+            );
+            // Its later records are its own as well.
+            let later = threads_of(
+                chunk(
+                    9000,
+                    &[usage_record("2026-05-09T00:00:03.000Z", "resp_g", SUB, 5)],
+                ),
+                Some(answer["state"].clone()),
+            );
+            assert_eq!(later["calls"][0]["sessionID"], S);
+            assert_eq!(later["calls"][0]["threadID"], SUB);
+        }
+
+        // The words inside the reviewed conversation name nothing, and a
+        // reviewer that names no session stays one.
+        let quoted = format!("they wrote: {named}");
+        let alone = threads_of(
+            chunk(
+                0,
+                &[converted_reviewer(None), reviewer_instructions(&[&quoted])],
+            ),
+            None,
+        );
+        assert_eq!(alone["sessions"][0]["sessionID"], SUB);
+        assert_eq!(alone["threads"], json!([]));
     }
 
     #[test]

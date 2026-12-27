@@ -1,13 +1,9 @@
-//! Managed CLI v1 for native agents. The plugin supplies launch::{AGENT, TOOL},
-//! a launch plan builder and its existing translator. Neither CLI environment
+//! Managed CLI v1 for native agents. The plugin supplies launch::AGENT, whose
+//! ID starts its error codes, the tool of each agent it declares, a launch plan
+//! builder and its existing translator. Neither CLI environment
 //! nor stdin ever crosses the channel. The outer SDK owns trust and tools.
 
-use crate::{
-    agent_adapter,
-    launch::{AGENT, TOOL},
-    outbox::Outbox,
-    process_tree::Tree,
-};
+use crate::{agent_adapter, launch::AGENT, outbox::Outbox, process_tree::Tree};
 use lithe_plugin_sdk::{
     AgentAttachment, AgentQuestionAnswer, AgentReference, AgentSession, AgentSessionHandle,
     AgentSessionStart, Backend, BackendHandle, Context, FunctionError, PluginChannel, PluginError,
@@ -26,6 +22,13 @@ use std::{
 type ResultOf<T> = Result<T, FunctionError>;
 type Translate = fn(AgentSessionStart, Outbox) -> ResultOf<Box<dyn AgentSession>>;
 type Launch = fn(&Value, &BackendHandle) -> ResultOf<Value>;
+/// `agents[].id` and `agents[].tool` of each agent in plugin.json.
+type Agents = &'static [(&'static str, &'static str)];
+
+fn tool_of(agents: Agents, agent: &str) -> ResultOf<&'static str> {
+    let found = agents.iter().find(|(id, _)| *id == agent);
+    found.map(|(_, tool)| *tool).ok_or_else(unavailable)
+}
 
 fn unavailable() -> FunctionError {
     FunctionError::internal("agent_unavailable")
@@ -128,6 +131,7 @@ impl Channels {
 pub fn listen(
     mut outer: Backend,
     build: fn(Option<BackendHandle>) -> Result<Backend, SdkError>,
+    agents: Agents,
     launch: Launch,
     translate: Translate,
 ) -> i32 {
@@ -161,6 +165,7 @@ pub fn listen(
             host,
             scope: scope.clone(),
             channel: channel.clone(),
+            agents,
             launch,
             translate,
         };
@@ -178,11 +183,9 @@ pub fn listen(
                 })
             })?
             .suppress_success_diagnostics("agentAdapter.cli")?
-            .function("agentAdapter.lease", |params, _| {
-                if params["agentID"] != AGENT {
-                    return Err(unavailable());
-                }
-                Ok(json!({"executable":{"kind":"tool","tool":TOOL},"arguments":[]}))
+            .function("agentAdapter.lease", move |params, _| {
+                let tool = tool_of(agents, params["agentID"].as_str().unwrap_or_default())?;
+                Ok(json!({"executable":{"kind":"tool","tool":tool},"arguments":[]}))
             })?
             .on_agent_sessions(move |start, handle| adapter.start(start, handle));
         agent_adapter::serve(backend, channel, true);
@@ -224,6 +227,7 @@ struct Adapter {
     host: BackendHandle,
     scope: Arc<Scope>,
     channel: PluginChannel,
+    agents: Agents,
     launch: Launch,
     translate: Translate,
 }
@@ -247,20 +251,23 @@ impl Adapter {
 
     fn status(&self, params: &Value, ctx: &Context) -> ResultOf<Value> {
         ctx.check_cancelled()?;
-        if params["version"] != 1 || params["agentID"] != AGENT || params["method"] != "cli/status"
-        {
+        let tool = tool_of(self.agents, params["agentID"].as_str().unwrap_or_default());
+        let (true, Ok(tool)) = (
+            params["version"] == 1 && params["method"] == "cli/status",
+            tool,
+        ) else {
             return Err(self.error(
                 "unsupported",
                 "Unsupported CLI request.",
                 "不支持此 CLI 请求。",
             ));
-        }
+        };
         let reference =
             WorkspaceContext::from_value(&params["context"]).map_err(|_| unavailable())?;
         if !allowed(&self.contexts()?, &reference, None) {
             return Err(unavailable());
         }
-        let tool = match self.host.host().tools().resolve(TOOL, Some(&reference)) {
+        let tool = match self.host.host().tools().resolve(tool, Some(&reference)) {
             Ok(tool) if tool.executable.is_absolute() => tool,
             Err(e)
                 if e.details()
@@ -340,10 +347,8 @@ impl Adapter {
         start: AgentSessionStart,
         handle: AgentSessionHandle,
     ) -> ResultOf<Box<dyn AgentSession>> {
-        if start.agent_id != AGENT
-            || start.session.is_empty()
-            || !Path::new(&start.cwd).is_absolute()
-        {
+        let tool_id = tool_of(self.agents, &start.agent_id)?;
+        if start.session.is_empty() || !Path::new(&start.cwd).is_absolute() {
             return Err(unavailable());
         }
         let list = self.contexts()?;
@@ -362,10 +367,14 @@ impl Adapter {
             return Err(unavailable());
         }
         let reference = WorkspaceContext::from_value(context)?;
-        let tool = self.host.host().tools().resolve(TOOL, Some(&reference))?;
-        let params = json!({"agentID":AGENT,"cwd":start.cwd,"resume":start.resume});
+        let tool = self
+            .host
+            .host()
+            .tools()
+            .resolve(tool_id, Some(&reference))?;
+        let params = json!({"agentID":start.agent_id,"cwd":start.cwd,"resume":start.resume});
         let plan = (self.launch)(&params, &self.host)?;
-        if !tool.executable.is_absolute() || plan["executable"]["tool"] != TOOL {
+        if !tool.executable.is_absolute() || plan["executable"]["tool"] != tool_id {
             return Err(unavailable());
         }
         let mut command = Command::new(tool.executable);

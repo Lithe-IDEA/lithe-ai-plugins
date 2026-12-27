@@ -2,7 +2,7 @@
 
 让 [Lithe](https://github.com/1lck/Lithe-IDEA) 的 Agent 工具窗口直接使用 Google Antigravity CLI（`agy`）：
 在 Lithe 里通过官方 `agy acp`（Agent Client Protocol v1）流式对话、审批工具调用、切换模型/推理强度/模式和查看计划；
-在终端里运行 `agy` 与继续会话；把本机 `transcript.jsonl`（并用只读方式从 `conversation_summaries.db` 补全标题、工作目录与父子线程）交给 Lithe 统计用量、历史与全文搜索；
+在终端里运行 `agy` 与继续会话；把本机 `transcript.jsonl`（并用只读方式从 `conversation_summaries.db` 补全标题、工作目录与父子线程）交给 Lithe 统计用量、历史与全文搜索，包括命令行、桌面 App、IDE 和 Insiders 版的对话；
 在 Lithe 资源库读写 `~/.gemini/config/mcp_config.json`（`serverUrl`）和 `~/.gemini/config/hooks.json`；
 在 AI 管理窗口管理自定义 Gemini 兼容端点（`modelProvider: "gemini"` + `customModelsConfig`）；全局供应商激活的模型按 magpie 写进 `customModelsConfig.customModels` 对象（键 `lithe/<模型 ID>`，值为 `apiProvider: "API_PROVIDER_GOOGLE_GEMINI"` 和 `modelName: "gemini-api://<地址>/models/<模型>"`，用户自己的条目保留），当前模型写对应的 `lithe/` 键，读回时去掉前缀报告模型 ID；清单支持 `setProviderModels`；
 协议预设带 Lithe 的基础协议名 `wire: "geminiGenerateContent"`，Lithe 全局供应商清单里说 Gemini 协议的供应商据此出现在本 Agent 的模型选择里（[Lithe-core-rust#355](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/355)）。
@@ -14,6 +14,12 @@
 - Core 维护激活清单，插件只把它投影到 `settings.json`。正在用的供应商收到 `updateProvider` 时，省略 `provider.models` 保留原菜单（地址变化时只改托管行的端点），显式 `[]` 删除托管行。`setProviderModels` 接受 `{id}` 行。同步菜单不覆盖当前模型，也不自动选择首项或默认模型；显式 `setModel` 选择托管模型时写对应的 `lithe/` 键。
 - `antigravity.providers.read` 每次从实际 `customModelsConfig.customModels` 读取。`providers` 中与 `provider.id` 匹配的行以 `models` 返回当前端点的 `lithe/<ID>` 字符串 ID 列表（去掉 `lithe/`，没有时为 `[]`）。只算键和 Gemini `modelName` 一致的托管项；顶层 `models` 仍可包含用户标签。清空后若没有自定义端点可读，当前行是内置 Gemini API，不虚构自定义地址或模型。
 - 保留用户条目和同级设置。旧数组仍可读取，不会被对象覆盖；无法安全投影非空清单时拒绝修改。
+
+## 会话记录
+
+- 命令行、桌面 App、IDE 和 Insiders 的对话都显示为 Antigravity 的会话。同一个对话出现在两处时（例如从 App 带进 IDE）只列一次，调用也只计一次。
+- 子代理（`parent_conversation_id`）归到用户发起的那个对话，作为它的线程；子代理再启动的子代理也归到同一个对话。父对话的记录已删除时，子代理保留为单独的会话。
+- 从别的对话分出来的旁支（`conversation_parents`）是单独的会话，报告它来自哪个对话（`parentSessionID`）。
 
 ## 隐私与账号安全
 
@@ -27,7 +33,7 @@
 | --- | --- |
 | `agents.native` | 通过官方 `agy acp` 在 Agent 窗口运行流式原生会话 |
 | `agents.run` | 在终端运行 `agy`、`agy --conversation <id>` 和 `agy update` |
-| `agents.sessions.read` | 读取 `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`（并只读查询 `conversation_summaries.db` 补全元数据） |
+| `agents.sessions.read` | 读取 `~/.gemini/` 下 `antigravity-cli`（命令行）、`antigravity`（桌面 App）、`antigravity-ide`、`antigravity-insiders` 各自的 `brain/*/.system_generated/logs/transcript.jsonl`（并只读查询同目录的 `conversation_summaries.db` 补全元数据） |
 | `agents.configuration` | 声明指令、技能目录，读写 `mcp_config.json`、`hooks.json` 和 `settings.json` 的暂存副本 |
 | `backend.launch` | 启动 Rust 后端 |
 | `credentials.store` | 仅在本插件命名空间内存储自定义 Gemini 兼容端点的 API Key |

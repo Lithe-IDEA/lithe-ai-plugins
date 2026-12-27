@@ -11,7 +11,6 @@ import test from "node:test";
 import { manifest } from "../scripts/plugin.mjs";
 
 const { point, version, provider, data } = manifest.pluginExtensions.extensions[0];
-const [agent] = data.agents;
 const context = { contextID: "w", generation: 1 };
 const hello = { capabilities: { experimental: { litheFunctions: { versions: [0] }, litheLogging: { versions: [0] } } } };
 const rpc = (method, params, id) => ({ jsonrpc: "2.0", id, method, params });
@@ -19,7 +18,9 @@ const alive = (pid) => {
   try { process.kill(pid, 0); return true; } catch { return false; }
 };
 
-export function checkAdapter({ fixture, args, history }) {
+// agentID names the agent to check when the plugin has several.
+export function checkAdapter({ agentID, fixture, args, history }) {
+  const agent = data.agents.find(({ id }) => id === (agentID ?? data.agents[0].id));
   test(`${agent.id} · SDK channels and local CLI`, { timeout: 30000 }, async () => {
     const cwd = mkdtempSync(resolve(".adapter-test-"));
     const executable = resolve(cwd, "fixture");
