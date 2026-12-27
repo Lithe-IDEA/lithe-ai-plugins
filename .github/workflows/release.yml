@@ -83,7 +83,9 @@ jobs:
           # with a configuration declaration (agents[].configuration,
           # Lithe-core-rust#223); they were pre-releases until desktop-v0.8.21
           # shipped it and are stable since.
-          PRERELEASE_TAGS: ""
+          # magpie-v0.2.1 reads the ledger's gzip archives, which the Core of
+          # desktop-v0.9.0 ignores (Lithe-core-rust#437).
+          PRERELEASE_TAGS: "magpie-v0.2.1"
         run: |
           prerelease=false
           for tag in $PRERELEASE_TAGS; do
