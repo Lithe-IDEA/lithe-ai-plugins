@@ -1,6 +1,8 @@
 # Magpie · 网关历史
 
-后端只读 Core 在用户授权后传入的 `usage.jsonl`，不访问 Magpie 配置、正文归档或其他 Agent 的数据库。终端使用本机已安装的 `magpie tui`，历史解析无需启动 CLI。清单与 SDK 基线为 Core `160380f93640aa7ddb3f543a644a8f8a0cb695a5`（#368）；跨来源去重另需支持以下命名约定的 Core。
+0.2.0 起通过 `lithe.agentAdapter` 接入 Lithe Agent Manager，需要 Lithe 桌面端 `desktop-v0.9.0` 或更新版本，并启用该模块。
+
+后端只读 Core 在用户授权后传入的 `usage.jsonl`，不访问 Magpie 配置、正文归档或其他 Agent 的数据库。终端使用本机已安装的 `magpie tui`，历史解析无需启动 CLI。SDK 基线为 Core `4938dd35fc926ebc2534c4b6292bcc0f7af05913`；跨来源去重另需支持以下命名约定的 Core。
 
 | 能力 | 行为与验证 |
 | --- | --- |
