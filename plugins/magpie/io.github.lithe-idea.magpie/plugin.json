@@ -71,7 +71,7 @@
               "sessionSources": [
                 {
                   "id": "usage",
-                  "parserVersion": 1,
+                  "parserVersion": 2,
                   "roots": [
                     "${env:XDG_CONFIG_HOME}/magpie",
                     "${userHome}/.config/magpie"
@@ -80,8 +80,6 @@
                     "usage.jsonl"
                   ],
                   "format": "jsonLines",
-                  "paged": true,
-                  "convert": "magpie.sessions.convert",
                   "scan": "magpie.sessions.scan",
                   "read": "magpie.sessions.read"
                 }
