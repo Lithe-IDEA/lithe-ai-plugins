@@ -43,6 +43,8 @@
 
 ## 兼容性
 
+0.2.0 起通过 `lithe.agentAdapter` 接入 Lithe Agent Manager，需要 Lithe 桌面端 `desktop-v0.9.0` 或更新版本，并启用该模块。下面是 0.1.0 及更早版本的说明。
+
 按插件契约 v0（`schemaVersion: 0`、`pluginAPIVersion: 0`、`requires.agents: 0`）编写，0.1.0 后端固定 Core `main`
 `c44c97671d414f34de684e40deca46acfac60586`，清单兼容 Lithe 桌面端 `desktop-v0.8.27` 或更新版本。按本机 `agy 1.5.25` 核对。
 
