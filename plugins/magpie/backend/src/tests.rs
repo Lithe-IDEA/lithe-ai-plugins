@@ -19,7 +19,7 @@ fn manifest_and_icons_match_the_backend() {
     assert_eq!(source["parserVersion"], 2);
     // Converted snapshots are limited to 16 MiB, so the ledger is read directly.
     assert!(source.get("convert").is_none() && source.get("paged").is_none());
-    assert_eq!(source["include"], json!(["usage.jsonl"]));
+    assert_eq!(source["include"], json!(["usage.jsonl", "usage-archive/*.jsonl"]));
     let icon = &manifest["pluginExtensions"]["extensions"][0]["data"]["agents"][0]["icon"];
     for (key, file) in [("svg", "magpie.svg"), ("darkSvg", "magpie-dark.svg")] {
         let svg = fs::read_to_string(package.join("icons").join(file)).unwrap();

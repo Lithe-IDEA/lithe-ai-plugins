@@ -2,7 +2,7 @@
   "schemaVersion": 0,
   "id": "io.github.lithe-idea.magpie",
   "displayName": "Magpie",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "pluginAPIVersion": 0,
   "requires": {
     "backend": 0,
@@ -48,7 +48,7 @@
           "name": "Lithe Agent Manager"
         },
         "data": {
-          "version": "0.2.0",
+          "version": "0.2.1",
           "permissions": [
             "agents.run",
             "agents.sessions.read",
@@ -77,7 +77,8 @@
                     "${userHome}/.config/magpie"
                   ],
                   "include": [
-                    "usage.jsonl"
+                    "usage.jsonl",
+                    "usage-archive/*.jsonl"
                   ],
                   "format": "jsonLines",
                   "scan": "magpie.sessions.scan",
