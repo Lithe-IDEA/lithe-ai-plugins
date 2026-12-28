@@ -2,7 +2,7 @@
   "schemaVersion": 0,
   "id": "io.github.lithe-idea.pi",
   "displayName": "Pi",
-  "version": "0.3.0",
+  "version": "0.2.1",
   "pluginAPIVersion": 0,
   "requires": {
     "backend": 0,
@@ -379,7 +379,7 @@
           "name": "Lithe Agent Manager"
         },
         "data": {
-          "version": "0.3.0",
+          "version": "0.2.1",
           "permissions": [
             "agents.configuration",
             "agents.native",
