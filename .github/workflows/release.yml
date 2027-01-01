@@ -47,7 +47,7 @@ jobs:
             echo "min_desktop=$min_desktop"
           } >> "$GITHUB_OUTPUT"
 
-  # Tested, built and packaged as CI does, with the tag checked against plugin.json.
+  # A tag skips native tests and checks the version against plugin.json.
   build:
     needs: resolve
     uses: ./.github/workflows/plugin.yml

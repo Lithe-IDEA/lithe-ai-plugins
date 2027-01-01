@@ -1,9 +1,9 @@
 name: Plugin
 
 # Tests, builds and packages one plugin under plugins/. Each plugin has its own
-# caller workflow that runs this only when that plugin's directory changes;
-# release.yml runs it for a release tag, and then it also uploads the archives
-# and their SHA-256 as the release artifact.
+# caller workflow that runs this only when that plugin's directory changes.
+# A nonempty tag selects build-only mode for release.yml. The package job
+# verifies the archives and uploads them alongside the release checksums.
 on:
   workflow_call:
     inputs:
@@ -25,55 +25,113 @@ permissions:
   contents: read
 
 jobs:
-  # The backend, tested and built for each archive on the system that links it:
-  # a universal binary on macOS, x64 and ARM64 (cross-built with the MSVC ARM64
-  # tools) on Windows. The tests run on the build machine's own target.
-  backend:
-    runs-on: ${{ matrix.os }}
+  # Both MSVC targets share the SDK download and host build dependencies.
+  windows:
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     defaults:
       run:
         working-directory: plugins/${{ inputs.directory }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: darwin
-            os: macos-latest
-            targets: aarch64-apple-darwin x86_64-apple-darwin
-          - platform: windows-x64
-            os: windows-latest
-            targets: x86_64-pc-windows-msvc
-          - platform: windows-arm64
-            os: windows-latest
-            targets: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2
+        with:
+          tool: cargo-xwin@0.25.0
+      - name: Use the runner's LLVM tools for MSVC
+        run: echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/cargo-xwin/xwin
+          key: cargo-xwin-0.25.0-msvc-x64-arm64
+      - name: Cross-compile both Windows backends
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          node ../../shared/scripts/build-backend.mjs windows-x64
+          node ../../shared/scripts/build-backend.mjs windows-arm64
+      - name: Check Windows runtime dependencies
+        run: |
+          for backend in .artifacts/backend-windows-{x64,arm64}/backend.exe; do
+            llvm-objdump -p "$backend" > "$RUNNER_TEMP/imports.txt"
+            grep -i 'DLL Name:' "$RUNNER_TEMP/imports.txt"
+            if grep -Ei 'DLL Name:.*(VCRUNTIME|MSVCP|libgcc|libstdc|libwinpthread)' "$RUNNER_TEMP/imports.txt"; then
+              echo "::error::$backend requires a separate compiler runtime"
+              exit 1
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-windows-x64
+          path: plugins/${{ inputs.directory }}/.artifacts/backend-windows-x64
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-windows-arm64
+          path: plugins/${{ inputs.directory }}/.artifacts/backend-windows-arm64
+          if-no-files-found: error
+
+  # The universal binary needs Apple's SDK, lipo and codesign. Only CI runs
+  # native tests. Tag builds still validate the manifest and archives.
+  backend:
+    runs-on: ${{ inputs.tag != '' && 'macos-15-intel' || 'macos-latest' }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: plugins/${{ inputs.directory }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - name: Install the Rust targets
-        shell: bash
-        run: rustup target add ${{ matrix.targets }}
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Test the backend
-        if: matrix.platform != 'windows-arm64'
-        working-directory: plugins/${{ inputs.directory }}/backend
-        run: cargo test --locked
+        if: inputs.tag == ''
+        run: cargo test --locked --manifest-path backend/Cargo.toml
       - name: Test the SDK channel with a local CLI fixture
-        if: matrix.platform == 'darwin'
+        if: inputs.tag == ''
         run: |
           cargo build --manifest-path backend/Cargo.toml --locked -j1
           node --test --test-concurrency=1 scripts/channel.test.mjs
       - name: Build the backend
-        run: node ../../shared/scripts/build-backend.mjs ${{ matrix.platform }}
+        run: node ../../shared/scripts/build-backend.mjs darwin
       - uses: actions/upload-artifact@v4
         with:
-          name: backend-${{ matrix.platform }}
-          path: plugins/${{ inputs.directory }}/.artifacts/backend-${{ matrix.platform }}
+          name: backend-darwin
+          path: plugins/${{ inputs.directory }}/.artifacts/backend-darwin
           if-no-files-found: error
 
+  windows-test:
+    if: inputs.tag == ''
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: plugins/${{ inputs.directory }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo test --locked --manifest-path backend/Cargo.toml
+      - uses: actions/download-artifact@v4
+        with:
+          name: backend-windows-x64
+          path: plugins/${{ inputs.directory }}/.artifacts/backend-windows-x64
+      - name: Negotiate the SDK protocol with the cross-built binary
+        run: node ../../shared/testing/handshake.mjs .artifacts/backend-windows-x64/backend.exe
+
   package:
-    needs: backend
+    needs: [backend, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
