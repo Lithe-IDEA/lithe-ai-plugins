@@ -93,14 +93,14 @@ node --test --test-timeout=60000 ../../shared/scripts/*.test.mjs scripts/package
 
 ## CI
 
-[`.github/workflows/plugin.yml`](.github/workflows/plugin.yml) 为一个插件在 macOS、Windows x64、Windows ARM64 上测试和构建后端，
-再打包、核对包内容，并按 Lithe Store 的规则检查清单。`codex.yml`、`claude-code.yml`、`pi.yml`、`antigravity.yml` 和 `magpie.yml`
-只在对应插件目录、用到的 `shared/` 内容（Magpie 只用 `shared/scripts/` 和 `shared/agent_adapter.rs`）或工作流本身改动时调用它。
+[`.github/workflows/plugin.yml`](.github/workflows/plugin.yml) 在 ARM64 Ubuntu 上用 `cargo-xwin` 和 LLVM 交叉编译 Windows x64、ARM64 后端，在 macOS 上合并并签名通用二进制。
+PR 和 main 在 macOS 上运行 CLI 集成测试，在 Windows x64 上做单元测试，并用交叉编译产物验证 SDK 握手。打包后按 Lithe Store 的规则检查清单。`codex.yml`、`claude-code.yml`、`pi.yml`、`antigravity.yml` 和 `magpie.yml`
+只在对应插件目录、`shared/`或工作流本身改动时调用它。
 
 新增插件时照现有目录的结构放进 `plugins/<目录>/`，后端先用 `shared/` 里已有的代码，再照这些文件加一个调用工作流。
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送发版标签时运行：按标签找到插件，
-用 `plugin.yml` 测试、构建和打包，核对标签和 `plugin.json` 的版本一致，再把各平台 ZIP 和 SHA-256 发布成 GitHub Release。
+用 `plugin.yml` 构建、打包并验证归档，跳过原生测试，核对标签和 `plugin.json` 的版本一致，再把各平台 ZIP 和 SHA-256 发布成 GitHub Release。
 新增插件时在它的 `on.push.tags` 和 `resolve` 里各加一项。
 
 ## 版本
