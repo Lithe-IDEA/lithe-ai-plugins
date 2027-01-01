@@ -7,6 +7,10 @@
 
 use lithe_plugin_sdk::{FunctionError, PluginError};
 use serde_json::{json, Value};
+use std::path::Path;
+
+use crate::configuration::Places;
+use crate::elsewhere;
 
 /// `agents[].id` in plugin.json.
 pub const AGENT: &str = "claude";
@@ -30,6 +34,20 @@ const ARGUMENTS: &[&str] = &[
 
 /// Answers `{agentID, cwd, resume?}` with the tool and its arguments.
 pub fn launch(params: &Value) -> Result<Value, FunctionError> {
+    let home = std::env::home_dir().filter(|home| home.is_absolute());
+    launch_from(
+        params,
+        Places::of_this_user().config.as_deref(),
+        home.as_deref(),
+    )
+}
+
+/// `launch` for a user whose CLI uses config folder `own`.
+fn launch_from(
+    params: &Value,
+    own: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<Value, FunctionError> {
     if params["agentID"] != AGENT {
         return Err(PluginError::new(
             "claude.launch.unknownAgent",
@@ -41,6 +59,14 @@ pub fn launch(params: &Value) -> Result<Value, FunctionError> {
     match params.get("resume") {
         None | Some(Value::Null) => {}
         Some(Value::String(id)) if session_id(id) => {
+            if home.is_some_and(|home| elsewhere::only_elsewhere(id, own, home)) {
+                return Err(PluginError::new(
+                    "claude.launch.readOnlySession",
+                    "This conversation is kept by Claude Desktop or in another Claude config \
+                     folder. It can only be read here.",
+                )
+                .into());
+            }
             arguments.push("--resume".into());
             arguments.push(id.clone());
         }
@@ -68,6 +94,8 @@ pub fn session_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
+    use crate::store::write_lines;
 
     #[test]
     fn launches_the_declared_tool_in_stream_json() {
@@ -81,6 +109,29 @@ mod tests {
         assert!(arguments.contains(&json!("--permission-prompt-tool")));
         assert!(!arguments.contains(&json!("--resume")));
         assert!(answer.get("environment").is_none());
+    }
+
+    #[test]
+    fn a_session_kept_elsewhere_is_not_resumed() {
+        let home = Scratch::new("claude-launch");
+        let own = home.join(".claude");
+        for path in [
+            ".claude/projects/-w/own.jsonl",
+            ".claude-work/projects/-w/work.jsonl",
+        ] {
+            write_lines(&home.join(path), &[json!({})]);
+        }
+        let resume = |id: &str| {
+            launch_from(
+                &json!({ "agentID": "claude", "cwd": "/w", "resume": id }),
+                Some(&own),
+                Some(&home),
+            )
+        };
+        assert!(resume("own").is_ok());
+        // The CLI says itself that it does not know a session.
+        assert!(resume("unknown").is_ok());
+        assert!(resume("work").is_err());
     }
 
     #[test]
