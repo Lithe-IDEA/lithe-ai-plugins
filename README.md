@@ -93,8 +93,8 @@ node --test --test-timeout=60000 ../../shared/scripts/*.test.mjs scripts/package
 
 ## CI
 
-[`.github/workflows/plugin.yml`](.github/workflows/plugin.yml) 在 ARM64 Ubuntu 上用 `cargo-xwin` 和 LLVM 交叉编译 Windows x64、ARM64 后端，在 macOS 上合并并签名通用二进制。
-PR 和 main 在 macOS 上运行 CLI 集成测试，在 Windows x64 上做单元测试，并用交叉编译产物验证 SDK 握手。打包后按 Lithe Store 的规则检查清单。`codex.yml`、`claude-code.yml`、`pi.yml`、`antigravity.yml` 和 `magpie.yml`
+[`.github/workflows/plugin.yml`](.github/workflows/plugin.yml) 在 ARM64 Ubuntu 上用 `cargo-xwin` 和 LLVM 交叉编译 Windows x64、ARM64 后端，用 Zig、`cargo-zigbuild` 和 `rcodesign` 生成并签名 macOS 通用二进制。Linux 链接时读取 [系统框架符号声明](shared/darwin/README.md)，运行时使用 macOS 自带的证书和 TLS 服务。
+PR 和 main 在 Linux 上运行单元测试和 CLI 集成测试，在 Windows x64 上做单元测试，并用交叉编译产物验证 SDK 握手。打包后按 Lithe Store 的规则检查清单。`codex.yml`、`claude-code.yml`、`pi.yml`、`antigravity.yml` 和 `magpie.yml`
 只在对应插件目录、`shared/`或工作流本身改动时调用它。
 
 新增插件时照现有目录的结构放进 `plugins/<目录>/`，后端先用 `shared/` 里已有的代码，再照这些文件加一个调用工作流。

@@ -78,10 +78,9 @@ jobs:
           path: plugins/${{ inputs.directory }}/.artifacts/backend-windows-arm64
           if-no-files-found: error
 
-  # The universal binary needs Apple's SDK, lipo and codesign. Only CI runs
-  # native tests. Tag builds still validate the manifest and archives.
+  # The CLI fixtures require Unix shebangs. Run them on Linux before cross-compiling.
   backend:
-    runs-on: ${{ inputs.tag != '' && 'macos-15-intel' || 'macos-latest' }}
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     defaults:
       run:
@@ -91,8 +90,25 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Install the Rust targets
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: '0.15.2'
+          use-cache: false
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2
+        with:
+          tool: cargo-zigbuild@0.25.1
+      - name: Install the ad-hoc signer and select LLVM
+        run: |
+          cd "$RUNNER_TEMP"
+          archive=apple-codesign-0.29.0-aarch64-unknown-linux-musl
+          curl -fsSL --retry 3 --max-time 180 "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/0.29.0/$archive.tar.gz" -o rcodesign.tar.gz
+          echo '4af92c87ddf52f5f2d1258a3b4e56c7dcb8f1b2468df744976c5f139e031961f  rcodesign.tar.gz' | sha256sum -c -
+          tar -xzf rcodesign.tar.gz "$archive/rcodesign"
+          echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
       - name: Test the backend
         if: inputs.tag == ''
         run: cargo test --locked --manifest-path backend/Cargo.toml
@@ -101,8 +117,14 @@ jobs:
         run: |
           cargo build --manifest-path backend/Cargo.toml --locked -j1
           node --test --test-concurrency=1 scripts/channel.test.mjs
-      - name: Build the backend
-        run: node ../../shared/scripts/build-backend.mjs darwin
+      - name: Cross-compile and sign both Mac architectures
+        run: |
+          node ../../shared/scripts/build-backend.mjs darwin
+          backend=.artifacts/backend-darwin/backend
+          llvm-lipo "$backend" -verify_arch arm64 x86_64
+          for arch in arm64 x86_64; do
+            llvm-objdump --macho --arch="$arch" --private-headers "$backend" | grep LC_CODE_SIGNATURE
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: backend-darwin
