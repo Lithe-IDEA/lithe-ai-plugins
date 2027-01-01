@@ -171,6 +171,16 @@ nvm 或任意 npm 前缀下装的 `claude` 都能认出安装位置；原生安�
 
 `claude.sessions.read` 按 Core 记下的位置读回标题或消息，给历史列表和继续对话用。
 
+另外两个来源是 CLI 自己不看的位置，里面的会话只能查看：
+
+- `elsewhere`（根是用户目录）：`.claude?*/projects`，以及 `Library/Application Support`、`.config`、`AppData/Roaming`、`AppData/Local` 下名字带 `Claude` 或 `claude` 的文件夹里的
+  `local-agent-mode-sessions/<账号>/<组织>/<会话>/.claude/projects`（Claude Desktop 的 Cowork 会话）；
+- `packaged`（根是 `%LOCALAPPDATA%\Packages`）：以 MSIX 安装的 Claude Desktop。单独一个来源，是因为从用户目录算起，子代理文件会超过宿主最多进入的 16 层。
+
+宿主对每个来源只用第一个能解析的根目录，所以各系统的位置写在 `include` 里。`include` 不用花括号和方括号：宿主遇到它们会进入根目录下的所有文件夹。
+
+Cowork 会话的 `cwd` 是沙盒里的空目录，工作目录和标题取自桌面端的 `local_*.json`；没选文件夹时不报工作目录。继续这些会话时 `claude.launch` 回答 `claude.launch.readOnlySession`。
+
 历史里的 `tool_result` 作为工具输出展示，支持字符串和文本块，不当作用户提问或标题，也不读取图片数据。
 
 Core 传 `toolCalls: true` 时（历史分页），`tool_use` 和 `tool_result` 带上实时 `toolCall` 的字段：调用与结果共用 `toolCallID`，类别、标题、文件位置和失败状态由实时翻译的同一份代码（`tool_use_details`、`tool_result_details`）算出，`TodoWrite` 不作为工具出现，所以历史轮次和当时实时看到的一样。没传时保持原来的结果形状。
@@ -185,6 +195,9 @@ Core 传 `toolCalls: true` 时（历史分页），`tool_use` 和 `tool_result` 
   `the_users_name_outranks_the_generated_title_across_chunks`、`the_working_directory_is_the_files_project`、
   `the_state_stays_within_cores_limit`、`refuses_other_sources_and_skips_bad_lines`、`the_session_file_names_the_kind_of_each_subagent`、
   `a_subagent_file_describes_its_thread_and_the_agents_it_started`、`the_state_waits_for_a_bounded_number_of_agent_calls`；`backend/src/usage.rs` 的缓存写入拆分。
+- `backend/src/elsewhere.rs`：`the_declared_sources_select_every_place`（用 Core 的发现代码核对清单里的模式，含子代理文件，不选其他应用和 CLI 自己的目录）、
+  `a_cowork_session_has_the_folder_and_title_of_desktops_record`、`only_sessions_the_cli_cannot_find_are_elsewhere`；`backend/src/launch.rs` 的 `a_session_kept_elsewhere_is_not_resumed`；
+  `backend/src/core_cache.rs` 的 `a_cowork_session_belongs_to_the_folder_the_user_chose`。Windows、Linux 的位置只有这些测试，没有在真实安装上核对。
 - `backend/src/core_cache.rs`：`cores_cache_accepts_every_record` 经 Core 自己的会话缓存（`lithe-agent-sessions`）同步示例文件，
   Core 对插件回答的检查原样运行，并核对 Core 记下的子代理线程（类别、时间）和读回的标题；`real_sessions_pass_cores_checks`（默认忽略）对本机真实会话做同样的同步，只输出计数和错误码。
 - 2026-11-28 在 macOS 上对本机 `~/.claude/projects` 运行 `real_sessions_pass_cores_checks`：756 个文件全部读入，0 个失败，0 行跳过；

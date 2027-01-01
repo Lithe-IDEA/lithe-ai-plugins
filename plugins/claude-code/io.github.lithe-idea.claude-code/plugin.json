@@ -326,6 +326,42 @@
                   "format": "jsonLines",
                   "scan": "claude.sessions.scan",
                   "read": "claude.sessions.read"
+                },
+                {
+                  "id": "elsewhere",
+                  "parserVersion": 1,
+                  "roots": [
+                    "${userHome}"
+                  ],
+                  "include": [
+                    ".claude?*/projects/**/*.jsonl",
+                    "Library/Application Support/*Claude*/local-agent-mode-sessions/*/*/*/.claude/projects/**/*.jsonl",
+                    "Library/Application Support/*claude*/local-agent-mode-sessions/*/*/*/.claude/projects/**/*.jsonl",
+                    ".config/*Claude*/local-agent-mode-sessions/*/*/*/.claude/projects/**/*.jsonl",
+                    ".config/*claude*/local-agent-mode-sessions/*/*/*/.claude/projects/**/*.jsonl",
+                    "AppData/Roaming/*Claude*/local-agent-mode-sessions/*/*/*/.claude/projects/**/*.jsonl",
+                    "AppData/Roaming/*claude*/local-agent-mode-sessions/*/*/*/.claude/projects/**/*.jsonl",
+                    "AppData/Local/*Claude*/local-agent-mode-sessions/*/*/*/.claude/projects/**/*.jsonl",
+                    "AppData/Local/*claude*/local-agent-mode-sessions/*/*/*/.claude/projects/**/*.jsonl"
+                  ],
+                  "format": "jsonLines",
+                  "scan": "claude.sessions.scan",
+                  "read": "claude.sessions.read"
+                },
+                {
+                  "id": "packaged",
+                  "parserVersion": 1,
+                  "roots": [
+                    "${env:LOCALAPPDATA}/Packages",
+                    "${userHome}/AppData/Local/Packages"
+                  ],
+                  "include": [
+                    "*Claude*/LocalCache/*/*Claude*/local-agent-mode-sessions/*/*/*/.claude/projects/**/*.jsonl",
+                    "*claude*/LocalCache/*/*claude*/local-agent-mode-sessions/*/*/*/.claude/projects/**/*.jsonl"
+                  ],
+                  "format": "jsonLines",
+                  "scan": "claude.sessions.scan",
+                  "read": "claude.sessions.read"
                 }
               ],
               "usage": {

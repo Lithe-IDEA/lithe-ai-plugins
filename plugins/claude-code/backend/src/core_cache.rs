@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::scratch::Scratch;
 use crate::store::{self, write_lines, Declared};
-use crate::{launch::AGENT, records};
+use crate::{elsewhere, launch::AGENT, records};
 
 fn sync(store: &mut SessionStore, root: &Path) -> SyncReport {
     let declared = Declared {
@@ -134,6 +134,51 @@ fn cores_cache_accepts_every_record() {
 
     // Unchanged files are not read again.
     assert_eq!(sync(&mut store, &projects).files_unchanged, 2);
+}
+
+/// A Cowork session of Claude Desktop is listed under the folder the user gave
+/// it, with the title Desktop shows.
+#[test]
+fn a_cowork_session_belongs_to_the_folder_the_user_chose() {
+    let home = Scratch::new("claude-cowork");
+    let project = home.join("demo");
+    let organization = home.join("Claude/local-agent-mode-sessions/account/organization");
+    write_lines(
+        &organization.join("local_1c32059d-6707.json"),
+        &[json!({ "cliSessionId": S, "title": "Tidy up", "userSelectedFolders": [project] })],
+    );
+    write_lines(
+        &organization
+            .join("1c32059d/.claude/projects/session")
+            .join(format!("{S}.jsonl")),
+        &[
+            json!({ "type": "user", "sessionId": S, "cwd": "/private/var/empty",
+            "timestamp": "2027-01-01T00:00:01.000Z",
+            "message": { "role": "user", "content": "Hello" } }),
+        ],
+    );
+    let mut store = SessionStore::open(&home.join("cache")).expect("cache");
+    let source = Declared {
+        source: elsewhere::SOURCES[0],
+        root: home.join("Claude"),
+        include: "**/*.jsonl",
+    };
+    let report = store::sync(&mut store, &[source]);
+    assert_eq!(report.files_failed, 0, "{:?}", report.failures);
+    let sessions = store
+        .sessions(&SessionFilter {
+            limit: 10,
+            ..SessionFilter::default()
+        })
+        .expect("sessions");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].cwd.as_deref(), project.to_str());
+    let titles = records::read(
+        &json!({ "agentID": AGENT, "sourceID": elsewhere::SOURCES[0],
+        "mode": "titles", "items": [{ "path": sessions[0].path, "lines": [] }] }),
+    )
+    .expect("read");
+    assert_eq!(titles["items"][0]["title"], "Tidy up");
 }
 
 /// Reads this computer's real Claude Code sessions into a scratch cache and

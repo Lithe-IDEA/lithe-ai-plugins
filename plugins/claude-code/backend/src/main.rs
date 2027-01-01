@@ -19,6 +19,7 @@ mod configuration;
 #[cfg(test)]
 mod core_cache;
 mod documents;
+mod elsewhere;
 mod latest_version;
 mod launch;
 #[path = "../../../../shared/managed_cli.rs"]
@@ -240,8 +241,17 @@ mod tests {
             manifest["agents"][0]["sessionSources"][0]["id"],
             records::SOURCE
         );
-        assert_eq!(manifest["agents"][0]["sessionSources"][0]["scan"], SCAN);
-        assert_eq!(manifest["agents"][0]["sessionSources"][0]["read"], READ);
+        let sources = manifest["agents"][0]["sessionSources"]
+            .as_array()
+            .expect("session sources");
+        for (source, id) in sources[1..].iter().zip(elsewhere::SOURCES) {
+            assert_eq!(source["id"], *id);
+        }
+        assert_eq!(sources.len(), 1 + elsewhere::SOURCES.len());
+        for source in sources {
+            assert_eq!(source["scan"], SCAN);
+            assert_eq!(source["read"], READ);
+        }
         // The library reads and edits the two files the backend names, and
         // shows the agent's icon from the package.
         let library = &manifest["agents"][0]["configuration"];

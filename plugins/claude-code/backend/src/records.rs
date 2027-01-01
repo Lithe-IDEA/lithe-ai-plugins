@@ -46,13 +46,15 @@ use std::path::Path;
 use lithe_plugin_sdk::{FunctionError, PluginError};
 use serde_json::{json, Map, Value};
 
+use crate::elsewhere;
 use crate::launch::AGENT;
 use crate::line_range::Range;
 use crate::text::{head, timestamp_ms, token};
 use crate::translate::{tool_result_details, tool_title, tool_use_details};
 use crate::usage;
 
-/// `agents[].sessionSources[].id` in plugin.json.
+/// `agents[].sessionSources[].id` in plugin.json of the config folder the CLI
+/// uses; `elsewhere::SOURCES` are the others.
 pub const SOURCE: &str = "projects";
 
 /// Session IDs a file's state remembers per list.
@@ -98,12 +100,13 @@ const GENERATED: &[&str] = &[
 ];
 
 fn check_source(params: &Value) -> Result<(), FunctionError> {
-    if params["agentID"] == AGENT && params["sourceID"] == SOURCE {
+    let source = string(params, "sourceID").unwrap_or_default();
+    if params["agentID"] == AGENT && (source == SOURCE || elsewhere::SOURCES.contains(&source)) {
         return Ok(());
     }
     Err(PluginError::new(
         "claude.sessions.unknownSource",
-        "This plugin reads only Claude Code's projects directory.",
+        "This plugin reads only Claude Code's session files.",
     )
     .into())
 }
@@ -461,6 +464,20 @@ pub fn scan(params: &Value) -> Result<Value, FunctionError> {
             _ => {}
         }
     }
+    // A Cowork session ran in an empty folder of its sandbox: its project is
+    // the folder the user gave it, or none.
+    let cowork = (!subagent && !sessions.is_empty())
+        .then(|| elsewhere::cowork(Path::new(path)))
+        .flatten();
+    if let Some(record) = cowork {
+        let cwd = record.cwd.filter(|cwd| valid_cwd(cwd));
+        for session in sessions.values_mut() {
+            session.remove("cwd");
+            if let Some(cwd) = &cwd {
+                session.insert("cwd".into(), cwd.as_str().into());
+            }
+        }
+    }
     let sessions: Vec<Value> = sessions.into_values().map(Value::Object).collect();
     let mut answer = json!({
         "sessions": sessions,
@@ -588,6 +605,11 @@ fn has_text(line: &Value, key: &str) -> bool {
     string(line, key).is_some_and(|text| !text.trim().is_empty())
 }
 
+/// Whether Core takes `cwd` as a session's working directory.
+fn valid_cwd(cwd: &str) -> bool {
+    !cwd.is_empty() && cwd.len() <= MAX_CWD && !cwd.chars().any(char::is_control)
+}
+
 /// Adds what `line` says about its session to the session's record.
 fn describe(
     sessions: &mut BTreeMap<String, Map<String, Value>>,
@@ -606,9 +628,7 @@ fn describe(
     // moved to that directory's project. Its working directory is the one
     // of the project the file is in, as `claude --resume` lists it there;
     // the latest one when none matches.
-    if let Some(cwd) = string(line, "cwd")
-        .filter(|cwd| !cwd.is_empty() && cwd.len() <= MAX_CWD && !cwd.chars().any(char::is_control))
-    {
+    if let Some(cwd) = string(line, "cwd").filter(|cwd| valid_cwd(cwd)) {
         if place.project == Some(project_key(cwd).as_str()) {
             State::remember(&mut state.homed, session);
             record.insert("cwd".into(), cwd.into());
@@ -741,7 +761,13 @@ pub fn read(params: &Value) -> Result<Value, FunctionError> {
                 .filter(Value::is_object)
                 .collect();
             if titles {
-                match title(&lines) {
+                let path = string(item, "path").unwrap_or_default();
+                // Desktop's title of a Cowork session, as its own list shows it.
+                let given = (!is_subagent_file(path))
+                    .then(|| elsewhere::cowork(Path::new(path))?.title)
+                    .flatten()
+                    .and_then(|title| shown_title(&title));
+                match given.or_else(|| title(&lines)) {
                     Some(title) => json!({ "title": title }),
                     None => json!({}),
                 }
@@ -767,10 +793,15 @@ fn title(lines: &[Value]) -> Option<String> {
             Some("user") => prompt_text(line),
             _ => None,
         }?;
-        let text = crate::text::one_line(&text);
-        let text = head(&text, MAX_TITLE).trim_end();
-        (!text.is_empty()).then(|| text.to_string())
+        shown_title(&text)
     })
+}
+
+/// `text` as Core keeps a title: one line, not too long and not empty.
+fn shown_title(text: &str) -> Option<String> {
+    let text = crate::text::one_line(text);
+    let text = head(&text, MAX_TITLE).trim_end();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// The conversation of the lines: prompts, replies, thinking and tool calls.
@@ -1562,7 +1593,7 @@ mod tests {
     #[test]
     fn refuses_other_sources_and_skips_bad_lines() {
         let mut other = params("/p.jsonl", Vec::new(), None);
-        other["sourceID"] = "elsewhere".into();
+        other["sourceID"] = "unknown".into();
         assert!(scan(&other).is_err());
         let lines = vec![
             json!({ "offset": 0, "length": 4, "text": "{no" }),
