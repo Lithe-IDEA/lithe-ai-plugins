@@ -1,0 +1,46 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos, x86_64-macos ]
+install-name: '/System/Library/Frameworks/Security.framework/Versions/A/Security'
+current-version: 1.0
+compatibility-version: 1.0
+exports:
+  - targets: [ arm64-macos, x86_64-macos ]
+    symbols:
+      - _SSLCopyPeerTrust
+      - _SSLCreateContext
+      - _SSLGetBufferedReadSize
+      - _SSLGetConnection
+      - _SSLGetEnabledCiphers
+      - _SSLGetNumberEnabledCiphers
+      - _SSLGetSessionState
+      - _SSLHandshake
+      - _SSLRead
+      - _SSLSetALPNProtocols
+      - _SSLSetCertificate
+      - _SSLSetConnection
+      - _SSLSetEnabledCiphers
+      - _SSLSetIOFuncs
+      - _SSLSetPeerDomainName
+      - _SSLSetPeerID
+      - _SSLSetProtocolVersionMax
+      - _SSLSetProtocolVersionMin
+      - _SSLSetSessionOption
+      - _SSLSetSessionTicketsEnabled
+      - _SSLWrite
+      - _SecCertificateCreateWithData
+      - _SecCertificateGetTypeID
+      - _SecCopyErrorMessageString
+      - _SecIdentityCreateWithCertificate
+      - _SecIdentityGetTypeID
+      - _SecItemImport
+      - _SecKeyGetTypeID
+      - _SecKeychainCreate
+      - _SecPolicyCreateSSL
+      - _SecRandomCopyBytes
+      - _SecTrustEvaluateWithError
+      - _SecTrustSetAnchorCertificates
+      - _SecTrustSetAnchorCertificatesOnly
+      - _SecTrustSetPolicies
+      - _kSecRandomDefault
+...
