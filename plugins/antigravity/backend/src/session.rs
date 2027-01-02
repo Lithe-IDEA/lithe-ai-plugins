@@ -6,10 +6,12 @@ use lithe_plugin_sdk::{
     text_with_links, AgentAttachment, AgentQuestionAnswer, AgentReference, AgentSession,
     AgentSessionStart, FunctionError, PluginError,
 };
+use serde_json::Value;
 
 use crate::configuration;
 use crate::images::{self, Limits};
 use crate::launch::{self, AGENT};
+use crate::opening::Opening;
 use crate::outbox::{Effects, Outbox};
 use crate::references::prompt_text;
 use crate::translate::{ImageBlock, Translator};
@@ -22,6 +24,7 @@ pub struct AntigravitySession {
 impl AntigravitySession {
     pub fn start(
         start: AgentSessionStart,
+        opening: &Value,
         outbox: Outbox,
     ) -> Result<Box<dyn AgentSession>, FunctionError> {
         if start.agent_id != AGENT {
@@ -47,6 +50,7 @@ impl AntigravitySession {
             translator: Translator::new(&start.cwd, start.resume.as_deref())
                 .with_tool_commands(start.tool_commands)
                 .with_composer_items(start.composer_items)
+                .with_opening(Opening::of(opening))
                 .with_mcp_servers(&if start.composer_items {
                     configuration::user_home()
                         .map(|home| configuration::mcp_server_names(&home))
@@ -218,7 +222,7 @@ impl AgentSession for AntigravitySession {
 mod tests {
     use super::*;
     use lithe_plugin_sdk::AgentComposerKind;
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     #[test]
     fn references_stay_in_supported_acp_text_blocks_including_queued_prompts() {

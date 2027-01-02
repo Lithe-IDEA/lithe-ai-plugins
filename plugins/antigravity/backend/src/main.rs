@@ -40,6 +40,8 @@ mod limits;
 mod line_range;
 #[path = "../../../../shared/names.rs"]
 mod names;
+#[path = "../../../../shared/opening.rs"]
+mod opening;
 #[path = "../../../../shared/outbox.rs"]
 mod outbox;
 #[path = "../../../../shared/probe_answer.rs"]
@@ -118,6 +120,7 @@ fn build(outer: Option<lithe_plugin_sdk::BackendHandle>) -> Result<Backend, SdkE
         .on_agent_sessions(move |start, handle| {
             AntigravitySession::start(
                 start,
+                &serde_json::Value::Null,
                 outbox::Outbox::new(handle, diagnostics.clone(), None),
             )
         });

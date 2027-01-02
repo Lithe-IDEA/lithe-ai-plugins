@@ -30,12 +30,12 @@ const ARGUMENTS: &[&str] = &[
     // Tool permissions come to Lithe as can_use_tool control requests.
     "--permission-prompt-tool",
     "stdio",
+    // Only offers the mode `bypassPermissions`: without it the CLI refuses to
+    // switch to it later. The session starts in the mode the user configured.
+    "--allow-dangerously-skip-permissions",
 ];
-/// For a session that must not ask for permission. The CLI takes the mode
-/// `bypassPermissions` only when it was started with this.
-const UNATTENDED: &str = "--dangerously-skip-permissions";
 
-/// Answers `{agentID, cwd, resume?, unattended?}` with the tool and its arguments.
+/// Answers `{agentID, cwd, resume?}` with the tool and its arguments.
 pub fn launch(params: &Value) -> Result<Value, FunctionError> {
     let home = std::env::home_dir().filter(|home| home.is_absolute());
     launch_from(
@@ -59,9 +59,6 @@ fn launch_from(
         .into());
     }
     let mut arguments: Vec<String> = ARGUMENTS.iter().map(|a| a.to_string()).collect();
-    if params["unattended"] == true {
-        arguments.push(UNATTENDED.into());
-    }
     match params.get("resume") {
         None | Some(Value::Null) => {}
         Some(Value::String(id)) if session_id(id) => {
@@ -102,23 +99,6 @@ mod tests {
     use super::*;
     use crate::scratch::Scratch;
     use crate::store::write_lines;
-
-    #[test]
-    fn skips_permissions_only_when_unattended() {
-        let skips = |params: Value| {
-            launch(&params).expect("launch")["arguments"]
-                .as_array()
-                .expect("arguments")
-                .contains(&json!(UNATTENDED))
-        };
-        assert!(skips(
-            json!({ "agentID": "claude", "cwd": "/w", "unattended": true })
-        ));
-        assert!(!skips(
-            json!({ "agentID": "claude", "cwd": "/w", "unattended": false })
-        ));
-        assert!(!skips(json!({ "agentID": "claude", "cwd": "/w" })));
-    }
 
     #[test]
     fn launches_the_declared_tool_in_stream_json() {

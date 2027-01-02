@@ -12,6 +12,7 @@
 
 use serde_json::{json, Value};
 
+use crate::opening::set_access;
 use crate::text::label;
 
 /// The model setting's ID.
@@ -27,30 +28,46 @@ const MAX_LABEL: usize = 1024;
 /// Claude Code's effort levels from least to most; a level it adds later is
 /// listed after them, in its order.
 const EFFORT_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+pub const AUTO: &str = "auto";
+pub const BYPASS: &str = "bypassPermissions";
 /// The permission modes Lithe offers: the values `--permission-mode` and
 /// `set_permission_mode` take, named as Claude Code's own mode picker names
 /// them, in the order Shift+Tab cycles through them. Claude Code lists no
 /// modes over its protocol, so the plugin keeps this list with the CLI it
-/// supports. Bypassing permissions is not offered: the CLI takes it only when
-/// launched with `--dangerously-skip-permissions`; a session already in it
-/// shows it so the user can leave it.
-const MODES: &[(&str, &str, &str)] = &[
-    ("default", "Manual", "Ask before edits and commands"),
-    ("acceptEdits", "Accept edits", "Edit files without asking"),
+/// supports, each with what it lets the agent do. The CLI takes
+/// `bypassPermissions` because it is launched with
+/// `--allow-dangerously-skip-permissions`.
+const MODES: &[(&str, &str, &str, &str)] = &[
+    ("default", "Manual", "Ask before edits and commands", "ask"),
+    (
+        "acceptEdits",
+        "Accept edits",
+        "Edit files without asking",
+        "edit",
+    ),
     (
         "plan",
         "Plan",
         "Plan without editing files or running commands",
+        "plan",
     ),
     (
-        "auto",
+        AUTO,
         "Auto",
         "A safety check approves routine actions and asks about risky ones",
+        "auto",
     ),
     (
         "dontAsk",
         "Don't Ask",
         "Never ask; do only what your permission rules allow",
+        "deny",
+    ),
+    (
+        BYPASS,
+        "Bypass Permissions",
+        "Never ask; run every command and edit",
+        "full",
     ),
 ];
 
@@ -79,6 +96,8 @@ pub struct Settings {
     /// when several values resolve to it.
     chosen: Option<String>,
     mode: Option<String>,
+    /// Lithe takes `access` with a value.
+    pub named: bool,
 }
 
 /// An ID or value Core accepts: 1 to 1 KiB on one line, kept as the CLI
@@ -103,15 +122,6 @@ fn effort_name(effort: &str) -> String {
         "high" => "High",
         "xhigh" => "Extra high",
         "max" => "Max",
-        other => other,
-    }
-    .to_string()
-}
-
-/// The name shown for a mode Lithe does not offer but the CLI is in.
-fn mode_name(mode: &str) -> String {
-    match mode {
-        "bypassPermissions" => "Bypass Permissions",
         other => other,
     }
     .to_string()
@@ -228,8 +238,7 @@ impl Settings {
                 .current()
                 .is_some_and(|model| model.efforts.iter().any(|effort| effort == value)),
             MODE => {
-                MODES.iter().any(|(mode, _, _)| *mode == value)
-                    || self.mode.as_deref() == Some(value)
+                MODES.iter().any(|(mode, ..)| *mode == value) || self.mode.as_deref() == Some(value)
             }
             _ => false,
         }
@@ -278,11 +287,15 @@ impl Settings {
     fn mode_option(&self) -> Option<Value> {
         let mode = self.mode.as_deref()?;
         let mut values: Vec<Value> = Vec::new();
-        if !MODES.iter().any(|(known, _, _)| *known == mode) {
-            values.push(json!({ "value": mode, "name": mode_name(mode) }));
+        if !MODES.iter().any(|(known, ..)| *known == mode) {
+            values.push(json!({ "value": mode, "name": mode }));
         }
-        for (known, name, description) in MODES {
-            values.push(json!({ "value": known, "name": name, "description": description }));
+        for (known, name, description, access) in MODES {
+            let mut value = json!({ "value": known, "name": name, "description": description });
+            if self.named {
+                set_access(&mut value, Some(access));
+            }
+            values.push(value);
         }
         Some(
             json!({ "id": MODE, "name": "Permission mode", "category": "mode",
@@ -383,7 +396,7 @@ mod tests {
             json!({ "value": "xhigh", "name": "Extra high" })
         );
         assert_eq!(options[2]["currentValue"], "default");
-        assert_eq!(options[2]["options"].as_array().map(Vec::len), Some(5));
+        assert_eq!(options[2]["options"].as_array().map(Vec::len), Some(6));
         assert_eq!(
             options[2]["options"][3],
             json!({ "value": "auto", "name": "Auto",
@@ -404,7 +417,8 @@ mod tests {
     fn values_in_force_but_not_offered_are_shown_and_can_be_left() {
         let mut settings = initialized();
         settings.applied(&json!({ "applied": { "model": "claude-custom-1", "effort": "low" } }));
-        settings.moved_to("bypassPermissions");
+        settings.moved_to("later");
+        settings.named = true;
         let event = settings.event().expect("event");
         let options = event["configOptions"].as_array().expect("settings");
         assert_eq!(options.len(), 2, "no effort for an unlisted model");
@@ -413,12 +427,13 @@ mod tests {
             options[0]["options"][0],
             json!({ "value": "claude-custom-1", "name": "claude-custom-1" })
         );
-        assert_eq!(options[1]["currentValue"], "bypassPermissions");
+        assert_eq!(options[1]["currentValue"], "later");
         assert_eq!(
             options[1]["options"][0],
-            json!({ "value": "bypassPermissions", "name": "Bypass Permissions" })
+            json!({ "value": "later", "name": "later" })
         );
-        assert_eq!(options[1]["options"].as_array().map(Vec::len), Some(6));
+        assert_eq!(options[1]["options"].as_array().map(Vec::len), Some(7));
+        assert_eq!(options[1]["options"][6]["access"], "full");
         assert!(settings.offers(MODE, "plan"));
         assert!(settings.offers(MODE, "auto"));
         assert!(settings.offers(MODE, "dontAsk"));
@@ -427,7 +442,8 @@ mod tests {
 
         // Once left, a mode Lithe does not offer is gone.
         settings.moved_to("default");
-        assert!(!settings.offers(MODE, "bypassPermissions"));
+        assert!(!settings.offers(MODE, "later"));
+        assert!(settings.offers(MODE, BYPASS));
         assert_eq!(Settings::default().event(), None);
     }
 }

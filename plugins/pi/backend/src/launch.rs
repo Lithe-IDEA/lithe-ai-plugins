@@ -58,7 +58,7 @@ const ARGUMENTS: &[&str] = &["--mode", "rpc"];
 /// For an Oh My Pi session that must not ask for permission. Pi never asks.
 const UNATTENDED: &str = "--auto-approve";
 
-/// Answers `{agentID, cwd, resume?, unattended?}` with the tool and its arguments.
+/// Answers `{agentID, cwd, resume?, permissions?, unattended?}` with the tool and its arguments.
 pub fn launch(params: &Value) -> Result<Value, FunctionError> {
     let Some(cli) = params["agentID"].as_str().and_then(Cli::of) else {
         return Err(PluginError::new(
@@ -68,7 +68,8 @@ pub fn launch(params: &Value) -> Result<Value, FunctionError> {
         .into());
     };
     let mut arguments: Vec<String> = ARGUMENTS.iter().map(|a| a.to_string()).collect();
-    if params["unattended"] == true && cli == Cli::Omp {
+    let never_asks = params["unattended"] == true || params["permissions"] == "full";
+    if never_asks && cli == Cli::Omp {
         arguments.push(UNATTENDED.into());
     }
     match params.get("resume") {
@@ -105,14 +106,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn approves_everything_only_when_unattended() {
+    fn approves_everything_only_when_it_must_not_ask() {
         let arguments = |params: Value| launch(&params).expect("launch")["arguments"].clone();
         assert_eq!(
             arguments(json!({ "agentID": "omp", "cwd": "/w", "unattended": true })),
             json!(["--mode", "rpc", UNATTENDED])
         );
+        assert_eq!(
+            arguments(json!({ "agentID": "omp", "cwd": "/w", "permissions": "full" })),
+            json!(["--mode", "rpc", UNATTENDED])
+        );
         for params in [
             json!({ "agentID": "omp", "cwd": "/w", "unattended": false }),
+            json!({ "agentID": "omp", "cwd": "/w", "permissions": "auto" }),
             json!({ "agentID": "pi", "cwd": "/w", "unattended": true }),
         ] {
             assert_eq!(arguments(params), json!(ARGUMENTS));

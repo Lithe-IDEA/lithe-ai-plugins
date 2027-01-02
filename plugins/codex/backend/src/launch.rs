@@ -16,16 +16,8 @@ pub const AGENT: &str = "codex";
 pub const TOOL: &str = "io.github.lithe-idea.codex:codex";
 
 const ARGUMENTS: &[&str] = &["app-server", "--listen", "stdio://"];
-/// For a session that must not ask for permission: Codex's Full Access, over
-/// what the user's configuration says.
-const UNATTENDED: &[&str] = &[
-    "-c",
-    "default_permissions=\":danger-full-access\"",
-    "-c",
-    "approval_policy=\"never\"",
-];
 
-/// Answers `{agentID, cwd, resume?, unattended?}` with the tool and its arguments.
+/// Answers `{agentID, cwd, resume?}` with the tool and its arguments.
 pub fn launch(params: &Value) -> Result<Value, FunctionError> {
     if params["agentID"] != AGENT {
         return Err(PluginError::new(
@@ -45,11 +37,7 @@ pub fn launch(params: &Value) -> Result<Value, FunctionError> {
             .into())
         }
     }
-    let mut arguments = ARGUMENTS.to_vec();
-    if params["unattended"] == true {
-        arguments.extend(UNATTENDED);
-    }
-    Ok(json!({ "executable": { "kind": "tool", "tool": TOOL }, "arguments": arguments }))
+    Ok(json!({ "executable": { "kind": "tool", "tool": TOOL }, "arguments": ARGUMENTS }))
 }
 
 /// A Codex thread ID: a UUID in practice; letters, digits, `-` and `_`,
@@ -73,27 +61,6 @@ mod tests {
             answer,
             json!({ "executable": { "kind": "tool", "tool": TOOL },
                 "arguments": ["app-server", "--listen", "stdio://"] })
-        );
-    }
-
-    #[test]
-    fn has_full_access_only_when_unattended() {
-        let arguments = |params: Value| launch(&params).expect("launch")["arguments"].clone();
-        assert_eq!(
-            arguments(json!({ "agentID": "codex", "cwd": "/w", "unattended": true })),
-            json!([
-                "app-server",
-                "--listen",
-                "stdio://",
-                "-c",
-                "default_permissions=\":danger-full-access\"",
-                "-c",
-                "approval_policy=\"never\""
-            ])
-        );
-        assert_eq!(
-            arguments(json!({ "agentID": "codex", "cwd": "/w", "unattended": false })),
-            json!(ARGUMENTS)
         );
     }
 

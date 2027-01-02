@@ -67,6 +67,8 @@ mod lookup;
 mod names;
 #[path = "../../../../shared/network.rs"]
 mod network;
+#[path = "../../../../shared/opening.rs"]
+mod opening;
 #[path = "../../../../shared/outbox.rs"]
 mod outbox;
 #[path = "../../../../shared/percent.rs"]
@@ -151,6 +153,7 @@ fn build(outer: Option<lithe_plugin_sdk::BackendHandle>) -> Result<Backend, SdkE
         .on_agent_sessions(move |start, handle| {
             CodexSession::start(
                 start,
+                &serde_json::Value::Null,
                 outbox::Outbox::new(handle, diagnostics.clone(), None),
             )
         });
@@ -473,7 +476,7 @@ mod tests {
         assert_eq!(mode["category"], "mode");
         assert_eq!(mode["currentValue"], ":workspace");
         assert_eq!(mode["options"][0]["name"], "Read Only");
-        assert_eq!(mode["options"].as_array().map(Vec::len), Some(2));
+        assert_eq!(mode["options"].as_array().map(Vec::len), Some(4));
 
         let id = core.written[5]["id"].clone();
         core.output(&[

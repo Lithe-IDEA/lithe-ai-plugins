@@ -140,6 +140,7 @@ fn build(outer: Option<lithe_plugin_sdk::BackendHandle>) -> Result<Backend, SdkE
         .on_agent_sessions(move |start, handle| {
             PiSession::start(
                 start,
+                &serde_json::Value::Null,
                 outbox::Outbox::new(handle, diagnostics.clone(), None),
             )
         });

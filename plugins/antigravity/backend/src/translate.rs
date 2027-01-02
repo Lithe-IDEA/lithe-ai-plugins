@@ -26,6 +26,7 @@ use lithe_plugin_sdk::{AgentComposerKind, AgentQuestionAnswer};
 use serde_json::{json, Value};
 
 use crate::composer::{self, Catalog};
+use crate::opening::{set_access, Opening, Permissions};
 use crate::outbox::Effects;
 use crate::questions::{Form, Unmappable};
 use crate::text::{head, label, one_line, tail};
@@ -105,6 +106,35 @@ struct QueuedPrompt {
     images: Vec<ImageBlock>,
 }
 
+/// The mode the plugin adds to agy's: it approves every permission request
+/// itself, as the CLI's `--dangerously-skip-permissions` does, which cannot be
+/// switched in a running session.
+const SKIP: &str = "(skip-permissions)";
+/// agy's mode that asks before everything.
+const ASKING: &str = "default";
+
+/// What agy's mode `value` lets it do, nothing for one this plugin does not
+/// know.
+fn mode_access(value: &str) -> Option<&'static str> {
+    Some(match value {
+        ASKING => "ask",
+        "accept-edits" => "edit",
+        "plan" => "plan",
+        "auto" => "auto",
+        SKIP => "full",
+        _ => return None,
+    })
+}
+
+/// The ID of the option that allows a request, once rather than always.
+fn allowing_option(options: &Value) -> Option<&str> {
+    let options = options.as_array()?;
+    ["allow_once", "allow_always"].iter().find_map(|kind| {
+        let option = options.iter().find(|option| option["kind"] == *kind)?;
+        option["optionId"].as_str().filter(|id| !id.is_empty())
+    })
+}
+
 pub struct Translator {
     cwd: String,
     resume: Option<String>,
@@ -126,6 +156,15 @@ pub struct Translator {
     current_model: Option<String>,
     current_effort: Option<String>,
     config_options: Vec<Value>,
+    /// Settings to send, one after the other: agy works on several at once
+    /// and may end up with an earlier pick.
+    picks: Vec<(String, String)>,
+    /// What the user wants the session to do without asking once it is open.
+    opening: Option<Permissions>,
+    /// The plugin answers the CLI's permission requests itself ([`SKIP`]).
+    skips: bool,
+    /// Lithe takes `access` with a setting's value.
+    named: bool,
     noted: HashSet<&'static str>,
     tool_commands: bool,
     catalog: Catalog,
@@ -155,6 +194,10 @@ impl Translator {
             current_model: None,
             current_effort: None,
             config_options: Vec::new(),
+            picks: Vec::new(),
+            opening: None,
+            skips: false,
+            named: false,
             noted: HashSet::new(),
             tool_commands: false,
             catalog: Catalog::default(),
@@ -164,6 +207,12 @@ impl Translator {
 
     pub fn with_tool_commands(mut self, tool_commands: bool) -> Self {
         self.tool_commands = tool_commands;
+        self
+    }
+
+    pub fn with_opening(mut self, opening: Opening) -> Self {
+        self.opening = opening.permissions;
+        self.named = opening.setting_access;
         self
     }
 
@@ -218,7 +267,7 @@ impl Translator {
         self.tools.clear();
         self.usage = Counts::default();
 
-        if let Some(session_id) = self.session_id.clone() {
+        if let Some(session_id) = self.session_id.clone().filter(|_| !self.setting()) {
             self.write_prompt(&session_id, turn, text, &images, &mut effects);
         } else {
             self.queued_prompt = Some(QueuedPrompt {
@@ -245,6 +294,11 @@ impl Translator {
             return effects;
         }
         self.turn_cancelled = true;
+        if self.session_id.is_some() && self.queued_prompt.take().is_some() {
+            // It waits for a setting; the CLI does not know of it yet.
+            self.end_turn(&mut effects, "cancelled", None);
+            return effects;
+        }
         if let Some(session_id) = &self.session_id {
             effects.write(json!({
                 "jsonrpc": "2.0",
@@ -374,13 +428,110 @@ impl Translator {
     /// Updates a session config option (`model`, `thought_level`, `mode`).
     pub fn set_setting(&mut self, option: &str, value: &str) -> Effects {
         let mut effects = Effects::default();
-        let Some(session_id) = self.session_id.clone() else {
+        if self.session_id.is_none() {
             return effects;
-        };
-        if !self.is_valid_option(option, value) {
+        }
+        let skip = self.is_mode(option) && value == SKIP;
+        if !skip && !self.is_valid_option(option, value) {
             self.emit_config_options(&mut effects);
             return effects;
         }
+        if self.is_mode(option) {
+            self.skips = skip;
+            if !skip && self.turn.is_some() && self.mode() != Some(value) {
+                self.notice(
+                    &mut effects,
+                    "info",
+                    "Antigravity applies the new mode from your next message; until then it asks as before. Skip permissions applies at once.",
+                    "antigravity.modeNextTurn",
+                );
+            }
+        }
+        // Skipping needs the CLI to ask, so that the plugin can answer.
+        let value = if skip { ASKING } else { value };
+        if self.picks.is_empty() && !self.setting() && self.current(option) == Some(value) {
+            self.emit_config_options(&mut effects);
+            return effects;
+        }
+        self.picks.retain(|(picked, _)| picked != option);
+        self.picks.push((option.to_string(), value.to_string()));
+        self.send_pick(&mut effects);
+        effects
+    }
+
+    /// Whether the CLI still works on a setting.
+    fn setting(&self) -> bool {
+        self.in_flight
+            .values()
+            .any(|kind| matches!(kind, RequestKind::SetConfig))
+    }
+
+    fn is_mode(&self, option: &str) -> bool {
+        self.config_options
+            .iter()
+            .any(|known| known["id"] == option && known["category"] == "mode")
+    }
+
+    /// The CLI's value of the setting `option`.
+    fn current(&self, option: &str) -> Option<&str> {
+        let known = self.config_options.iter().find(|o| o["id"] == option)?;
+        known["currentValue"].as_str()
+    }
+
+    /// The CLI's own mode.
+    fn mode(&self) -> Option<&str> {
+        let mode = self
+            .config_options
+            .iter()
+            .find(|o| o["category"] == "mode")?;
+        mode["currentValue"].as_str()
+    }
+
+    /// Has the session do what the user wants new ones to do without asking.
+    fn open_as_wanted(&mut self, effects: &mut Effects) {
+        let value = match self.opening.take() {
+            Some(Permissions::Auto) => "auto",
+            Some(Permissions::Full) => SKIP,
+            None => return,
+        };
+        let mode = self.config_options.iter().find(|o| o["category"] == "mode");
+        match mode
+            .and_then(|mode| mode["id"].as_str())
+            .map(str::to_string)
+        {
+            Some(mode) => {
+                let set = self.set_setting(&mode, value);
+                effects.writes.extend(set.writes);
+                effects.events.extend(set.events);
+            }
+            // A CLI without modes still asks the plugin.
+            None => self.skips = value == SKIP,
+        }
+    }
+
+    /// Sends the next setting, or, once all are set, reports them and sends
+    /// the prompt that waited for them.
+    fn send_pick(&mut self, effects: &mut Effects) {
+        if self.setting() {
+            return;
+        }
+        let Some(session_id) = self.session_id.clone() else {
+            return;
+        };
+        if self.picks.is_empty() {
+            self.emit_config_options(effects);
+            if let Some(queued) = self.queued_prompt.take() {
+                self.write_prompt(
+                    &session_id,
+                    queued.turn,
+                    &queued.text,
+                    &queued.images,
+                    effects,
+                );
+            }
+            return;
+        }
+        let (option, value) = self.picks.remove(0);
         let id = self.alloc_id(RequestKind::SetConfig);
         effects.write(json!({
             "jsonrpc": "2.0",
@@ -392,7 +543,6 @@ impl Translator {
                 "value": value,
             }
         }));
-        effects
     }
 
     /// Processes stdout lines from `agy acp`.
@@ -571,7 +721,7 @@ impl Translator {
                 }
                 RequestKind::SetConfig => {
                     self.notice(effects, "warning", &err_msg, "antigravity.settingRefused");
-                    self.emit_config_options(effects);
+                    self.send_pick(effects);
                 }
                 RequestKind::Prompt(_) => {}
             }
@@ -636,11 +786,8 @@ impl Translator {
                         "steering": true,
                         "questions": true,
                     }));
-                    self.emit_config_options(effects);
-
-                    if let Some(queued) = self.queued_prompt.take() {
-                        self.write_prompt(&sid, queued.turn, &queued.text, &queued.images, effects);
-                    }
+                    self.open_as_wanted(effects);
+                    self.send_pick(effects);
                 }
             }
             RequestKind::Prompt(turn) => {
@@ -680,7 +827,7 @@ impl Translator {
                 if result.get("configOptions").is_some() {
                     self.update_config_options_from_value(result);
                 }
-                self.emit_config_options(effects);
+                self.send_pick(effects);
             }
         }
     }
@@ -821,6 +968,16 @@ impl Translator {
             effects.write(cancel_permission(rpc_id));
             return;
         };
+        if self.skips {
+            if let Some(option) = allowing_option(&message["params"]["options"]) {
+                effects.write(json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": { "outcome": { "outcome": "selected", "optionId": option } }
+                }));
+                return;
+            }
+        }
         if self.pending_permissions.len() >= MAX_PENDING {
             effects.write(cancel_permission(rpc_id));
             self.once(
@@ -1188,13 +1345,33 @@ impl Translator {
         })
     }
 
+    /// Reports the settings, unless more of them are on their way to the CLI:
+    /// what it has now would undo the user's picks on screen.
     fn emit_config_options(&self, effects: &mut Effects) {
-        if !self.config_options.is_empty() {
-            effects.event(json!({
-                "kind": "configOptions",
-                "configOptions": self.config_options,
-            }));
+        if self.config_options.is_empty() || self.setting() || !self.picks.is_empty() {
+            return;
         }
+        let mut options = self.config_options.clone();
+        for mode in options.iter_mut().filter(|o| o["category"] == "mode") {
+            if self.skips {
+                mode["currentValue"] = SKIP.into();
+            }
+            if let Some(values) = mode["options"].as_array_mut() {
+                values.truncate(MAX_CONFIG_VALUES - 1);
+                values.push(json!({ "value": SKIP, "name": "Skip permissions",
+                    "description": "Approve every request without asking." }));
+                if self.named {
+                    for value in values {
+                        let access = mode_access(value["value"].as_str().unwrap_or_default());
+                        set_access(value, access);
+                    }
+                }
+            }
+        }
+        effects.event(json!({
+            "kind": "configOptions",
+            "configOptions": options,
+        }));
     }
 
     fn end_turn(&mut self, effects: &mut Effects, reason: &str, message: Option<String>) {
@@ -1918,6 +2095,154 @@ mod tests {
         let known = translator.output(&[line(json!({ "method": "session/update", "params": {
             "sessionId": "s1", "update": { "sessionUpdate": "current_mode_update", "currentModeId": "plan" } } }))]);
         assert_eq!(known.events[0]["configOptions"][1]["currentValue"], "plan");
+    }
+
+    fn modes(current: &str) -> Value {
+        json!([{ "id": "mode", "category": "mode", "name": "Mode", "currentValue": current,
+            "options": [{ "value": "default", "name": "Default" },
+                { "value": "accept-edits", "name": "Accept edits" }, { "value": "auto", "name": "Auto" }] }])
+    }
+
+    /// A session that opens with `permissions` in agy's default mode.
+    fn with_modes(permissions: &str) -> (Translator, Effects) {
+        let mut translator = Translator::new("/w", None).with_opening(Opening::of(
+            &json!({ "permissions": permissions, "settingAccess": true }),
+        ));
+        translator.initialize();
+        translator.output(&[line(json!({ "id": 1, "result": { "protocolVersion": 1 } }))]);
+        let opened = translator.output(&[line(json!({ "id": 2, "result": {
+            "sessionId": "s1", "configOptions": modes("default") } }))]);
+        (translator, opened)
+    }
+
+    fn sent(effects: &Effects) -> Vec<(String, String)> {
+        effects
+            .writes
+            .iter()
+            .map(|line| {
+                let line: Value = serde_json::from_str(line).unwrap();
+                let value = line["params"]["value"].as_str().unwrap_or_default();
+                (
+                    line["method"].as_str().unwrap_or_default().into(),
+                    value.into(),
+                )
+            })
+            .collect()
+    }
+
+    fn set(value: &str) -> Vec<(String, String)> {
+        vec![("session/set_config_option".into(), value.into())]
+    }
+
+    fn shown(effects: &Effects) -> Option<&str> {
+        let report = effects
+            .events
+            .iter()
+            .rfind(|e| e["kind"] == "configOptions")?;
+        report["configOptions"][0]["currentValue"].as_str()
+    }
+
+    fn asked(id: u64) -> String {
+        line(
+            json!({ "id": id, "method": "session/request_permission", "params": {
+            "sessionId": "s1", "toolCall": { "toolCallId": "c", "title": "ls" }, "options": [
+                { "optionId": "always", "name": "Always", "kind": "allow_always" },
+                { "optionId": "once", "name": "Allow", "kind": "allow_once" },
+                { "optionId": "no", "name": "Deny", "kind": "reject_once" }] } }),
+        )
+    }
+
+    #[test]
+    fn quick_picks_reach_the_cli_one_at_a_time_and_the_last_one_stays() {
+        let (mut t, opened) = with_modes("");
+        assert_eq!(shown(&opened), Some("default"));
+        assert_eq!(
+            sent(&t.set_setting("mode", "accept-edits")),
+            set("accept-edits")
+        );
+        // Picked while the CLI still works on the first.
+        assert_eq!(t.set_setting("mode", "default"), Effects::default());
+        assert_eq!(t.set_setting("mode", "auto"), Effects::default());
+        let first = t.output(&[line(
+            json!({ "id": 3, "result": { "configOptions": modes("accept-edits") } }),
+        )]);
+        assert_eq!(sent(&first), set("auto"));
+        assert_eq!(shown(&first), None, "an overtaken pick does not show");
+        let late = t.output(&[line(json!({ "method": "session/update", "params": { "sessionId": "s1",
+            "update": { "sessionUpdate": "current_mode_update", "currentModeId": "accept-edits" } } }))]);
+        assert_eq!(shown(&late), None);
+        let last = t.output(&[line(
+            json!({ "id": 4, "result": { "configOptions": modes("auto") } }),
+        )]);
+        assert_eq!(shown(&last), Some("auto"));
+    }
+
+    #[test]
+    fn the_first_prompt_waits_for_the_mode_the_user_wants() {
+        let (mut t, opened) = with_modes("auto");
+        assert_eq!(sent(&opened), set("auto"));
+        assert!(t.prompt(1, "go", Vec::new()).writes.is_empty());
+        let done = t.output(&[line(
+            json!({ "id": 3, "result": { "configOptions": modes("auto") } }),
+        )]);
+        assert_eq!(sent(&done)[0].0, "session/prompt");
+        assert_eq!(shown(&done), Some("auto"));
+
+        // A prompt cancelled meanwhile is not sent.
+        let (mut t, _) = with_modes("auto");
+        t.prompt(1, "go", Vec::new());
+        assert_eq!(t.cancel(1).events[0]["reason"], "cancelled");
+        let done = t.output(&[line(
+            json!({ "id": 3, "result": { "configOptions": modes("auto") } }),
+        )]);
+        assert!(done.writes.is_empty());
+    }
+
+    #[test]
+    fn skipping_permissions_answers_the_cli_at_once() {
+        let (mut t, opened) = with_modes("full");
+        assert!(opened.writes.is_empty(), "the CLI asks already");
+        assert_eq!(shown(&opened), Some(SKIP));
+        let report = opened
+            .events
+            .iter()
+            .rfind(|e| e["kind"] == "configOptions")
+            .unwrap();
+        let access: Vec<&Value> = report["configOptions"][0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| &value["access"])
+            .collect();
+        assert_eq!(json!(access), json!(["ask", "edit", "auto", "full"]));
+
+        t.prompt(1, "go", Vec::new());
+        let answered = t.output(&[asked(9)]);
+        assert!(answered.events.is_empty());
+        assert!(answered.writes[0].contains("\"once\""));
+        // Back to asking, in the same turn.
+        assert!(t.set_setting("mode", "default").writes.is_empty());
+        assert_eq!(
+            t.output(&[asked(10)]).events[0]["kind"],
+            "permissionRequested"
+        );
+        // And skipping again, in the same turn.
+        assert_eq!(shown(&t.set_setting("mode", SKIP)), Some(SKIP));
+        assert!(t.output(&[asked(11)]).events.is_empty());
+    }
+
+    #[test]
+    fn a_mode_picked_in_a_turn_says_when_it_applies() {
+        let (mut t, _) = with_modes("");
+        assert!(t
+            .set_setting("mode", "default")
+            .events
+            .iter()
+            .all(|e| e["kind"] != "notice"));
+        t.prompt(1, "go", Vec::new());
+        let picked = t.set_setting("mode", "auto");
+        assert_eq!(picked.events[0]["code"], "antigravity.modeNextTurn");
+        assert_eq!(sent(&picked), set("auto"));
     }
 
     #[test]

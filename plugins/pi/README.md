@@ -60,7 +60,8 @@ Core 启动和回收进程，用户自己的提示、对话框回答和设置选
 - **Pi 自带工具不会先问用户。** `read`、`bash`、`edit`、`write` 等工具在 RPC
   模式里直接执行；Lithe 只能在工具执行后显示调用和结果。只有 Pi 扩展主动发起的
   `confirm` / `select` 对话框会变成 Lithe 的权限请求。需要逐条确认时，请在 Pi 里配置
-  带权限门的扩展，或使用 Pi 自己的交互模式。
+  带权限门的扩展，或使用 Pi 自己的交互模式。启动参数 `permissions` 是 `full` 或 `unattended: true`
+  时加 `--auto-approve`。
 - **文本问题只有一个文本框。** Pi 的 `input` / `editor` 对话框每次只问一个问题，Lithe 把它
   显示成一个文本问题；Pi 没有选项式的对话框，所以不会出现选项。
 - **供应商列表只含 `models.json` 里的供应商。** Pi 内置的供应商（如 `anthropic`）不在文件里，
