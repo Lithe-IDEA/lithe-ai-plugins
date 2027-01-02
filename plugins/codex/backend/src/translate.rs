@@ -28,6 +28,7 @@ use lithe_plugin_sdk::{AgentComposerKind, AgentReference};
 use serde_json::{json, Value};
 
 use crate::composer::{self, Catalog};
+use crate::opening::{Opening, Permissions};
 use crate::outbox::Effects;
 use crate::settings::{self, Access, Model, Profile};
 use crate::text::{head, label, one_line, tail};
@@ -165,6 +166,16 @@ pub struct Translator {
     /// `turn/start`.
     chosen_profile: Option<String>,
     chosen_reviewer: Option<String>,
+    /// What the user wants new threads to do without asking, until the
+    /// profiles are listed and it is chosen.
+    opening: Option<Permissions>,
+    /// Nobody is there to answer Codex's approval requests.
+    unattended: bool,
+    /// Codex does not allow the access of an unattended session, and no
+    /// prompt failed for it yet.
+    refused: bool,
+    /// Lithe told Codex never to ask, which only full access does.
+    never_asks: bool,
     /// The last settings reported, to report only changes.
     reported_settings: Option<Value>,
     /// Items whose text streamed this turn.
@@ -208,6 +219,11 @@ fn decline(pending: &Pending) -> Value {
     }
 }
 
+/// Why the prompt of a session nobody watches fails when Codex's requirements
+/// forbid full access, or it lists no permissions.
+const NOT_ALLOWED_UNATTENDED: &str =
+    "Codex does not allow full access here, so it cannot work unattended.";
+
 impl Translator {
     /// A session in `cwd`, resuming thread `resume` if given.
     pub fn new(cwd: &str, resume: Option<&str>) -> Self {
@@ -245,6 +261,10 @@ impl Translator {
             profile_listing: Vec::new(),
             chosen_profile: None,
             chosen_reviewer: None,
+            opening: None,
+            unattended: false,
+            refused: false,
+            never_asks: false,
             reported_settings: None,
             streamed: HashSet::new(),
             tools: BTreeMap::new(),
@@ -269,6 +289,13 @@ impl Translator {
 
     pub fn with_composer_items(mut self, enabled: bool) -> Self {
         self.catalog.enabled = enabled;
+        self
+    }
+
+    pub fn with_opening(mut self, opening: Opening) -> Self {
+        self.opening = opening.permissions;
+        self.unattended = opening.unattended;
+        self.access.named = opening.setting_access;
         self
     }
 
@@ -316,7 +343,9 @@ impl Translator {
         let mut effects = Effects::default();
         if let Some(message) = self.broken.clone() {
             self.fail(turn, Some(&message), &mut effects);
-        } else if self.thread.is_some() {
+        } else if std::mem::take(&mut self.refused) {
+            self.fail(turn, Some(NOT_ALLOWED_UNATTENDED), &mut effects);
+        } else if self.thread.is_some() && !self.opens() {
             self.start_turn(turn, text, &images, &references, &mut effects);
         } else {
             self.queued = Some((turn, text.to_string(), images, references));
@@ -355,6 +384,11 @@ impl Translator {
         }
         if let Some(profile) = &self.chosen_profile {
             params["permissions"] = profile.as_str().into();
+            let never = profile == settings::FULL_ACCESS;
+            if never || self.never_asks {
+                params["approvalPolicy"] = if never { "never" } else { "on-request" }.into();
+            }
+            self.never_asks = never;
         }
         if let Some(reviewer) = &self.chosen_reviewer {
             params["approvalsReviewer"] = reviewer.as_str().into();
@@ -503,8 +537,7 @@ impl Translator {
                 self.chosen_effort = Some(value.to_string());
             }
             settings::PERMISSIONS if self.access.offers(option, value) => {
-                self.access.profile = Some(value.to_string());
-                self.chosen_profile = Some(value.to_string());
+                self.choose_access(value);
             }
             settings::REVIEWER if self.access.offers(option, value) => {
                 self.access.reviewer = Some(value.to_string());
@@ -515,6 +548,52 @@ impl Translator {
         self.report_session(&mut effects);
         self.report_settings(&mut effects);
         effects
+    }
+
+    fn choose_access(&mut self, value: &str) {
+        self.access.pick(value);
+        self.chosen_profile = self.access.profile.clone();
+        self.chosen_reviewer = self.access.reviewer.clone();
+    }
+
+    /// The thread still waits for the profiles to open as the user wants.
+    fn opens(&self) -> bool {
+        self.opening.is_some() && self.profiles_pending
+    }
+
+    /// Opens the thread as the user wants and sends the prompt that waited.
+    fn opened(&mut self, effects: &mut Effects) {
+        if self.thread.is_none() || self.opens() {
+            return;
+        }
+        if let Some(permissions) = self.opening.take() {
+            let value = match permissions {
+                Permissions::Auto => settings::APPROVE_FOR_ME,
+                Permissions::Full => settings::FULL_ACCESS,
+            };
+            if self.access.offers(settings::PERMISSIONS, value) {
+                self.choose_access(value);
+            } else if self.unattended {
+                match self
+                    .queued
+                    .take()
+                    .filter(|queued| self.turn == Some(queued.0))
+                {
+                    Some((turn, ..)) => self.fail(turn, Some(NOT_ALLOWED_UNATTENDED), effects),
+                    None => self.refused = true,
+                }
+            } else if permissions == Permissions::Full {
+                effects.event(json!({ "kind": "notice", "level": "warning",
+                    "text": "Codex does not allow full access here, so it asks for approval as configured.",
+                    "code": "codex.fullAccessNotAllowed" }));
+            }
+        }
+        self.report_settings(effects);
+        if let Some((turn, text, images, references)) = self.queued.take() {
+            if self.turn == Some(turn) {
+                self.start_turn(turn, &text, &images, &references, effects);
+            }
+        }
     }
 
     /// The settings of the thread, once it is open and the models and
@@ -575,7 +654,7 @@ impl Translator {
             _ => {
                 self.access.profiles = Some(std::mem::take(&mut self.profile_listing));
                 self.profiles_pending = false;
-                self.report_settings(effects);
+                self.opened(effects);
             }
         }
     }
@@ -792,7 +871,7 @@ impl Translator {
             (Call::Profiles(_), None) => {
                 self.profile_listing.clear();
                 self.profiles_pending = false;
-                self.report_settings(effects);
+                self.opened(effects);
             }
             (Call::Skills, result) => {
                 self.skills_pending = false;
@@ -830,14 +909,9 @@ impl Translator {
         self.access.report(result);
         effects.event(json!({"kind":"interactionCapabilities","steering":true,"questions":true}));
         self.report_session(effects);
-        self.report_settings(effects);
         self.list_skills(effects);
         self.list_mcp(effects);
-        if let Some((turn, text, images, references)) = self.queued.take() {
-            if self.turn == Some(turn) {
-                self.start_turn(turn, &text, &images, &references, effects);
-            }
-        }
+        self.opened(effects);
     }
 
     fn list_skills(&mut self, effects: &mut Effects) {
@@ -2611,19 +2685,10 @@ mod tests {
         let profile = &offered["configOptions"][1];
         assert_eq!(profile["id"], settings::PERMISSIONS);
         assert_eq!(profile["currentValue"], ":workspace");
-        assert_eq!(profile["options"][1]["name"], "Default");
-        assert!(
-            !offered.to_string().contains(":danger-full-access"),
-            "full access is not offered"
-        );
-        assert_eq!(offered["configOptions"][2]["id"], settings::REVIEWER);
-        assert_eq!(offered["configOptions"][2]["currentValue"], "user");
+        assert_eq!(profile["options"][1]["name"], "Ask for approval");
+        assert_eq!(offered["configOptions"].as_array().map(Vec::len), Some(2));
 
-        // Full access and a reviewer Lithe does not offer cannot be picked.
-        assert_eq!(
-            translator.set_setting(settings::PERMISSIONS, ":danger-full-access"),
-            Effects::default()
-        );
+        // A reviewer Lithe does not offer cannot be picked.
         assert_eq!(
             translator.set_setting(settings::REVIEWER, "guardian_subagent"),
             Effects::default()
@@ -2633,6 +2698,10 @@ mod tests {
         assert_eq!(
             picked.events[0]["configOptions"][1]["currentValue"],
             ":read-only"
+        );
+        assert_eq!(
+            picked.events[0]["configOptions"][2]["id"],
+            settings::REVIEWER
         );
         translator.set_setting(settings::REVIEWER, "auto_review");
         let started = written(&translator.prompt(1, "look"));
@@ -2669,6 +2738,83 @@ mod tests {
             .rfind(|event| event["kind"] == "configOptions")
             .expect("settings");
         assert_eq!(custom["configOptions"][1]["currentValue"], "(custom)");
+    }
+
+    /// The first `turn/start` of a thread that opens with `permissions`, its
+    /// prompt sent before the profiles are listed.
+    fn first_turn(permissions: &str, allowed: bool) -> (Translator, Value, Vec<Value>) {
+        let (translator, list) = opened();
+        let mut translator =
+            translator.with_opening(Opening::of(&json!({ "permissions": permissions })));
+        assert!(
+            translator.prompt(1, "look").writes.is_empty(),
+            "the prompt waits for the permissions"
+        );
+        let listed = translator.output(&lines(&[json!({ "id": list, "result": { "data": [
+            { "id": ":workspace", "allowed": true },
+            { "id": ":danger-full-access", "allowed": allowed }] } })]));
+        let params = written(&listed)
+            .into_iter()
+            .find(|line| line["method"] == "turn/start")
+            .expect("the prompt")["params"]
+            .clone();
+        (translator, params, listed.events)
+    }
+
+    #[test]
+    fn a_thread_opens_with_the_permissions_the_user_wants() {
+        let (_, auto, _) = first_turn("auto", true);
+        assert_eq!(auto["permissions"], ":workspace");
+        assert_eq!(auto["approvalsReviewer"], "auto_review");
+        assert!(auto.get("approvalPolicy").is_none());
+
+        let (mut translator, full, _) = first_turn("full", true);
+        assert_eq!(full["permissions"], ":danger-full-access");
+        assert_eq!(full["approvalPolicy"], "never");
+        // Leaving full access has Codex ask again.
+        translator.set_setting(settings::PERMISSIONS, ":workspace");
+        let next = &written(&translator.prompt(2, "on"))[0]["params"];
+        assert_eq!(next["permissions"], ":workspace");
+        assert_eq!(next["approvalPolicy"], "on-request");
+
+        let (_, refused, events) = first_turn("full", false);
+        assert!(refused.get("permissions").is_none());
+        assert!(events
+            .iter()
+            .any(|event| event["code"] == "codex.fullAccessNotAllowed"));
+    }
+
+    #[test]
+    fn an_unattended_thread_fails_its_prompt_rather_than_ask() {
+        let refusal = |list: &Value| {
+            lines(&[json!({ "id": list, "result": { "data": [
+                { "id": ":workspace", "allowed": true },
+                { "id": ":danger-full-access", "allowed": false }] } })])
+        };
+        let failed = json!({ "kind": "turnEnded", "turn": 1, "reason": "failed",
+            "message": NOT_ALLOWED_UNATTENDED });
+        for prompted_first in [true, false] {
+            let (translator, list) = opened();
+            let mut translator =
+                translator.with_opening(Opening::of(&json!({ "unattended": true })));
+            let mut effects = Effects::default();
+            if prompted_first {
+                translator.prompt(1, "look");
+                effects = translator.output(&refusal(&list));
+            } else {
+                translator.output(&refusal(&list));
+                let prompt = translator.prompt(1, "look");
+                effects.events.extend(prompt.events);
+                effects.writes.extend(prompt.writes);
+            }
+            assert!(effects.events.contains(&failed));
+            assert!(!effects
+                .writes
+                .iter()
+                .any(|line| line.contains("turn/start")));
+            // The user may go on in the conversation.
+            assert!(translator.prompt(2, "on").writes[0].contains("turn/start"));
+        }
     }
 
     #[test]

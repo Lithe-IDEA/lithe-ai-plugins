@@ -7,9 +7,11 @@ use lithe_plugin_sdk::{
     text_with_links, AgentAttachment, AgentReference, AgentSession, AgentSessionStart,
     FunctionError, PluginError,
 };
+use serde_json::Value;
 
 use crate::images::{self, Limits, Unusable};
 use crate::launch::AGENT;
+use crate::opening::Opening;
 use crate::outbox::{Effects, Outbox};
 use crate::references::prompt_text;
 use crate::translate::Translator;
@@ -29,6 +31,7 @@ impl ClaudeSession {
     /// control channel at once, before the user's first prompt.
     pub fn start(
         start: AgentSessionStart,
+        opening: &Value,
         outbox: Outbox,
     ) -> Result<Box<dyn AgentSession>, FunctionError> {
         if start.agent_id != AGENT {
@@ -45,6 +48,8 @@ impl ClaudeSession {
         };
         let initialize = session.translator.initialize();
         session.outbox.write(&[initialize])?;
+        let opened = session.translator.open(Opening::of(opening));
+        session.apply(opened)?;
         Ok(Box::new(session))
     }
 
@@ -204,7 +209,6 @@ mod tests {
 
     use super::*;
     use lithe_plugin_sdk::AgentComposerKind;
-    use serde_json::Value;
 
     fn selected(kind: AgentComposerKind, name: &str) -> AgentReference {
         AgentReference {

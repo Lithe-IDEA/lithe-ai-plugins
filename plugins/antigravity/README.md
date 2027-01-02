@@ -27,6 +27,14 @@
 - **只读 SQLite**：`conversation_summaries.db` 仅在扫描会话时以严格只读模式（`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`）查询标题、工作目录和父子会话 ID，绝不写入；不存在或被占用时自动降级为纯 `transcript.jsonl`。
 - **自定义供应商密钥隔离**：用户在 Lithe 中保存的自定义 Gemini 兼容端点密钥仅存在本插件独立的宿主凭据命名空间（`provider:<id>`），仅在用户显式切换到 `modelProvider: "gemini"` 时以环境变量 `GEMINI_API_KEY` 注入原生 `agy acp` 子进程；Google Account 模式下不注入任何环境变量，也不执行 `providers.probe` 探测。
 
+## 权限模式
+
+- 模式来自 `agy acp` 自己的 `mode` 设置（Default、Accept edits、Auto、Plan）。插件另加一项 **Skip permissions**：CLI 的
+  `--dangerously-skip-permissions` 只能在启动时给，所以由插件替用户同意每个权限请求（优先“仅这一次”），在进行中的一轮里切换也立即生效。
+- 在一轮进行中切到其他模式时，agy 从下一条消息起才按新模式执行，这时给出提示。
+- agy 同时处理几个设置请求时，最后生效的可能是较早的一个，所以设置一次只发一个；等待中的同一项只保留最后一次选择，等待中的提示词在设置生效后再发。
+- 启动参数 `permissions` 是 `auto` 或 `full`（或 `unattended: true`，等同 `full`）时，会话在第一条提示词之前切到 Auto 或 Skip permissions。
+
 ## 权限
 
 | 权限 | 用途 |

@@ -5,7 +5,7 @@ use lithe_plugin_sdk::{
     text_with_links, AgentAttachment, AgentQuestionAnswer, AgentReference, AgentSession,
     AgentSessionStart, FunctionError, PluginError,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::images::{self, Limits};
 use crate::launch::{self, Cli};
@@ -24,6 +24,7 @@ impl PiSession {
     /// first prompt.
     pub fn start(
         start: AgentSessionStart,
+        _opening: &Value,
         outbox: Outbox,
     ) -> Result<Box<dyn AgentSession>, FunctionError> {
         let Some(cli) = Cli::of(&start.agent_id) else {
@@ -246,7 +247,6 @@ impl AgentSession for PiSession {
 mod tests {
     use super::*;
     use lithe_plugin_sdk::AgentComposerKind;
-    use serde_json::Value;
 
     #[test]
     fn prompt_and_steer_references_use_pi_skill_syntax_without_extra_fields() {

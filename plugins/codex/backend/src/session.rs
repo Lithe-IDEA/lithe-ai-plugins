@@ -5,8 +5,10 @@ use lithe_plugin_sdk::{
     text_with_links, AgentAttachment, AgentReference, AgentSession, AgentSessionStart,
     FunctionError, PluginError,
 };
+use serde_json::Value;
 
 use crate::launch::{self, AGENT};
+use crate::opening::Opening;
 use crate::outbox::{Effects, Outbox};
 use crate::translate::Translator;
 
@@ -20,6 +22,7 @@ impl CodexSession {
     /// at once, so the thread is ready by the user's first prompt.
     pub fn start(
         start: AgentSessionStart,
+        opening: &Value,
         outbox: Outbox,
     ) -> Result<Box<dyn AgentSession>, FunctionError> {
         if start.agent_id != AGENT {
@@ -44,7 +47,8 @@ impl CodexSession {
             outbox,
             translator: Translator::new(&start.cwd, start.resume.as_deref())
                 .with_tool_commands(start.tool_commands)
-                .with_composer_items(start.composer_items),
+                .with_composer_items(start.composer_items)
+                .with_opening(Opening::of(opening)),
         };
         let initialize = session.translator.initialize();
         session.outbox.write(&[initialize])?;

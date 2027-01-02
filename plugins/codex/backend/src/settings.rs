@@ -15,14 +15,16 @@
 //! built-in ones are named as Codex's own `/permissions` picker names them,
 //! since Codex lists them without a description. The profile in force comes
 //! from `activePermissionProfile` of the thread's answer and of
-//! `thread/settings/updated`. Full access, which runs anything without
-//! asking, is not offered; it, a profile the user's requirements do not
-//! allow, or permissions no profile names are shown while in force so the
-//! user can leave them. The reviewer is one of the values `approvalsReviewer`
-//! takes.
+//! `thread/settings/updated`. As in that picker, the workspace profile comes
+//! twice: asking the user, and with Codex's reviewer agent approving for
+//! them; the reviewer is a setting of its own only for other profiles. A
+//! profile the user's requirements do not allow, or permissions no profile
+//! names, are shown while in force so the user can leave them. The reviewer
+//! is one of the values `approvalsReviewer` takes.
 
 use serde_json::{json, Value};
 
+use crate::opening::set_access;
 use crate::text::label;
 
 /// The model setting's ID.
@@ -42,8 +44,8 @@ const BUILT_IN: &[(&str, &str, &str)] = &[
         "Codex can read files in the current workspace. Approval is required to edit files or access the internet.",
     ),
     (
-        ":workspace",
-        "Default",
+        WORKSPACE,
+        "Ask for approval",
         "Codex can read and edit files in the current workspace, and run commands. Approval is required to access the internet or edit other files.",
     ),
     (
@@ -52,8 +54,13 @@ const BUILT_IN: &[(&str, &str, &str)] = &[
         "Codex can edit files outside this workspace and access the internet without asking for approval.",
     ),
 ];
+const WORKSPACE: &str = ":workspace";
 /// The built-in profile that runs anything without asking.
-const FULL_ACCESS: &str = ":danger-full-access";
+pub const FULL_ACCESS: &str = ":danger-full-access";
+/// The workspace profile with the reviewer agent, as Codex's picker names it;
+/// no profile ID has parentheses.
+pub const APPROVE_FOR_ME: &str = "(approve-for-me)";
+const AUTO_REVIEW: &str = "auto_review";
 /// The value shown while Codex names no profile for the thread's
 /// permissions; no profile ID has parentheses.
 const CUSTOM: (&str, &str, &str) = (
@@ -66,7 +73,7 @@ const CUSTOM: (&str, &str, &str) = (
 const REVIEWERS: &[(&str, &str, &str)] = &[
     ("user", "You", "Codex asks you to approve"),
     (
-        "auto_review",
+        AUTO_REVIEW,
         "Auto-review",
         "A reviewer agent approves or denies requests in your place",
     ),
@@ -282,6 +289,8 @@ pub struct Access {
     pub profile: Option<String>,
     /// Who reviews approval requests; `None` until Codex reports it.
     pub reviewer: Option<String>,
+    /// Lithe takes `access` with a value.
+    pub named: bool,
 }
 
 impl Access {
@@ -298,28 +307,44 @@ impl Access {
         }
     }
 
+    /// Takes the user's pick of a profile [`Access::offers`].
+    pub fn pick(&mut self, value: &str) {
+        let (profile, reviewer) = match value {
+            APPROVE_FOR_ME => (WORKSPACE, Some(AUTO_REVIEW)),
+            WORKSPACE => (WORKSPACE, Some("user")),
+            other => (other, None),
+        };
+        self.profile = Some(profile.to_string());
+        if let Some(reviewer) = reviewer {
+            self.reviewer = Some(reviewer.to_string());
+        }
+    }
+
+    fn approves_for_user(&self) -> bool {
+        self.profile.as_deref() == Some(WORKSPACE) && self.reviewer.as_deref() == Some(AUTO_REVIEW)
+    }
+
     /// Whether the user may pick `value` for `setting`: a listed profile the
-    /// requirements allow, other than full access, or a known reviewer.
+    /// requirements allow or a known reviewer.
     pub fn offers(&self, setting: &str, value: &str) -> bool {
         match setting {
-            PERMISSIONS => self
-                .profiles
-                .iter()
-                .flatten()
-                .any(|profile| profile.id == value && offered(profile)),
+            PERMISSIONS => self.profiles.iter().flatten().any(|profile| {
+                let id = if value == APPROVE_FOR_ME {
+                    WORKSPACE
+                } else {
+                    value
+                };
+                profile.id == id && profile.allowed
+            }),
             REVIEWER => REVIEWERS.iter().any(|(known, _, _)| *known == value),
             _ => false,
         }
     }
 }
 
-fn offered(profile: &Profile) -> bool {
-    profile.allowed && profile.id != FULL_ACCESS
-}
-
 /// The name and description of profile `id`: Codex's words for a built-in
 /// one, else its ID and the description Codex lists.
-fn profile_value(id: &str, listed: Option<&Profile>) -> Value {
+fn profile_value(id: &str, listed: Option<&Profile>, named: bool) -> Value {
     let built_in = BUILT_IN.iter().find(|(known, _, _)| *known == id);
     let name = built_in.map_or(id, |(_, name, _)| name);
     let description = listed
@@ -329,6 +354,17 @@ fn profile_value(id: &str, listed: Option<&Profile>) -> Value {
     if let Some(description) = description {
         entry["description"] = description.into();
     }
+    if named {
+        set_access(
+            &mut entry,
+            match id {
+                ":read-only" => Some("ask"),
+                WORKSPACE => Some("edit"),
+                FULL_ACCESS => Some("full"),
+                _ => None,
+            },
+        );
+    }
     entry
 }
 
@@ -337,14 +373,15 @@ fn profile_option(access: &Access) -> Option<Value> {
     let mut values: Vec<Value> = Vec::new();
     let current = match access.profile.as_deref() {
         Some(id) => {
-            if !profiles
-                .iter()
-                .any(|profile| profile.id == id && offered(profile))
-            {
-                let listed = profiles.iter().find(|profile| profile.id == id);
-                values.push(profile_value(id, listed));
+            let listed = profiles.iter().find(|profile| profile.id == id);
+            if !listed.is_some_and(|profile| profile.allowed) {
+                values.push(profile_value(id, listed, access.named));
             }
-            id
+            if access.approves_for_user() && listed.is_some_and(|profile| profile.allowed) {
+                APPROVE_FOR_ME
+            } else {
+                id
+            }
         }
         None => {
             let (id, name, description) = CUSTOM;
@@ -352,12 +389,18 @@ fn profile_option(access: &Access) -> Option<Value> {
             id
         }
     };
-    for profile in profiles.iter().filter(|profile| offered(profile)) {
-        if values.len() >= MAX_VALUES {
-            break;
+    for profile in profiles.iter().filter(|profile| profile.allowed) {
+        values.push(profile_value(&profile.id, Some(profile), access.named));
+        if profile.id == WORKSPACE {
+            let mut approve = json!({ "value": APPROVE_FOR_ME, "name": "Approve for me",
+                "description": "Only ask for actions detected as potentially unsafe" });
+            if access.named {
+                set_access(&mut approve, Some("auto"));
+            }
+            values.push(approve);
         }
-        values.push(profile_value(&profile.id, Some(profile)));
     }
+    values.truncate(MAX_VALUES);
     Some(
         json!({ "id": PERMISSIONS, "name": "Permissions", "category": "mode",
         "currentValue": current, "options": values }),
@@ -366,6 +409,14 @@ fn profile_option(access: &Access) -> Option<Value> {
 
 fn reviewer_option(access: &Access) -> Option<Value> {
     let current = access.reviewer.as_deref()?;
+    if access
+        .profile
+        .as_deref()
+        .is_some_and(|profile| [WORKSPACE, FULL_ACCESS].contains(&profile))
+        && access.offers(PERMISSIONS, WORKSPACE)
+    {
+        return None;
+    }
     let mut values: Vec<Value> = Vec::new();
     if !REVIEWERS.iter().any(|(known, _, _)| *known == current) {
         values.push(json!({ "value": current, "name": current }));
@@ -602,42 +653,73 @@ mod tests {
         let mut access = access();
         let event = options(None, None, None, &access).expect("options");
         let settings = event["configOptions"].as_array().expect("settings");
-        assert_eq!(settings.len(), 2, "no model before the listing");
+        assert_eq!(settings.len(), 1, "no model and no reviewer");
         let profile = &settings[0];
         assert_eq!(profile["id"], PERMISSIONS);
         assert_eq!(profile["category"], "mode");
         assert_eq!(profile["currentValue"], ":workspace");
-        // Full access and a profile the requirements do not allow are not
-        // offered; one the user defined is, with its own description.
-        assert_eq!(values(profile), [":read-only", ":workspace", "docs"]);
-        assert_eq!(profile["options"][1]["name"], "Default");
+        // A profile the requirements do not allow is not offered; one the
+        // user defined is, with its own description.
         assert_eq!(
-            profile["options"][2],
+            values(profile),
+            [
+                ":read-only",
+                ":workspace",
+                APPROVE_FOR_ME,
+                FULL_ACCESS,
+                "docs"
+            ]
+        );
+        assert_eq!(profile["options"][1]["name"], "Ask for approval");
+        assert!(
+            !event.to_string().contains("access\":"),
+            "Lithe did not ask"
+        );
+        access.named = true;
+        let named = options(None, None, None, &access).expect("options");
+        let named: Vec<&Value> = named["configOptions"][0]["options"]
+            .as_array()
+            .expect("values")
+            .iter()
+            .map(|value| &value["access"])
+            .collect();
+        assert_eq!(json!(named), json!(["ask", "edit", "auto", "full", null]));
+        access.named = false;
+        assert_eq!(
+            profile["options"][4],
             json!({ "value": "docs", "name": "docs", "description": "Write only under docs/" })
         );
-        let reviewer = &settings[1];
+        // The reviewer is part of the workspace profile's choices.
+        access.pick(APPROVE_FOR_ME);
+        let event = options(None, None, None, &access).expect("options");
+        assert_eq!(event["configOptions"][0]["currentValue"], APPROVE_FOR_ME);
+        access.pick(WORKSPACE);
+        assert_eq!(access.reviewer.as_deref(), Some("user"));
+        access.pick(":read-only");
+        let event = options(None, None, None, &access).expect("options");
+        let reviewer = &event["configOptions"][1];
         assert_eq!(reviewer["id"], REVIEWER);
         assert_eq!(reviewer.get("category"), None);
         assert_eq!(reviewer["currentValue"], "user");
         assert_eq!(values(reviewer), ["user", "auto_review"]);
 
         assert!(access.offers(PERMISSIONS, "docs"));
-        assert!(!access.offers(PERMISSIONS, ":danger-full-access"));
+        assert!(access.offers(PERMISSIONS, FULL_ACCESS));
+        assert!(access.offers(PERMISSIONS, APPROVE_FOR_ME));
         assert!(!access.offers(PERMISSIONS, "locked"));
         assert!(!access.offers(PERMISSIONS, CUSTOM.0));
         assert!(access.offers(REVIEWER, "auto_review"));
         assert!(!access.offers(REVIEWER, "guardian_subagent"));
 
-        // Full access in force is shown first so the user can leave it.
-        access.report(
-            &json!({ "activePermissionProfile": { "id": ":danger-full-access" },
-            "approvalsReviewer": "guardian_subagent" }),
-        );
+        // A profile in force that is not allowed is shown first so the user
+        // can leave it.
+        access.report(&json!({ "activePermissionProfile": { "id": "locked" },
+            "approvalsReviewer": "guardian_subagent" }));
         let event = options(None, None, None, &access).expect("options");
         let profile = &event["configOptions"][0];
-        assert_eq!(profile["currentValue"], ":danger-full-access");
-        assert_eq!(profile["options"][0]["name"], "Full Access");
-        assert_eq!(values(profile).len(), 4);
+        assert_eq!(profile["currentValue"], "locked");
+        assert_eq!(profile["options"][0]["name"], "locked");
+        assert_eq!(values(profile).len(), 6);
         let reviewer = &event["configOptions"][1];
         assert_eq!(
             values(reviewer),
@@ -646,7 +728,7 @@ mod tests {
 
         // An answer that does not name the profile keeps the one known.
         access.report(&json!({ "approvalsReviewer": "user" }));
-        assert_eq!(access.profile.as_deref(), Some(":danger-full-access"));
+        assert_eq!(access.profile.as_deref(), Some("locked"));
         // Permissions no profile names are shown as custom.
         access.report(&json!({ "activePermissionProfile": null }));
         let event = options(None, None, None, &access).expect("options");

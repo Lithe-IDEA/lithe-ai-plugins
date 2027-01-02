@@ -21,10 +21,8 @@ pub const AGENT: &str = "antigravity";
 pub const TOOL: &str = "io.github.lithe-idea.antigravity:agy";
 
 const ARGUMENTS: &[&str] = &["acp"];
-/// For a session that must not ask for permission.
-const UNATTENDED: &str = "--dangerously-skip-permissions";
 
-/// Answers `{agentID, cwd, resume?, unattended?}` with the tool, arguments, and optional
+/// Answers `{agentID, cwd, resume?}` with the tool, arguments, and optional
 /// `GEMINI_API_KEY` environment variable for Gemini API mode.
 pub fn launch(params: &Value, credentials: Option<&Credentials>) -> Result<Value, FunctionError> {
     if params["agentID"] != AGENT {
@@ -45,13 +43,9 @@ pub fn launch(params: &Value, credentials: Option<&Credentials>) -> Result<Value
             .into());
         }
     }
-    let mut arguments = ARGUMENTS.to_vec();
-    if params["unattended"] == true {
-        arguments.push(UNATTENDED);
-    }
     let mut answer = json!({
         "executable": { "kind": "tool", "tool": TOOL },
-        "arguments": arguments,
+        "arguments": ARGUMENTS,
     });
     if let Some(key) = credentials.and_then(providers::active_gemini_api_key) {
         answer["environment"] = json!({ "GEMINI_API_KEY": key });
@@ -83,19 +77,6 @@ mod tests {
                 "executable": { "kind": "tool", "tool": TOOL },
                 "arguments": ["acp"]
             })
-        );
-    }
-
-    #[test]
-    fn skips_permissions_only_when_unattended() {
-        let arguments = |params: Value| launch(&params, None).expect("launch")["arguments"].clone();
-        assert_eq!(
-            arguments(json!({ "agentID": "antigravity", "cwd": "/w", "unattended": true })),
-            json!(["acp", UNATTENDED])
-        );
-        assert_eq!(
-            arguments(json!({ "agentID": "antigravity", "cwd": "/w", "unattended": false })),
-            json!(["acp"])
         );
     }
 

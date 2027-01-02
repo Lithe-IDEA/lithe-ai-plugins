@@ -66,7 +66,7 @@ stream-json 不支持 steer，仍交由 SDK 拒绝并恢复输入。
 | 功能 | 内容 |
 | --- | --- |
 | 原生会话 | 在 Agent 工具窗口里和 Claude Code 对话：回答和思考随写随显示；工具调用带标题、类别、文件位置、改动和输出末尾；`TodoWrite` 显示成计划；每轮结束给出 Token 用量和结束原因；可以中途取消，也可以从历史里继续以前的会话 |
-| 模型、推理强度和模式 | 会话开始时列出 Claude Code 提供的模型和每个模型支持的推理强度，以及权限模式（Manual、Accept edits、Plan、Auto、Don't Ask：名称和顺序照搬 Claude Code 自己的模式菜单），交给 Lithe 的模型菜单、推理强度滑块和模式菜单；用户选的值马上发给 CLI，读回生效的设置后再显示。CLI 不接受时提示用户，显示仍在生效的值 |
+| 模型、推理强度和模式 | 会话开始时列出 Claude Code 提供的模型和每个模型支持的推理强度，以及权限模式（Manual、Accept edits、Plan、Auto、Don't Ask、Bypass Permissions：名称照搬 Claude Code），交给 Lithe 的模型菜单、推理强度滑块和模式菜单；用户选的值马上发给 CLI，读回生效的设置后再显示。CLI 不接受时提示用户，显示仍在生效的值 |
 | 权限 | Claude Code 要用工具时在 Lithe 里询问：允许、拒绝；Claude Code 给出建议时还有“总是允许”，按它给的建议更新它自己的权限规则。没有进行中的一轮、已有 16 个请求在等、或 Core 拒收了请求时，按拒绝回答，不让 CLI 一直等 |
 | 额度 | Claude Code 上报的 5 小时、7 天（含 Opus、Sonnet 单独的 7 天）额度窗口的已用比例和重置时间，交给 Lithe 显示 |
 | 用量功能 | 清单在 Agent 上声明 `usage`：`rateLimitAlerts` 让用户在 Lithe 的用量页给 Claude Code 的额度窗口设提醒（最多 4 个百分比），`customPrices` 让用户给 Claude Code 的模型设自己的价格；两者由 Core 保存在 Lithe 的数据目录，插件不参与。插件没有实现当场读取额度（`rateLimits`）和汇率（`exchangeRates`）的后端函数，Lithe 点这两项时提示插件不支持 |
@@ -142,10 +142,12 @@ stream-json 不支持 steer，仍交由 SDK 拒绝并恢复输入。
 - 用户在 Lithe 里改了设置，Core 发 `didSetConfigOption`，后端只发列出过的值：模型用 `set_model`，推理强度用 `apply_flag_settings` 的
   `effortLevel`（Claude Code 内存里的命令行设置层，不改用户的设置文件），模式用 `set_permission_mode`。CLI 回答控制请求不按顺序，
   所以改动被回答后才再用 `get_settings` 读回，再上报；CLI 拒绝时给出提示，并再报一次仍在生效的设置。
-  模式提供 `default`、`acceptEdits`、`plan`、`auto`、`dontAsk`，名称和顺序照搬 Claude Code 自己的模式菜单（Shift+Tab 的顺序：
-  Manual、Accept edits、Plan、Auto、Don't Ask）。CLI 不在协议里列出模式，所以这份名单由插件跟着支持的 CLI 版本维护，宿主不另起名字。
-  `bypassPermissions` 不在菜单里提供：CLI 只在用 `--dangerously-skip-permissions` 启动时接受它。Agent Manager 要求无人值守（启动参数 `unattended: true`，例如 GitHub 模块的 AI 评审）时才这样启动；会话已经处在这个模式时显示为 Bypass Permissions，
-  用户可以切走，但不能从 Lithe 切回去。CLI 自己切换模式（比如退出计划模式）时按它的 `status` 消息更新。
+  模式提供 `default`、`acceptEdits`、`plan`、`auto`、`dontAsk`、`bypassPermissions`，名称照搬 Claude Code 自己的叫法
+  （Manual、Accept edits、Plan、Auto、Don't Ask、Bypass Permissions）。CLI 不在协议里列出模式，所以这份名单由插件跟着支持的 CLI 版本维护，宿主不另起名字。
+  CLI 只有启动时带 `--allow-dangerously-skip-permissions` 才接受切到 `bypassPermissions`，所以插件总是带上它；它只让这个模式可选，不改变开始时的模式。
+  启动参数 `permissions` 是 `auto` 或 `full`（或 `unattended: true`，等同 `full`）时，插件在 `initialize` 之后、第一条提示词之前切到 `auto` 或 `bypassPermissions`；
+  账号或模型没有 `auto` 时保持 CLI 原来的模式，`bypassPermissions` 被拒绝（例如以 root 运行或被策略禁止）时给出提示；`unattended` 的会话没有人回答询问，这时提示词直接以失败结束并说明原因。
+  CLI 自己切换模式（比如退出计划模式）时按它的 `status` 消息更新。
 - 额度来自 CLI 的 `rate_limit_event`：Claude Code 2.1 在 `unifiedWindows` 里一次给出所有窗口，较早的版本每次给一个窗口，两种都认。
   套餐外用量（`overage`）不是有重置时间的窗口，不显示。
 - 会话记录按 Core 切好的整行解析，跨块的状态（哪些会话已经记下开始时间、已有标题、被用户命名、找到了项目目录）交还 Core 保存，

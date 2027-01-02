@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use serde_json::{json, Map, Value};
 
 use crate::composer::{self, Catalog};
+use crate::opening::{Opening, Permissions};
 use crate::outbox::Effects;
 use crate::settings::{self, Settings};
 use crate::text::{head, label, one_line, tail};
@@ -51,6 +52,12 @@ const MAX_CALLS: usize = 64;
 const DENIED: &str = "The user declined this tool use.";
 /// What the CLI is told about a control request Lithe does not serve.
 const UNSUPPORTED: &str = "Lithe does not handle this request.";
+/// The CLI refuses to skip permissions as root and where a policy forbids it.
+const NO_BYPASS: &str =
+    "Claude Code does not allow bypassing permissions here, so it asks as configured.";
+/// Why the prompt of a session nobody watches fails then.
+const NO_BYPASS_UNATTENDED: &str =
+    "Claude Code does not allow bypassing permissions here, so it cannot work unattended.";
 /// What the user is told when a setting was not changed.
 const NOT_CHANGED: &str = "Claude Code did not change this setting.";
 
@@ -72,6 +79,8 @@ enum Call {
         option: &'static str,
         value: String,
     },
+    /// The mode the user wants new sessions to open in.
+    Open(&'static str),
 }
 
 /// A permission request the CLI waits on.
@@ -121,6 +130,13 @@ pub struct Translator {
     tool_commands: bool,
     catalog: Catalog,
     skill_names: BTreeSet<String>,
+    /// Nobody is there to answer the CLI's permission requests.
+    unattended: bool,
+    /// The prompt of an unattended session, until the CLI takes its mode.
+    waiting: Option<Value>,
+    /// The CLI refused the mode of an unattended session, and no prompt
+    /// failed for it yet.
+    refused: bool,
 }
 
 fn valid_label(value: &str) -> bool {
@@ -323,6 +339,25 @@ impl Translator {
             .to_string()
     }
 
+    /// Opens the session in the mode the user wants new ones in. The CLI takes
+    /// its input in order, so this goes before the first prompt.
+    pub fn open(&mut self, opening: Opening) -> Effects {
+        let mut effects = Effects::default();
+        self.settings.named = opening.setting_access;
+        self.unattended = opening.unattended;
+        let mode = match opening.permissions {
+            Some(Permissions::Auto) => settings::AUTO,
+            Some(Permissions::Full) => settings::BYPASS,
+            None => return effects,
+        };
+        let request = self.control(
+            Call::Open(mode),
+            json!({ "subtype": "set_permission_mode", "mode": mode }),
+        );
+        effects.write(request);
+        effects
+    }
+
     fn control(&mut self, call: Call, request: Value) -> Value {
         self.requests += 1;
         if self.calls.len() >= MAX_CALLS {
@@ -418,6 +453,28 @@ impl Translator {
                     self.read_settings(effects);
                 }
             }
+            (Call::Open(mode), Some(answer)) => {
+                self.settings
+                    .moved_to(string(answer, "mode").unwrap_or(mode));
+                self.report_settings(effects, false);
+                if let Some(prompt) = self.waiting.take() {
+                    effects.write(prompt);
+                }
+            }
+            (Call::Open(_), None) if self.unattended => match self.turn {
+                Some(turn) => {
+                    let failed = self.refuse_prompt(turn, NO_BYPASS_UNATTENDED);
+                    effects.events.extend(failed.events);
+                }
+                None => self.refused = true,
+            },
+            // Not every account and model has the auto mode; the session then
+            // asks as configured, which the mode it shows says.
+            (Call::Open(mode), None) => {
+                if mode == settings::BYPASS {
+                    effects.notice("warning", NO_BYPASS, "claude.bypassRefused");
+                }
+            }
             (Call::Change { .. }, None) => {
                 effects.notice("warning", NOT_CHANGED, "claude.settingRefused");
                 self.report_settings(effects, true);
@@ -437,6 +494,9 @@ impl Translator {
     /// type and its bytes in base64; the images come before the text, as
     /// the Messages API advises.
     pub fn prompt_images(&mut self, turn: u64, text: &str, images: &[(String, String)]) -> Effects {
+        if std::mem::take(&mut self.refused) {
+            return self.refuse_prompt(turn, NO_BYPASS_UNATTENDED);
+        }
         self.end_turn();
         self.turn = Some(turn);
         let mut content: Vec<Value> = images
@@ -451,9 +511,15 @@ impl Translator {
             content.push(json!({ "type": "text", "text": text }));
         }
         let mut effects = Effects::default();
-        effects.write(json!({ "type": "user",
+        let prompt = json!({ "type": "user",
             "message": { "role": "user", "content": content },
-            "parent_tool_use_id": null, "session_id": "" }));
+            "parent_tool_use_id": null, "session_id": "" });
+        let opens = |call: &Call| matches!(call, Call::Open(_));
+        if self.unattended && self.calls.values().any(opens) {
+            self.waiting = Some(prompt);
+        } else {
+            effects.write(prompt);
+        }
         effects
     }
 
@@ -471,7 +537,11 @@ impl Translator {
     /// The user cancelled `turn`; the CLI stops and ends it with a result.
     pub fn cancel(&mut self, turn: u64) -> Effects {
         let mut effects = Effects::default();
-        if self.turn == Some(turn) && !self.cancelling {
+        if self.turn == Some(turn) && self.waiting.is_some() {
+            // The CLI does not know of the prompt yet.
+            self.end_turn();
+            effects.event(json!({ "kind": "turnEnded", "turn": turn, "reason": "cancelled" }));
+        } else if self.turn == Some(turn) && !self.cancelling {
             self.cancelling = true;
             let interrupt = self.control(Call::Interrupt, json!({ "subtype": "interrupt" }));
             effects.write(interrupt);
@@ -649,6 +719,7 @@ impl Translator {
 
     fn end_turn(&mut self) {
         self.turn = None;
+        self.waiting = None;
         self.cancelling = false;
         self.message = None;
         self.streamed.clear();
@@ -1499,6 +1570,78 @@ mod tests {
         assert!(effects.writes.is_empty());
         let effects = translator.output(&lines(&[answer("lithe-5", json!({}))]));
         assert_eq!(written(&effects)[0]["request"]["subtype"], "get_settings");
+    }
+
+    #[test]
+    fn a_session_opens_in_the_mode_the_user_wants() {
+        let open = |permissions: &str| {
+            let mut translator = Translator::default();
+            translator.initialize();
+            let effects = translator.open(Opening::of(&json!({ "permissions": permissions })));
+            (translator, written(&effects))
+        };
+        assert!(open("").1.is_empty(), "as the CLI is configured");
+        let (mut translator, sent) = open("auto");
+        assert_eq!(
+            sent[0]["request"],
+            json!({ "subtype": "set_permission_mode", "mode": "auto" })
+        );
+        translator.output(&lines(&[answer("lithe-1", initialized())]));
+        let effects = translator.output(&lines(&[answer("lithe-2", json!({ "mode": "auto" }))]));
+        assert_eq!(
+            effects.events[0]["configOptions"][0]["currentValue"],
+            "auto"
+        );
+
+        for (permissions, code) in [("auto", None), ("full", Some("claude.bypassRefused"))] {
+            let (mut translator, _) = open(permissions);
+            let effects = translator.output(&lines(&[json!({ "type": "control_response",
+                "response": { "subtype": "error", "request_id": "lithe-2", "error": "no" } })]));
+            let told = effects
+                .events
+                .first()
+                .and_then(|event| event["code"].as_str());
+            assert_eq!(told, code, "{permissions}");
+        }
+    }
+
+    #[test]
+    fn an_unattended_session_fails_its_prompt_rather_than_ask() {
+        let open = || {
+            let mut translator = Translator::default();
+            translator.initialize();
+            translator.open(Opening::of(&json!({ "unattended": true })));
+            translator
+        };
+        let refusal = || {
+            lines(&[json!({ "type": "control_response",
+                "response": { "subtype": "error", "request_id": "lithe-2", "error": "no" } })])
+        };
+        let failed = json!({ "kind": "turnEnded", "turn": 1, "reason": "failed",
+            "message": NO_BYPASS_UNATTENDED });
+
+        // The prompt waits for the mode.
+        let mut translator = open();
+        assert_eq!(translator.prompt(1, "go"), Effects::default());
+        let effects = translator.output(&refusal());
+        assert_eq!(effects.events, std::slice::from_ref(&failed));
+        assert!(effects.writes.is_empty(), "the CLI never sees the prompt");
+
+        // Refused before the prompt comes; the user may go on after that.
+        let mut translator = open();
+        assert!(translator.output(&refusal()).events.is_empty());
+        assert_eq!(translator.prompt(1, "go").events, [failed]);
+        assert_eq!(translator.prompt(2, "go").writes.len(), 1);
+
+        let mut translator = open();
+        translator.prompt(1, "go");
+        let taken = lines(&[answer("lithe-2", json!({ "mode": "bypassPermissions" }))]);
+        assert_eq!(written(&translator.output(&taken))[0]["type"], "user");
+
+        let mut translator = open();
+        translator.prompt(1, "go");
+        assert_eq!(translator.cancel(1).events[0]["reason"], "cancelled");
+        assert!(translator.output(&taken).writes.is_empty());
     }
 
     #[test]
