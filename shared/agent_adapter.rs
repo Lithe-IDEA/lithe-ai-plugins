@@ -38,7 +38,12 @@ impl Write for Protocol {
     }
 }
 
-pub fn serve(backend: Backend, channel: PluginChannel, managed: bool) {
+/// Takes the parameters of each `didStart` as they were sent: the SDK keeps only
+/// the fields it knows.
+pub type Started = Box<dyn FnMut(&Value) + Send>;
+
+/// Serves `backend` on `channel`. With `managed` the plugin runs the CLI itself.
+pub fn serve(backend: Backend, channel: PluginChannel, managed: Option<Started>) {
     let input = Messages {
         channel: channel.clone(),
         current: Cursor::default(),
@@ -56,7 +61,7 @@ pub fn serve(backend: Backend, channel: PluginChannel, managed: bool) {
 struct Messages {
     channel: PluginChannel,
     current: Cursor<Vec<u8>>,
-    managed: bool,
+    managed: Option<Started>,
 }
 
 impl Read for Messages {
@@ -74,7 +79,12 @@ impl Read for Messages {
             };
             match message["method"].as_str() {
                 // Only the local stdout pipe is authoritative in managed mode.
-                Some("lithe/host/agents/didOutput") if self.managed => continue,
+                Some("lithe/host/agents/didOutput") if self.managed.is_some() => continue,
+                Some("lithe/host/agents/didStart") => {
+                    if let Some(started) = &mut self.managed {
+                        started(&message["params"]);
+                    }
+                }
                 Some("initialize") => {
                     // v1 requires only litheFunctions from the peer. Logging
                     // was already negotiated with the real host by the SDK.

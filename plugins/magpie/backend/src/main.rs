@@ -63,7 +63,7 @@ fn main() {
                     })
             })?
             .suppress_success_diagnostics("agentAdapter.resolveTool")?;
-        agent_adapter::serve(adapter, channel, false);
+        agent_adapter::serve(adapter, channel, None);
         Ok(())
     }));
 }

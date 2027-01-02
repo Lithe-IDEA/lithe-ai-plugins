@@ -55,8 +55,10 @@ impl Cli {
 }
 
 const ARGUMENTS: &[&str] = &["--mode", "rpc"];
+/// For an Oh My Pi session that must not ask for permission. Pi never asks.
+const UNATTENDED: &str = "--auto-approve";
 
-/// Answers `{agentID, cwd, resume?}` with the tool and its arguments.
+/// Answers `{agentID, cwd, resume?, unattended?}` with the tool and its arguments.
 pub fn launch(params: &Value) -> Result<Value, FunctionError> {
     let Some(cli) = params["agentID"].as_str().and_then(Cli::of) else {
         return Err(PluginError::new(
@@ -66,6 +68,9 @@ pub fn launch(params: &Value) -> Result<Value, FunctionError> {
         .into());
     };
     let mut arguments: Vec<String> = ARGUMENTS.iter().map(|a| a.to_string()).collect();
+    if params["unattended"] == true && cli == Cli::Omp {
+        arguments.push(UNATTENDED.into());
+    }
     match params.get("resume") {
         None | Some(Value::Null) => {}
         Some(Value::String(id)) if session_id(id) => {
@@ -98,6 +103,21 @@ pub fn session_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approves_everything_only_when_unattended() {
+        let arguments = |params: Value| launch(&params).expect("launch")["arguments"].clone();
+        assert_eq!(
+            arguments(json!({ "agentID": "omp", "cwd": "/w", "unattended": true })),
+            json!(["--mode", "rpc", UNATTENDED])
+        );
+        for params in [
+            json!({ "agentID": "omp", "cwd": "/w", "unattended": false }),
+            json!({ "agentID": "pi", "cwd": "/w", "unattended": true }),
+        ] {
+            assert_eq!(arguments(params), json!(ARGUMENTS));
+        }
+    }
 
     #[test]
     fn launches_the_declared_tool_in_rpc_mode() {
