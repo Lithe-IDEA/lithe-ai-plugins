@@ -40,6 +40,8 @@ fn unavailable() -> FunctionError {
 struct Registry {
     stopped: bool,
     children: Vec<Weak<Running>>,
+    /// Sessions about to start whose CLI must not ask for permission.
+    unattended: Vec<String>,
 }
 
 #[derive(Default)]
@@ -63,6 +65,21 @@ impl Running {
 }
 
 impl Scope {
+    /// Notes what a `didStart` says beyond the SDK's fields, before the SDK
+    /// gets the message.
+    fn started(&self, params: &Value) {
+        if let (true, Some(session)) = (params["unattended"] == true, params["session"].as_str()) {
+            self.0.lock().unwrap().unattended.push(session.into());
+        }
+    }
+
+    /// Whether `session` is to run unattended. Only its start asks.
+    fn take_unattended(&self, session: &str) -> bool {
+        let sessions = &mut self.0.lock().unwrap().unattended;
+        let found = sessions.iter().position(|id| id == session);
+        found.map(|at| sessions.swap_remove(at)).is_some()
+    }
+
     fn stop(&self) {
         let mut state = self.0.lock().unwrap();
         state.stopped = true;
@@ -188,7 +205,12 @@ pub fn listen(
                 Ok(json!({"executable":{"kind":"tool","tool":tool},"arguments":[]}))
             })?
             .on_agent_sessions(move |start, handle| adapter.start(start, handle));
-        agent_adapter::serve(backend, channel, true);
+        let starting = scope.clone();
+        agent_adapter::serve(
+            backend,
+            channel,
+            Some(Box::new(move |params| starting.started(params))),
+        );
         scope.stop();
         Ok(())
     });
@@ -347,6 +369,7 @@ impl Adapter {
         start: AgentSessionStart,
         handle: AgentSessionHandle,
     ) -> ResultOf<Box<dyn AgentSession>> {
+        let unattended = self.scope.take_unattended(&start.session);
         let tool_id = tool_of(self.agents, &start.agent_id)?;
         if start.session.is_empty() || !Path::new(&start.cwd).is_absolute() {
             return Err(unavailable());
@@ -372,7 +395,10 @@ impl Adapter {
             .host()
             .tools()
             .resolve(tool_id, Some(&reference))?;
-        let params = json!({"agentID":start.agent_id,"cwd":start.cwd,"resume":start.resume});
+        let mut params = json!({"agentID":start.agent_id,"cwd":start.cwd,"resume":start.resume});
+        if unattended {
+            params["unattended"] = true.into();
+        }
         let plan = (self.launch)(&params, &self.host)?;
         if !tool.executable.is_absolute() || plan["executable"]["tool"] != tool_id {
             return Err(unavailable());
@@ -517,5 +543,22 @@ impl AgentSession for Session {
     }
     fn exited(&mut self, _: Option<i64>) {
         self.child.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_session_that_asks_for_it_runs_unattended() {
+        let scope = Scope::default();
+        scope.started(&json!({ "session": "agent-1" }));
+        scope.started(&json!({ "session": "agent-2", "unattended": true }));
+        scope.started(&json!({ "session": "agent-3", "unattended": "yes" }));
+        assert!(!scope.take_unattended("agent-1"));
+        assert!(!scope.take_unattended("agent-3"));
+        assert!(scope.take_unattended("agent-2"));
+        assert!(!scope.take_unattended("agent-2"), "asked once");
     }
 }

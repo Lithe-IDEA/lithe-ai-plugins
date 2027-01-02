@@ -144,7 +144,7 @@ stream-json 不支持 steer，仍交由 SDK 拒绝并恢复输入。
   所以改动被回答后才再用 `get_settings` 读回，再上报；CLI 拒绝时给出提示，并再报一次仍在生效的设置。
   模式提供 `default`、`acceptEdits`、`plan`、`auto`、`dontAsk`，名称和顺序照搬 Claude Code 自己的模式菜单（Shift+Tab 的顺序：
   Manual、Accept edits、Plan、Auto、Don't Ask）。CLI 不在协议里列出模式，所以这份名单由插件跟着支持的 CLI 版本维护，宿主不另起名字。
-  `bypassPermissions` 不提供：CLI 只在用 `--dangerously-skip-permissions` 启动时接受它；会话已经处在这个模式时显示为 Bypass Permissions，
+  `bypassPermissions` 不在菜单里提供：CLI 只在用 `--dangerously-skip-permissions` 启动时接受它。Agent Manager 要求无人值守（启动参数 `unattended: true`，例如 GitHub 模块的 AI 评审）时才这样启动；会话已经处在这个模式时显示为 Bypass Permissions，
   用户可以切走，但不能从 Lithe 切回去。CLI 自己切换模式（比如退出计划模式）时按它的 `status` 消息更新。
 - 额度来自 CLI 的 `rate_limit_event`：Claude Code 2.1 在 `unifiedWindows` 里一次给出所有窗口，较早的版本每次给一个窗口，两种都认。
   套餐外用量（`overage`）不是有重置时间的窗口，不显示。
